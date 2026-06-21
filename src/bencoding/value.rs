@@ -58,14 +58,10 @@ impl Value {
     }
 
     pub fn remove_entry(&mut self, key: &str) -> Result<Value> {
-        match self {
-            Value::Dictionary(entries) => {
-                entries.remove(key).ok_or(anyhow!("key missing: {:?}", key))
-            }
-            _ => Err(Error::new(TypeMismatch::new(
-                ValueType::Dictionary,
-                self.clone(),
-            ))),
+        match self.try_remove_entry(key) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None) => Err(anyhow!("key missing: {:?}", key)),
+            Err(err) => Err(err),
         }
     }
 }
