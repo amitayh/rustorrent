@@ -7,7 +7,7 @@ use anyhow::anyhow;
 use futures::SinkExt;
 use log::{debug, info, warn};
 use size::Size;
-use tokio::net::TcpStream;
+use crate::peer::transport::{BoxedStream, PeerConnector};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -30,9 +30,10 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn spawn(
+    pub fn spawn<C: PeerConnector>(
         addr: SocketAddr,
-        socket: Option<TcpStream>,
+        socket: Option<BoxedStream>,
+        connector: Arc<C>,
         events_tx: Sender<Event>,
         download: Arc<Download>,
         cancellation_token: CancellationToken,
@@ -40,7 +41,7 @@ impl Connection {
         let (tx, rx) = mpsc::channel(download.config.channel_buffer);
         let token_clone = cancellation_token.clone();
         let join_handle = tokio::spawn(async move {
-            let result = run(addr, socket, events_tx.clone(), rx, token_clone, &download).await;
+            let result = run(addr, socket, connector, events_tx.clone(), rx, token_clone, &download).await;
             if let Err(err) = result {
                 warn!("[{}] error encountered during run: {}", addr, err);
             }
@@ -84,9 +85,10 @@ impl Connection {
     }
 }
 
-async fn run(
+async fn run<C: PeerConnector>(
     addr: SocketAddr,
-    socket: Option<TcpStream>,
+    socket: Option<BoxedStream>,
+    connector: Arc<C>,
     events_tx: Sender<Event>,
     mut rx: Receiver<Message>,
     cancellation_token: CancellationToken,
@@ -100,7 +102,7 @@ async fn run(
     // always have size of `config.block_size` + 9
     let config = &download.config;
     let max_size = (config.block_size.bytes() as usize) + 9;
-    let socket = establish_connection(addr, socket, handshake, config.connect_timeout).await?;
+    let socket = establish_connection(addr, socket, connector.as_ref(), handshake, config.connect_timeout).await?;
     let mut messages = Framed::new(socket, MessageCodec::new(max_size));
     let mut update_stats = tokio::time::interval(config.update_stats_interval);
     let mut stats = PeerStats::default();
@@ -146,12 +148,13 @@ async fn run(
 }
 
 /// Establish connection with a peer and exchange handshakes.
-async fn establish_connection(
+async fn establish_connection<C: PeerConnector>(
     addr: SocketAddr,
-    socket: Option<TcpStream>,
+    socket: Option<BoxedStream>,
+    connector: &C,
     handshake: Handshake,
     connect_timeout: Duration,
-) -> anyhow::Result<TcpStream> {
+) -> anyhow::Result<BoxedStream> {
     let (socket, handshake_got) = match socket {
         Some(mut socket) => {
             info!("accepted connection from {}", &addr);
@@ -163,7 +166,7 @@ async fn establish_connection(
         }
         None => {
             info!("connecting to {}...", &addr);
-            let mut socket = timeout(connect_timeout, TcpStream::connect(addr)).await??;
+            let mut socket = timeout(connect_timeout, connector.connect(addr)).await??;
             // Send handshake first
             handshake.encode(&mut socket).await?;
             // Wait for handshake from peer

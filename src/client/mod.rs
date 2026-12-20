@@ -13,12 +13,12 @@ use std::sync::Arc;
 use bit_set::BitSet;
 use log::trace;
 use tokio::fs::OpenOptions;
-use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
 use crate::command::{CommandExecutor, ExecutionResult};
 use crate::event::{Event, EventHandler};
+use crate::peer::transport::{PeerConnector, PeerListener};
 
 pub struct Client {
     pub notifications: Receiver<Notification>,
@@ -26,12 +26,17 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn spawn(
-        listener: TcpListener,
+    pub async fn spawn<L, C>(
+        listener: L,
+        connector: C,
         download: Arc<Download>,
         seeding: bool,
         cancellation_token: CancellationToken,
-    ) -> Self {
+    ) -> Self
+    where
+        L: PeerListener,
+        C: PeerConnector,
+    {
         let has_pieces = {
             let total_pieces = download.torrent.info.total_pieces();
             if seeding {
@@ -46,7 +51,7 @@ impl Client {
 
         let (tx, rx) = mpsc::channel(download.config.channel_buffer);
         let join_handle = tokio::spawn(async move {
-            run(listener, download, has_pieces, tx, cancellation_token).await
+            run(listener, connector, download, has_pieces, tx, cancellation_token).await
         });
 
         Self {
@@ -61,19 +66,24 @@ impl Client {
     }
 }
 
-async fn run(
-    listener: TcpListener,
+async fn run<L, C>(
+    listener: L,
+    connector: C,
     download: Arc<Download>,
     has_pieces: BitSet,
-    notificaitons: Sender<Notification>,
+    notifications: Sender<Notification>,
     cancellation_token: CancellationToken,
-) {
+) where
+    L: PeerListener,
+    C: PeerConnector,
+{
     let (tx, mut rx) = mpsc::channel(download.config.events_buffer);
     let mut handler = EventHandler::new(Arc::clone(&download), has_pieces);
     let mut executor = CommandExecutor::new(
         Arc::clone(&download),
         tx,
-        notificaitons,
+        notifications,
+        connector,
         cancellation_token.clone(),
     );
     let mut timers = Timers::new(&download.config);
@@ -84,8 +94,12 @@ async fn run(
             _ = cancellation_token.cancelled() => Event::ShutdownRequested,
             event = timers.tick() => event,
             Some(event) = rx.recv() => event,
-            Ok((socket, addr)) = listener.accept() => {
-                Event::ConnectionAccepted(addr, socket)
+            res = listener.accept() => match res {
+                Ok((socket, addr)) => Event::ConnectionAccepted(addr, socket),
+                Err(err) => {
+                    log::warn!("failed to accept incoming connection: {}", err);
+                    continue;
+                }
             }
         };
         trace!("handling event: {:?}", &event);
@@ -118,6 +132,8 @@ async fn create_empty_file(download: &Download) -> anyhow::Result<()> {
 pub mod tests {
     use std::{net::SocketAddr, time::Duration};
     use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
 
     use url::Url;
     use wiremock::{
@@ -216,7 +232,8 @@ pub mod tests {
         let source_path = "assets/alice_in_wonderland.txt";
         let cancellation_token = CancellationToken::new();
         let seeder_handle = Client::spawn(
-            seeder_listener,
+            TcpListenerAdapter(seeder_listener),
+            TcpConnector,
             Arc::new(Download {
                 torrent: test_torrent_with_announce_url(announce_url.clone()),
                 config: test_config(source_path).with_unchoking_interval(Duration::from_secs(2)),
@@ -228,7 +245,8 @@ pub mod tests {
 
         let download_path = "/tmp/download.txt";
         let mut leecher_handle = Client::spawn(
-            leecher_listener,
+            TcpListenerAdapter(leecher_listener),
+            TcpConnector,
             Arc::new(Download {
                 torrent: test_torrent_with_announce_url(announce_url),
                 config: test_config(download_path),

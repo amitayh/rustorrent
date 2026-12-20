@@ -8,6 +8,8 @@ use log::{info, warn};
 use tokio::{fs::File, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 
+use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
+
 use crate::core::AsyncDecoder;
 use crate::torrent::Torrent;
 
@@ -49,7 +51,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(&address).await?;
     info!("listening on {}", &address);
     let cancellation_token = CancellationToken::new();
-    let mut client = Client::spawn(listener, download, false, cancellation_token.clone()).await;
+    let mut client = Client::spawn(
+        TcpListenerAdapter(listener),
+        TcpConnector,
+        download,
+        false,
+        cancellation_token.clone(),
+    )
+    .await;
 
     loop {
         tokio::select! {

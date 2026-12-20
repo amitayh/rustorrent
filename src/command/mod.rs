@@ -3,15 +3,14 @@ mod executor;
 use std::fmt::Formatter;
 use std::net::SocketAddr;
 
-use tokio::net::TcpStream;
-
 use crate::message::{Block, BlockData, Message};
 use crate::peer::stats::GlobalStats;
+use crate::peer::transport::BoxedStream;
 
 pub use executor::*;
 
 pub enum Command {
-    EstablishConnection(SocketAddr, Option<TcpStream>),
+    EstablishConnection(SocketAddr, Option<BoxedStream>),
     Send(SocketAddr, Message),
     Broadcast(Message),
     Upload(SocketAddr, Block),
@@ -25,7 +24,8 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EstablishConnection(addr, socket) => {
-                write!(f, "EstablishConnection({:?}, {:?}", addr, socket)
+                let socket_str = if socket.is_some() { "Some(<stream>)" } else { "None" };
+                write!(f, "EstablishConnection({:?}, {})", addr, socket_str)
             }
             Self::Send(addr, message) => write!(f, "Send({:?}, {:?})", addr, message),
             Self::Broadcast(message) => write!(f, "Broadcast({:?})", message),

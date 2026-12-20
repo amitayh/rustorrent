@@ -3,7 +3,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use log::warn;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -12,35 +11,40 @@ use crate::client::Download;
 use crate::event::Event;
 use crate::message::Message;
 use crate::peer::connection::Connection;
+use crate::peer::transport::{BoxedStream, PeerConnector};
 
-pub struct ConnectionManager {
+pub struct ConnectionManager<C> {
     peers: HashMap<SocketAddr, Connection>,
     download: Arc<Download>,
     events: Sender<Event>,
+    connector: Arc<C>,
     cancellation_token: CancellationToken,
 }
 
-impl ConnectionManager {
+impl<C: PeerConnector> ConnectionManager<C> {
     pub fn new(
         download: Arc<Download>,
         events: Sender<Event>,
+        connector: Arc<C>,
         cancellation_token: CancellationToken,
     ) -> Self {
         Self {
             peers: HashMap::new(),
             download,
             events,
+            connector,
             cancellation_token,
         }
     }
 
-    pub fn start(&mut self, addr: SocketAddr, socket: Option<TcpStream>) {
+    pub fn start(&mut self, addr: SocketAddr, socket: Option<BoxedStream>) {
         if self.peers.contains_key(&addr) {
             return;
         }
         let conn = Connection::spawn(
             addr,
             socket,
+            Arc::clone(&self.connector),
             self.events.clone(),
             Arc::clone(&self.download),
             self.cancellation_token.child_token(),

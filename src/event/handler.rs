@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bit_set::BitSet;
 use log::{info, warn};
-use tokio::net::TcpStream;
+use crate::peer::transport::BoxedStream;
 use tokio::time::Instant;
 
 use crate::client::Download;
@@ -136,7 +136,7 @@ impl EventHandler {
     fn establish_connection(
         &mut self,
         addr: SocketAddr,
-        socket: Option<TcpStream>,
+        socket: Option<BoxedStream>,
     ) -> Vec<Command> {
         self.stats.connected_peers += 1;
         let mut commands = Vec::with_capacity(2);

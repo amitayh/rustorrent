@@ -11,15 +11,16 @@ use crate::command::Command;
 use crate::dht::Dht;
 use crate::event::Event;
 use crate::peer::connection_manager::ConnectionManager;
+use crate::peer::transport::PeerConnector;
 use crate::storage::FileReader;
 use crate::storage::FileWriter;
 use crate::tracker::Tracker;
 
 /// Executes commands for managing peer connections, file I/O, and tracker communication
 /// in a BitTorrent download.
-pub struct CommandExecutor {
+pub struct CommandExecutor<C> {
     /// Active peer connections
-    connection_manager: ConnectionManager,
+    connection_manager: ConnectionManager<C>,
     /// Reader for accessing downloaded file data
     reader: Arc<FileReader>,
     /// Writer for saving downloaded pieces to disk
@@ -32,11 +33,12 @@ pub struct CommandExecutor {
     notifications: Sender<Notification>,
 }
 
-impl CommandExecutor {
+impl<C: PeerConnector> CommandExecutor<C> {
     pub fn new(
         download: Arc<Download>,
         events: Sender<Event>,
         notifications: Sender<Notification>,
+        connector: C,
         cancellation_token: CancellationToken,
     ) -> Self {
         let reader = Arc::new(FileReader::new(Arc::clone(&download)));
@@ -54,7 +56,7 @@ impl CommandExecutor {
             events.clone(),
             cancellation_token.clone(),
         );
-        let connection_manager = ConnectionManager::new(download, events, cancellation_token);
+        let connection_manager = ConnectionManager::new(download, events, Arc::new(connector), cancellation_token);
         Self {
             connection_manager,
             reader,
