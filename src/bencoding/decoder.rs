@@ -83,7 +83,7 @@ impl Parser {
             (State::Integer(None, sign), b'-') => {
                 *sign = -1;
             }
-            (State::Integer(None, _), b'0') => {
+            (State::Integer(Some(0), _), b'0'..=b'9') => {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
                     "leading zeros not allowed",
@@ -92,6 +92,12 @@ impl Parser {
             (State::Integer(integer, _), b'0'..=b'9') => {
                 let digit = (byte - b'0') as i64;
                 *integer = Some(integer.unwrap_or(0) * 10 + digit);
+            }
+            (State::Integer(Some(0), -1), b'e') => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "negative zero not allowed",
+                ));
             }
             (&mut State::Integer(Some(integer), sign), b'e') => {
                 self.emit(Value::Integer(integer * sign))?;
@@ -129,8 +135,8 @@ impl Parser {
                 }
             }
 
-            // End collection
-            (_, b'e') => match self.stack.pop() {
+            // End collection (only valid between tokens)
+            (State::Ready, b'e') => match self.stack.pop() {
                 Some(StackState::List(list)) => {
                     self.emit(Value::List(list))?;
                 }
@@ -246,6 +252,48 @@ mod tests {
         let result = decode(b"i-1e").await;
 
         assert_eq!(result.unwrap(), Value::Integer(-1));
+    }
+
+    #[tokio::test]
+    async fn zero() {
+        let result = decode(b"i0e").await;
+
+        assert_eq!(result.unwrap(), Value::Integer(0));
+    }
+
+    #[tokio::test]
+    async fn integer_with_inner_zeros() {
+        let result = decode(b"i100e").await;
+
+        assert_eq!(result.unwrap(), Value::Integer(100));
+    }
+
+    #[tokio::test]
+    async fn fail_for_double_zero() {
+        let result = decode(b"i00e").await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn fail_for_empty_integer_inside_list() {
+        let result = decode(b"lie").await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn fail_for_sign_only_integer_inside_list() {
+        let result = decode(b"li-e").await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn fail_for_unterminated_string_length_inside_list() {
+        let result = decode(b"l3e").await;
+
+        assert!(result.is_err());
     }
 
     #[tokio::test]
