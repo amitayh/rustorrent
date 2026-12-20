@@ -6,7 +6,6 @@ use std::{
 use crate::message::Block;
 use crate::scheduler::available_pieces::AvailablePiece;
 use crate::scheduler::blocks::Blocks;
-use crate::scheduler::piece_state::PieceState;
 
 /// Tracks pieces that are currently being downloaded.
 ///
@@ -38,17 +37,12 @@ impl ActivePieces {
         self.get_mut(piece).peers_with_piece.insert(addr);
     }
 
-    pub fn peer_disconnected(&mut self, index: usize, addr: &SocketAddr) -> PieceState {
+    pub fn peer_disconnected(&mut self, index: usize, addr: &SocketAddr) {
         let piece = self.get_mut(index);
         assert!(
             piece.peers_with_piece.remove(addr),
             "peer should have piece"
         );
-        if piece.peers_with_piece.is_empty() {
-            PieceState::Orphan
-        } else {
-            PieceState::Active
-        }
     }
 
     pub fn contains(&self, piece: usize) -> bool {

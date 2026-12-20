@@ -172,9 +172,9 @@ impl Scheduler {
                         self.orphan_pieces.insert(piece);
                     }
                 } else if self.active_pieces.contains(piece) {
-                    if self.active_pieces.peer_disconnected(piece, addr) == PieceState::Orphan {
-                        self.orphan_pieces.insert(piece);
-                    }
+                    // Active pieces stay active even with no peers left, so download
+                    // progress is kept and a peer announcing the piece later resumes it.
+                    self.active_pieces.peer_disconnected(piece, addr);
                 } else {
                     panic!("peer piece must be either active or available");
                 }
@@ -600,6 +600,35 @@ mod tests {
         for b1 in &blocks1 {
             assert!(!blocks2.contains(b1));
         }
+    }
+
+    #[test]
+    fn active_piece_resumes_after_its_last_peer_disconnects() {
+        let mut scheduler = test_scheduler(&[]);
+        let addr1 = "127.0.0.1:6881".parse().unwrap();
+        let addr2 = "127.0.0.2:6881".parse().unwrap();
+        let block1 = Block::new(0, 0, 8);
+        let block2 = Block::new(0, 8, 8);
+
+        // Peer 1 downloads the first block of piece #0, making it active
+        assert_eq!(
+            scheduler.peer_has_piece(addr1, 0),
+            PeerPieceResponse::ExpressInterest
+        );
+        assert_eq!(scheduler.peer_unchoked(addr1), vec![block1]);
+        assert_eq!(scheduler.block_downloaded(&addr1, &block1), vec![block2]);
+
+        // The only peer with piece #0 disconnects
+        scheduler.peer_disconnected(&addr1);
+
+        // A new peer announces piece #0. It should continue the active piece
+        // rather than restart it from scratch.
+        assert_eq!(
+            scheduler.peer_has_piece(addr2, 0),
+            PeerPieceResponse::ExpressInterest
+        );
+        assert!(!scheduler.available_pieces.contains(0));
+        assert_eq!(scheduler.peer_unchoked(addr2), vec![block2]);
     }
 
     fn test_scheduler(has_pieces: &[usize]) -> Scheduler {

@@ -2,5 +2,4 @@
 pub enum PieceState {
     Orphan,
     Available,
-    Active,
 }
