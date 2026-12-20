@@ -50,9 +50,11 @@ impl Tracker {
                 let mut response = send_request(request).await?;
                 info!("got {} peers from tracker", response.peers.len());
                 for peer in response.peers {
-                    events_tx
-                        .send(Event::ConnectionRequested(peer.address))
-                        .await?;
+                    let event = Event::ConnectionRequested(peer.address);
+                    if events_tx.send(event).await.is_err() {
+                        // The client is shutting down: still announce "stopped" below
+                        break;
+                    }
                 }
 
                 event = None;
@@ -220,3 +222,63 @@ mod tests {
     }
 }
 */
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use std::time::Duration;
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::client::Config;
+    use crate::client::tests::test_torrent_with_announce_url;
+    use crate::core::Encoder;
+
+    #[tokio::test]
+    async fn stopped_is_announced_even_when_the_event_loop_is_gone() {
+        let server = MockServer::start().await;
+        let peer = Value::dictionary()
+            .with_entry("ip", Value::string("127.0.0.1"))
+            .with_entry("port", Value::Integer(6881));
+        let response = Value::dictionary()
+            .with_entry("complete", Value::Integer(1))
+            .with_entry("incomplete", Value::Integer(1))
+            .with_entry("interval", Value::Integer(600))
+            .with_entry("peers", Value::List(vec![peer]));
+        let mut body = Vec::new();
+        response.encode(&mut body).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/announce"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body)
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .mount(&server)
+            .await;
+        let announce = Url::parse(&format!("{}/announce", server.uri())).unwrap();
+        let download = Download {
+            torrent: test_torrent_with_announce_url(announce),
+            config: Config::new("/tmp".into()),
+        };
+        let (events_tx, events_rx) = mpsc::channel(1);
+        let token = CancellationToken::new();
+        let tracker = Tracker::spawn(Arc::new(download), events_tx, token.clone());
+
+        // Ctrl-C while the first announce is in flight: the client stops
+        // reading events before the tracker hears back
+        drop(events_rx);
+        token.cancel();
+        tracker.join().await.expect("tracker failed");
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.query().unwrap_or("").contains("event=stopped")),
+            "no stopped announce in {:?}",
+            requests.iter().map(|request| request.url.to_string()).collect::<Vec<_>>()
+        );
+    }
+}

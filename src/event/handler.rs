@@ -586,6 +586,8 @@ mod tests {
             let description = format!("{:?}", event);
             assert_eq!(handler.handle(event), vec![], "{}", description);
         }
+        // Had the late `Interested` reached the choker, it would unchoke the peer
+        assert_eq!(handler.handle(Event::ChokeTicked), vec![]);
 
         let stats = reported_stats(&mut handler);
         assert_eq!(stats.download_rate, TransferRate::kbps(0));

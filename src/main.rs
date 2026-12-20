@@ -67,11 +67,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cancellation_token.cancel();
                 break;
             }
-            Some(notification) = client.notifications.recv() => match notification {
-                Notification::DownloadComplete => {
+            notification = client.notifications.recv() => match notification {
+                Some(Notification::DownloadComplete) => {
                     println!("Download complete, seeding (ctrl-c to stop)");
                 },
-                Notification::Stats(stats) => {
+                Some(Notification::Stats(stats)) => {
                     println!(
                         "Downloaded {}/{} pieces ({:.2}%) | Down: {} | Up: {} | Peers: {}",
                         stats.completed_pieces,
@@ -82,7 +82,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         stats.connected_peers
                     );
                 }
-                _ => (),
+                // The client stopped by itself, e.g. after a storage failure
+                Some(Notification::ShuttingDown) | None => {
+                    info!("client is shutting down");
+                    break;
+                }
             }
         }
     }

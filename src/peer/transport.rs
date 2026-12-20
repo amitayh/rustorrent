@@ -10,8 +10,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> PeerStream for T {}
 pub type BoxedStream = Box<dyn PeerStream>;
 
 /// Establishes outbound connections to peers.
-/// Note: connect-timeout is applied by the caller (establish_connection), so
-/// implementations only perform the raw dial.
+/// Note: the connect timeout is applied by the connection task, together with
+/// the handshake, so implementations only perform the raw dial.
 pub trait PeerConnector: Send + Sync + 'static {
     fn connect(&self, addr: SocketAddr) -> impl std::future::Future<Output = io::Result<BoxedStream>> + Send;
 }

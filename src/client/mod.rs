@@ -176,7 +176,7 @@ pub mod tests {
         test_torrent_with_announce_url("https://foo.bar".try_into().unwrap())
     }
 
-    fn test_torrent_with_announce_url(announce_url: Url) -> Torrent {
+    pub fn test_torrent_with_announce_url(announce_url: Url) -> Torrent {
         Torrent {
             announce: announce_url,
             info: Info {
@@ -199,7 +199,9 @@ pub mod tests {
         }
     }
 
-    async fn mock_tracker(peers: &[SocketAddr]) -> Url {
+    /// The server must outlive the test: wiremock returns a dropped server to a
+    /// shared pool, where another test can take it over and remount its mocks.
+    async fn mock_tracker(peers: &[SocketAddr]) -> (MockServer, Url) {
         let mock_tracker = MockServer::start().await;
         let peers = Value::List(peers.iter().map(peer_entry).collect());
         Mock::given(method("GET"))
@@ -219,7 +221,8 @@ pub mod tests {
             .mount(&mock_tracker)
             .await;
 
-        Url::parse(&format!("{}/announce", mock_tracker.uri())).unwrap()
+        let url = Url::parse(&format!("{}/announce", mock_tracker.uri())).unwrap();
+        (mock_tracker, url)
     }
 
     fn peer_entry(addr: &SocketAddr) -> Value {
@@ -236,7 +239,7 @@ pub mod tests {
         let leecher_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         let seeder_addr = seeder_listener.local_addr().unwrap();
-        let announce_url = mock_tracker(&[seeder_addr]).await;
+        let (_tracker, announce_url) = mock_tracker(&[seeder_addr]).await;
 
         let source_path = "assets/alice_in_wonderland.txt";
         let cancellation_token = CancellationToken::new();

@@ -88,17 +88,23 @@ impl Scheduler {
         self.try_assign(addr)
     }
 
+    /// A block request to a peer timed out: hand the block out again.
+    ///
+    /// Only a block the peer still holds goes back. If the peer choked us or
+    /// disconnected, its blocks were already released, and releasing one again
+    /// would hand it out twice.
     pub fn release(&mut self, addr: &SocketAddr, block: Block) -> Vec<Block> {
+        let still_assigned = self
+            .peers
+            .get_mut(addr)
+            .is_some_and(|peer| peer.assigned_blocks.remove(&block));
+        if !still_assigned {
+            return Vec::new();
+        }
         if let Some(piece) = self.active_pieces.get_mut_safe(block.piece) {
             piece.unassign(block);
         }
-
-        if let Some(peer) = self.peers.get_mut(addr) {
-            peer.assigned_blocks.remove(&block);
-            return self.try_assign(addr);
-        }
-
-        Vec::new()
+        self.try_assign(addr)
     }
 
     pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> PeerPieceResponse {
@@ -457,6 +463,47 @@ mod tests {
             PeerPieceResponse::ExpressInterest
         );
         assert_eq!(scheduler.peer_unchoked(addr2), vec![block]);
+    }
+
+    /// Peer 1 gets blocks, loses them through `lose_blocks`, and then one of them
+    /// times out. Every block must still be handed out exactly once.
+    fn assert_timed_out_block_is_not_handed_out_twice(lose_blocks: impl Fn(&mut Scheduler, SocketAddr)) {
+        let config = test_config("/tmp")
+            .with_block_size(Size::from_bytes(8))
+            .with_max_concurrent_requests_per_peer(4);
+        let mut scheduler = test_scheduler_with_config(config, &[]);
+        let peers: Vec<SocketAddr> = (1..=3)
+            .map(|i| format!("127.0.0.{}:6881", i).parse().unwrap())
+            .collect();
+        for &peer in &peers {
+            scheduler.peer_has_piece(peer, 0);
+        }
+        let first = scheduler.peer_unchoked(peers[0]);
+        assert_eq!(first.len(), 4);
+
+        lose_blocks(&mut scheduler, peers[0]);
+        // The sweeper still had the first block in flight, and it times out
+        assert!(scheduler.release(&peers[0], first[0]).is_empty());
+
+        let mut handed_out = scheduler.peer_unchoked(peers[1]);
+        handed_out.extend(scheduler.peer_unchoked(peers[2]));
+        assert_eq!(handed_out.len(), 8);
+        let unique: std::collections::HashSet<_> = handed_out.iter().collect();
+        assert_eq!(unique.len(), handed_out.len(), "duplicates in {:?}", handed_out);
+    }
+
+    #[test]
+    fn timed_out_block_of_a_disconnected_peer_is_not_handed_out_twice() {
+        assert_timed_out_block_is_not_handed_out_twice(|scheduler, peer| {
+            scheduler.peer_disconnected(&peer)
+        });
+    }
+
+    #[test]
+    fn timed_out_block_of_a_choking_peer_is_not_handed_out_twice() {
+        assert_timed_out_block_is_not_handed_out_twice(|scheduler, peer| {
+            scheduler.peer_choked(peer)
+        });
     }
 
     #[test]

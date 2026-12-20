@@ -1,10 +1,9 @@
-use std::io::ErrorKind;
+use std::panic::AssertUnwindSafe;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::anyhow;
-use futures::SinkExt;
+use futures::{FutureExt, SinkExt};
 use log::{debug, info, warn};
 use size::Size;
 use crate::peer::transport::{BoxedStream, PeerConnector};
@@ -43,8 +42,10 @@ impl Connection {
         let join_handle = tokio::spawn(async move {
             // Cancelling drops the connection wherever it is: connecting, in the
             // handshake, or blocked on a read, a write or a full event queue.
+            // A panic is caught too, so even a bug can't skip the report below.
+            let run = AssertUnwindSafe(run(addr, socket, connector, events_tx.clone(), rx, &download));
             let result = tokio::select! {
-                result = run(addr, socket, connector, events_tx.clone(), rx, &download) => result,
+                result = run.catch_unwind() => result.unwrap_or_else(|_| Err(anyhow!("peer task panicked"))),
                 _ = token.cancelled() => Ok(()),
             };
             if let Err(err) = result {
@@ -111,7 +112,14 @@ async fn run<C: PeerConnector>(
     // always have size of `config.block_size` + 9
     let config = &download.config;
     let max_size = (config.block_size.bytes() as usize) + 9;
-    let socket = establish_connection(addr, socket, connector.as_ref(), handshake, config.connect_timeout).await?;
+    // A peer gets one deadline to connect and complete the handshake: until it
+    // sends a message, the sweeper doesn't know it is idle.
+    let socket = timeout(
+        config.connect_timeout,
+        establish_connection(addr, socket, connector.as_ref(), handshake),
+    )
+    .await
+    .map_err(|_| anyhow!("no handshake within {:?}", config.connect_timeout))??;
     let mut messages = Framed::new(socket, MessageCodec::new(max_size));
     let mut update_stats = tokio::time::interval(config.update_stats_interval);
     // Bytes transferred since the last stats report
@@ -138,11 +146,10 @@ async fn run<C: PeerConnector>(
                     events_tx.send(event).await?;
                 }
                 Some(Err(err)) => {
-                    warn!("[{}] failed to decode message: {}", &addr, err);
-                    if err.kind() == ErrorKind::UnexpectedEof {
-                        info!("[{}] socket closed, shutting down...", &addr);
-                        break;
-                    }
+                    // The codec can't skip a message it failed to decode, so the
+                    // stream can't be resynced: drop the peer.
+                    warn!("[{}] failed to decode message, disconnecting: {}", &addr, err);
+                    break;
                 }
             },
             _ = update_stats.tick() => {
@@ -170,7 +177,6 @@ async fn establish_connection<C: PeerConnector>(
     socket: Option<BoxedStream>,
     connector: &C,
     handshake: Handshake,
-    connect_timeout: Duration,
 ) -> anyhow::Result<BoxedStream> {
     let (socket, handshake_got) = match socket {
         Some(mut socket) => {
@@ -183,7 +189,7 @@ async fn establish_connection<C: PeerConnector>(
         }
         None => {
             info!("connecting to {}...", &addr);
-            let mut socket = timeout(connect_timeout, connector.connect(addr)).await??;
+            let mut socket = connector.connect(addr).await?;
             // Send handshake first
             handshake.encode(&mut socket).await?;
             // Wait for handshake from peer
@@ -206,7 +212,9 @@ async fn establish_connection<C: PeerConnector>(
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::DuplexStream;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWriteExt, DuplexStream};
 
     use super::*;
     use crate::client::tests::create_download;
@@ -216,17 +224,79 @@ mod tests {
     const ADDR: &str = "127.0.0.1:6881";
 
     fn spawn(socket: DuplexStream, token: CancellationToken) -> (Connection, Receiver<Event>, Arc<Download>) {
-        let download = Arc::new(create_download());
+        spawn_with(create_download(), Some(Box::new(socket)), TcpConnector, token)
+    }
+
+    fn spawn_with<C: PeerConnector>(
+        download: Download,
+        socket: Option<BoxedStream>,
+        connector: C,
+        token: CancellationToken,
+    ) -> (Connection, Receiver<Event>, Arc<Download>) {
+        let download = Arc::new(download);
         let (events_tx, events_rx) = mpsc::channel(16);
         let connection = Connection::spawn(
             ADDR.parse().unwrap(),
-            Some(Box::new(socket)),
-            Arc::new(TcpConnector),
+            socket,
+            Arc::new(connector),
             events_tx,
             Arc::clone(&download),
             token,
         );
         (connection, events_rx, download)
+    }
+
+    /// Complete the handshake from the peer's side
+    async fn handshake(theirs: &mut DuplexStream, download: &Download) {
+        let handshake = Handshake::new(
+            download.torrent.info.info_hash.clone(),
+            download.config.client_id.clone(),
+        );
+        handshake.encode(theirs).await.unwrap();
+        Handshake::decode(theirs).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_that_never_completes_the_handshake_is_disconnected() {
+        let mut download = create_download();
+        download.config.connect_timeout = Duration::from_millis(100);
+        let (ours, _theirs) = tokio::io::duplex(1024);
+        let (_connection, mut events, _) =
+            spawn_with(download, Some(Box::new(ours)), TcpConnector, CancellationToken::new());
+
+        disconnected(&mut events).await;
+    }
+
+    struct PanickingConnector;
+
+    impl PeerConnector for PanickingConnector {
+        #[allow(clippy::manual_async_fn)]
+        fn connect(
+            &self,
+            _addr: SocketAddr,
+        ) -> impl std::future::Future<Output = std::io::Result<BoxedStream>> + Send {
+            async { panic!("connector blew up") }
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_connection_still_reports_disconnected() {
+        let (_connection, mut events, _) =
+            spawn_with(create_download(), None, PanickingConnector, CancellationToken::new());
+
+        disconnected(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_message_ends_the_connection() {
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let (_connection, mut events, download) = spawn(ours, CancellationToken::new());
+        handshake(&mut theirs, &download).await;
+
+        // A message far larger than any block: the stream can't be resynced
+        theirs.write_all(&[0xff, 0xff, 0xff, 0xff, 7]).await.unwrap();
+
+        disconnected(&mut events).await;
     }
 
     /// Wait for the connection's `Disconnected`, skipping its stats reports

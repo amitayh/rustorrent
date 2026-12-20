@@ -31,6 +31,8 @@ pub struct CommandExecutor<C> {
     dht: Dht,
     /// Channel for sending notifications about download progress
     notifications: Sender<Notification>,
+    /// Stops every task the executor started
+    cancellation_token: CancellationToken,
 }
 
 impl<C: PeerConnector> CommandExecutor<C> {
@@ -62,7 +64,8 @@ impl<C: PeerConnector> CommandExecutor<C> {
             events.clone(),
             cancellation_token.clone(),
         );
-        let connection_manager = ConnectionManager::new(download, events, Arc::new(connector), cancellation_token);
+        let connection_manager =
+            ConnectionManager::new(download, events, Arc::new(connector), cancellation_token.clone());
         Self {
             connection_manager,
             reader,
@@ -70,6 +73,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             tracker,
             dht,
             notifications,
+            cancellation_token,
         }
     }
 
@@ -108,6 +112,9 @@ impl<C: PeerConnector> CommandExecutor<C> {
             Command::DownloadComplete => self.send_notification(Notification::DownloadComplete),
 
             Command::Shutdown => {
+                // Shutdown can come from inside (a storage failure), not only
+                // from Ctrl-C: stop the tracker, DHT and peers either way.
+                self.cancellation_token.cancel();
                 self.send_notification(Notification::ShuttingDown);
                 return ExecutionResult::Stop;
             }
