@@ -95,8 +95,22 @@ impl Config {
             idle_peer_timeout: keep_alive_interval * 2,
             block_timeout: Duration::from_secs(30),
             events_buffer: 128,
-            channel_buffer: 16,
-            max_concurrent_requests_per_peer: 10,
+            // Must exceed max_concurrent_requests_per_peer: an unchoke sends a full batch of
+            // requests at once, and a peer whose outgoing queue is full gets disconnected.
+            channel_buffer: 128,
+            // 64 x 16 KiB = 1 MiB in flight per peer (~10 MB/s at 100 ms RTT)
+            max_concurrent_requests_per_peer: 64,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_queue_fits_a_full_batch_of_requests() {
+        let config = Config::new("/tmp".into());
+        assert!(config.channel_buffer > config.max_concurrent_requests_per_peer);
     }
 }
