@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -8,11 +9,12 @@ use tokio::time::Instant;
 
 use crate::client::Download;
 use crate::command::Command;
+use crate::core::{RollingRate, TransferRate};
 use crate::event::Event;
 use crate::event::sweeper::Sweeper;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
-use crate::peer::stats::GlobalStats;
+use crate::peer::stats::{GlobalStats, PeerStats};
 use crate::scheduler::PeerPieceResponse;
 use crate::scheduler::Scheduler;
 
@@ -37,6 +39,9 @@ pub struct EventHandler {
     /// Tracks global download statistics
     stats: GlobalStats,
 
+    /// Recent transfer rates of each connected peer
+    peer_rates: HashMap<SocketAddr, PeerRates>,
+
     /// Set of pieces that this peer has
     has_pieces: BitSet,
 
@@ -56,6 +61,7 @@ impl EventHandler {
             scheduler,
             sweeper,
             stats,
+            peer_rates: HashMap::new(),
             has_pieces,
             download,
         }
@@ -65,7 +71,10 @@ impl EventHandler {
         let now = Instant::now();
         match event {
             Event::KeepAliveTicked => vec![Command::Broadcast(Message::KeepAlive)],
-            Event::StatsTicked => vec![Command::UpdateStats(self.stats.clone())],
+            Event::StatsTicked => {
+                self.update_global_rates();
+                vec![Command::UpdateStats(self.stats.clone())]
+            }
 
             Event::ChokeTicked => {
                 let decision = self.choker.run();
@@ -102,9 +111,13 @@ impl EventHandler {
             }
 
             Event::StatsUpdated(addr, stats) => {
-                self.choker.update_peer_transfer_rate(addr, stats.download);
-                self.stats.upload_rate += stats.upload;
-                self.stats.download_rate += stats.download;
+                let config = &self.download.config;
+                let rates = self
+                    .peer_rates
+                    .entry(addr)
+                    .or_insert_with(|| PeerRates::new(config.display_rate_window, config.choking_rate_window));
+                rates.record(&stats);
+                self.choker.update_peer_transfer_rate(addr, rates.choking_download.rate());
                 Vec::new()
             }
 
@@ -153,6 +166,18 @@ impl EventHandler {
         commands
     }
 
+    /// Peers transfer in parallel, so the global rate is the sum of their rates.
+    fn update_global_rates(&mut self) {
+        let (upload, download) = self
+            .peer_rates
+            .values()
+            .fold((0.0, 0.0), |(upload, download), rates| {
+                (upload + rates.upload.rate().bps(), download + rates.download.rate().bps())
+            });
+        self.stats.upload_rate = TransferRate::from_bps(upload);
+        self.stats.download_rate = TransferRate::from_bps(download);
+    }
+
     fn request(&mut self, addr: SocketAddr, block: Block, now: Instant) -> Command {
         self.sweeper.block_requested(addr, block, now);
         Command::Send(addr, Message::Request(block))
@@ -162,6 +187,7 @@ impl EventHandler {
         self.choker.peer_disconnected(&addr);
         self.scheduler.peer_disconnected(&addr);
         self.sweeper.peer_disconnected(&addr);
+        self.peer_rates.remove(&addr);
         self.stats.connected_peers -= 1;
         Command::RemovePeer(addr)
     }
@@ -258,6 +284,31 @@ impl EventHandler {
     }
 }
 
+/// Rolling transfer rates of a single peer.
+struct PeerRates {
+    /// Short window, for reporting
+    upload: RollingRate,
+    download: RollingRate,
+    /// Longer window, for choking decisions
+    choking_download: RollingRate,
+}
+
+impl PeerRates {
+    fn new(display_window: std::time::Duration, choking_window: std::time::Duration) -> Self {
+        Self {
+            upload: RollingRate::new(display_window),
+            download: RollingRate::new(display_window),
+            choking_download: RollingRate::new(choking_window),
+        }
+    }
+
+    fn record(&mut self, stats: &PeerStats) {
+        self.upload.record(stats.upload);
+        self.download.record(stats.download);
+        self.choking_download.record(stats.download);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{client::tests::create_download, message::BlockData};
@@ -324,6 +375,74 @@ mod tests {
             handler.handle(Event::Disconnected(addr)),
             vec![Command::RemovePeer(addr)]
         );
+    }
+
+    fn peer_stats(download_kbps: i32, upload_kbps: i32) -> PeerStats {
+        PeerStats {
+            download: TransferRate::kbps(download_kbps),
+            upload: TransferRate::kbps(upload_kbps),
+        }
+    }
+
+    fn reported_stats(handler: &mut EventHandler) -> GlobalStats {
+        match handler.handle(Event::StatsTicked).as_slice() {
+            [Command::UpdateStats(stats)] => stats.clone(),
+            other => panic!("unexpected commands: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn global_rate_is_the_sum_of_peer_rates() {
+        let mut handler = create_event_handler();
+        let peer1 = "127.0.0.1:6881".parse().unwrap();
+        let peer2 = "127.0.0.2:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer1));
+        handler.handle(Event::ConnectionRequested(peer2));
+
+        handler.handle(Event::StatsUpdated(peer1, peer_stats(10, 1)));
+        handler.handle(Event::StatsUpdated(peer2, peer_stats(10, 3)));
+
+        let stats = reported_stats(&mut handler);
+        assert_eq!(stats.download_rate, TransferRate::kbps(20));
+        assert_eq!(stats.upload_rate, TransferRate::kbps(4));
+    }
+
+    #[test]
+    fn disconnected_peer_no_longer_counts_towards_rate() {
+        let mut handler = create_event_handler();
+        let peer1 = "127.0.0.1:6881".parse().unwrap();
+        let peer2 = "127.0.0.2:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer1));
+        handler.handle(Event::ConnectionRequested(peer2));
+        handler.handle(Event::StatsUpdated(peer1, peer_stats(10, 0)));
+        handler.handle(Event::StatsUpdated(peer2, peer_stats(10, 0)));
+
+        handler.handle(Event::Disconnected(peer2));
+
+        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(10));
+    }
+
+    #[test]
+    fn rate_reflects_recent_traffic_not_lifetime_average() {
+        let mut handler = create_event_handler();
+        let peer = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer));
+        let window = handler.download.config.display_rate_window.as_secs();
+
+        // A long fast stretch, then the peer slows down
+        for _ in 0..60 {
+            handler.handle(Event::StatsUpdated(peer, peer_stats(1000, 0)));
+        }
+        for _ in 0..window {
+            handler.handle(Event::StatsUpdated(peer, peer_stats(10, 0)));
+        }
+        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(10));
+
+        // The peer goes idle
+        for _ in 0..window {
+            handler.handle(Event::StatsUpdated(peer, peer_stats(0, 0)));
+        }
+        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(0));
     }
 
     fn create_event_handler() -> EventHandler {

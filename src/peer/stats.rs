@@ -1,18 +1,10 @@
-use std::ops::AddAssign;
-
 use crate::core::TransferRate;
 
-#[derive(Debug, Clone, Default)]
+/// Traffic with a single peer during one stats interval (not cumulative).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PeerStats {
     pub upload: TransferRate,
     pub download: TransferRate,
-}
-
-impl AddAssign for PeerStats {
-    fn add_assign(&mut self, rhs: Self) {
-        self.upload += rhs.upload;
-        self.download += rhs.download;
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]

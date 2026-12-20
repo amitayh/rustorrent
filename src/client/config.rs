@@ -40,6 +40,10 @@ pub struct Config {
     pub keep_alive_interval: Duration,
     /// Interval between statistics updates
     pub update_stats_interval: Duration,
+    /// Window over which the reported download/upload rates are averaged
+    pub display_rate_window: Duration,
+    /// Window over which peer download rates are averaged for choking decisions
+    pub choking_rate_window: Duration,
     /// Size of the event queue buffer
     pub events_buffer: usize,
     /// Size of the channel buffer for peer communication
@@ -89,6 +93,8 @@ impl Config {
             keep_alive_interval,
             choking_interval: Duration::from_secs(10),
             update_stats_interval: Duration::from_secs(1),
+            display_rate_window: Duration::from_secs(5),
+            choking_rate_window: Duration::from_secs(20),
             optimistic_choking_cycle: 3,
             block_size: Size::from_kibibytes(16),
             connect_timeout: Duration::from_secs(10),

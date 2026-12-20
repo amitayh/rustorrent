@@ -53,8 +53,7 @@ impl Choker {
     }
 
     pub fn update_peer_transfer_rate(&mut self, addr: SocketAddr, transfer_rate: TransferRate) {
-        let entry = self.transfer_rates.entry(addr).or_default();
-        *entry += transfer_rate;
+        self.transfer_rates.insert(addr, transfer_rate);
     }
 
     pub fn peer_disconnected(&mut self, addr: &SocketAddr) {

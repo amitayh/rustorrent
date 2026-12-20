@@ -105,27 +105,25 @@ async fn run<C: PeerConnector>(
     let socket = establish_connection(addr, socket, connector.as_ref(), handshake, config.connect_timeout).await?;
     let mut messages = Framed::new(socket, MessageCodec::new(max_size));
     let mut update_stats = tokio::time::interval(config.update_stats_interval);
-    let mut stats = PeerStats::default();
+    // Bytes transferred since the last stats report
+    let mut uploaded = 0;
+    let mut downloaded = 0;
+    let mut last_report = Instant::now();
 
     loop {
-        let start = Instant::now();
         tokio::select! {
             _ = cancellation_token.cancelled() => {
                 break;
             }
             Some(message) = rx.recv() => {
                 debug!("[{}] > sending {:?}", &addr, &message);
-                let message_size = Size::from_bytes(message.transport_bytes());
+                uploaded += message.transport_bytes();
                 messages.send(message).await?;
-                let elapsed = Instant::now() - start;
-                stats.upload += TransferRate(message_size, elapsed);
             },
             Some(message) = messages.next() => match message {
                 Ok(message) => {
                     debug!("[{}] < got {:?}", &addr, message);
-                    let elapsed = Instant::now() - start;
-                    let message_size = Size::from_bytes(message.transport_bytes());
-                    stats.download += TransferRate(message_size, elapsed);
+                    downloaded += message.transport_bytes();
                     let event = Event::MessageReceived(addr, message);
                     events_tx.send(event).await?;
                 }
@@ -138,7 +136,16 @@ async fn run<C: PeerConnector>(
                 }
             },
             _ = update_stats.tick() => {
-                events_tx.send(Event::StatsUpdated(addr, stats.clone())).await?;
+                // Use the actual time rather than the tick's scheduled instant: if the
+                // loop was blocked, delayed ticks fire late and in a burst.
+                let now = Instant::now();
+                let elapsed = now - last_report;
+                last_report = now;
+                let stats = PeerStats {
+                    upload: TransferRate(Size::from_bytes(std::mem::take(&mut uploaded)), elapsed),
+                    download: TransferRate(Size::from_bytes(std::mem::take(&mut downloaded)), elapsed),
+                };
+                events_tx.send(Event::StatsUpdated(addr, stats)).await?;
             },
         }
     }
