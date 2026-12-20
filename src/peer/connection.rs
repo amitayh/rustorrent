@@ -39,17 +39,23 @@ impl Connection {
         cancellation_token: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::channel(download.config.channel_buffer);
-        let token_clone = cancellation_token.clone();
+        let token = cancellation_token.clone();
         let join_handle = tokio::spawn(async move {
-            let result = run(addr, socket, connector, events_tx.clone(), rx, token_clone, &download).await;
+            // Cancelling drops the connection wherever it is: connecting, in the
+            // handshake, or blocked on a read, a write or a full event queue.
+            let result = tokio::select! {
+                result = run(addr, socket, connector, events_tx.clone(), rx, &download) => result,
+                _ = token.cancelled() => Ok(()),
+            };
             if let Err(err) = result {
                 warn!("[{}] error encountered during run: {}", addr, err);
             }
             info!("peer {} disconnected", addr);
-            events_tx
-                .send(Event::Disconnected(addr))
-                .await
-                .expect("channel should be open");
+            // Always the connection's last event. The channel is only closed
+            // when the client is shutting down, so nobody is left to tell.
+            if events_tx.send(Event::Disconnected(addr)).await.is_err() {
+                debug!("[{}] event loop is gone, not reporting disconnect", addr);
+            }
             Ok(())
         });
         Self {
@@ -61,12 +67,15 @@ impl Connection {
     }
 
     pub fn send(&self, message: Message) {
+        if self.cancellation_token.is_cancelled() {
+            // Closing: nothing more goes out
+            return;
+        }
         match self.tx.try_send(message) {
             Ok(_) => (),
             Err(TrySendError::Full(_)) => {
                 warn!("[{}] peer unresponsive, shutting down", &self.addr);
-                self.cancellation_token.cancel();
-                self.join_handle.abort();
+                self.close();
             }
             Err(TrySendError::Closed(_)) => {
                 warn!("[{}] sending message to disconnected peer", &self.addr);
@@ -74,9 +83,10 @@ impl Connection {
         }
     }
 
-    pub fn abort(self) {
+    /// Ask the connection to close. The task stops whatever it is doing and
+    /// sends `Event::Disconnected` as its last event.
+    pub fn close(&self) {
         self.cancellation_token.cancel();
-        self.join_handle.abort();
     }
 
     pub async fn join(self) -> anyhow::Result<()> {
@@ -91,7 +101,6 @@ async fn run<C: PeerConnector>(
     connector: Arc<C>,
     events_tx: Sender<Event>,
     mut rx: Receiver<Message>,
-    cancellation_token: CancellationToken,
     download: &Download,
 ) -> anyhow::Result<()> {
     let handshake = Handshake::new(
@@ -112,22 +121,23 @@ async fn run<C: PeerConnector>(
 
     loop {
         tokio::select! {
-            _ = cancellation_token.cancelled() => {
-                break;
-            }
             Some(message) = rx.recv() => {
                 debug!("[{}] > sending {:?}", &addr, &message);
                 uploaded += message.transport_bytes();
                 messages.send(message).await?;
             },
-            Some(message) = messages.next() => match message {
-                Ok(message) => {
+            message = messages.next() => match message {
+                None => {
+                    info!("[{}] socket closed, shutting down...", &addr);
+                    break;
+                }
+                Some(Ok(message)) => {
                     debug!("[{}] < got {:?}", &addr, message);
                     downloaded += message.transport_bytes();
                     let event = Event::MessageReceived(addr, message);
                     events_tx.send(event).await?;
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     warn!("[{}] failed to decode message: {}", &addr, err);
                     if err.kind() == ErrorKind::UnexpectedEof {
                         info!("[{}] socket closed, shutting down...", &addr);
@@ -192,4 +202,96 @@ async fn establish_connection<C: PeerConnector>(
         return Err(anyhow!("info hash mismatch"));
     }
     Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::DuplexStream;
+
+    use super::*;
+    use crate::client::tests::create_download;
+    use crate::message::BlockData;
+    use crate::peer::transport::TcpConnector;
+
+    const ADDR: &str = "127.0.0.1:6881";
+
+    fn spawn(socket: DuplexStream, token: CancellationToken) -> (Connection, Receiver<Event>, Arc<Download>) {
+        let download = Arc::new(create_download());
+        let (events_tx, events_rx) = mpsc::channel(16);
+        let connection = Connection::spawn(
+            ADDR.parse().unwrap(),
+            Some(Box::new(socket)),
+            Arc::new(TcpConnector),
+            events_tx,
+            Arc::clone(&download),
+            token,
+        );
+        (connection, events_rx, download)
+    }
+
+    /// Wait for the connection's `Disconnected`, skipping its stats reports
+    async fn disconnected(events: &mut Receiver<Event>) {
+        let wait = async {
+            loop {
+                match events.recv().await {
+                    Some(Event::Disconnected(addr)) => return addr,
+                    Some(_) => continue,
+                    None => panic!("connection ended without reporting Disconnected"),
+                }
+            }
+        };
+        let addr = timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("connection did not report Disconnected");
+        assert_eq!(addr, ADDR.parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn closing_during_the_handshake_reports_disconnected() {
+        // The peer never sends its handshake
+        let (ours, _theirs) = tokio::io::duplex(1024);
+        let token = CancellationToken::new();
+        let (_connection, mut events, _) = spawn(ours, token.clone());
+
+        token.cancel();
+
+        disconnected(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn peer_hanging_up_reports_disconnected() {
+        let (ours, mut theirs) = tokio::io::duplex(1024);
+        let (_connection, mut events, download) = spawn(ours, CancellationToken::new());
+        let handshake = Handshake::new(
+            download.torrent.info.info_hash.clone(),
+            download.config.client_id.clone(),
+        );
+        handshake.encode(&mut theirs).await.unwrap();
+        Handshake::decode(&mut theirs).await.unwrap();
+
+        drop(theirs);
+
+        disconnected(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn closing_while_blocked_on_a_write_reports_disconnected() {
+        let (ours, mut theirs) = tokio::io::duplex(64);
+        let token = CancellationToken::new();
+        let (connection, mut events, download) = spawn(ours, token.clone());
+        let handshake = Handshake::new(
+            download.torrent.info.info_hash.clone(),
+            download.config.client_id.clone(),
+        );
+        handshake.encode(&mut theirs).await.unwrap();
+        Handshake::decode(&mut theirs).await.unwrap();
+
+        // The peer stops reading, so writing a 16 KiB block blocks
+        let block = BlockData { piece: 0, offset: 0, data: vec![0; 16384] };
+        connection.tx.send(Message::Piece(block)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+
+        disconnected(&mut events).await;
+    }
 }

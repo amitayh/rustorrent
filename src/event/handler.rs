@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bit_set::BitSet;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use crate::peer::transport::BoxedStream;
 use tokio::time::Instant;
 
@@ -39,8 +39,10 @@ pub struct EventHandler {
     /// Tracks global download statistics
     stats: GlobalStats,
 
-    /// Recent transfer rates of each connected peer
-    peer_rates: HashMap<SocketAddr, PeerRates>,
+    /// Every peer connection that has not yet reported `Event::Disconnected`.
+    /// Peer events are checked against it before the choker, scheduler or
+    /// sweeper see them, so they only ever hear about live peers.
+    peers: HashMap<SocketAddr, Peer>,
 
     /// Set of pieces that this peer has
     has_pieces: BitSet,
@@ -61,7 +63,7 @@ impl EventHandler {
             scheduler,
             sweeper,
             stats,
-            peer_rates: HashMap::new(),
+            peers: HashMap::new(),
             has_pieces,
             download,
         }
@@ -73,6 +75,7 @@ impl EventHandler {
             Event::KeepAliveTicked => vec![Command::Broadcast(Message::KeepAlive)],
             Event::StatsTicked => {
                 self.update_global_rates();
+                self.stats.connected_peers = self.connected_peers().count();
                 vec![Command::UpdateStats(self.stats.clone())]
             }
 
@@ -94,7 +97,7 @@ impl EventHandler {
                 let mut commands = Vec::with_capacity(result.peers.len());
                 for addr in result.peers {
                     warn!("peer {} has been idle for too long", &addr);
-                    commands.push(self.disconnect(addr));
+                    commands.extend(self.close(addr));
                 }
                 for (addr, block) in result.blocks {
                     warn!("block requet timed out: {} - {:?}", &addr, &block);
@@ -106,18 +109,22 @@ impl EventHandler {
             }
 
             Event::MessageReceived(addr, message) => {
+                if self.connected_peer(&addr).is_none() {
+                    debug!("ignoring {:?} from {}, which is not connected", message, addr);
+                    return Vec::new();
+                }
                 self.sweeper.update_peer_activity(addr, now);
                 self.handle_message(addr, message, now)
             }
 
             Event::StatsUpdated(addr, stats) => {
-                let config = &self.download.config;
-                let rates = self
-                    .peer_rates
-                    .entry(addr)
-                    .or_insert_with(|| PeerRates::new(config.display_rate_window, config.choking_rate_window));
+                let Some(rates) = self.connected_peer(&addr) else {
+                    debug!("ignoring stats from {}, which is not connected", addr);
+                    return Vec::new();
+                };
                 rates.record(&stats);
-                self.choker.update_peer_transfer_rate(addr, rates.choking_download.rate());
+                let choking_rate = rates.choking_download.rate();
+                self.choker.update_peer_transfer_rate(addr, choking_rate);
                 Vec::new()
             }
 
@@ -149,7 +156,7 @@ impl EventHandler {
             Event::ConnectionAccepted(addr, socket) => {
                 self.establish_connection(addr, Some(socket))
             }
-            Event::Disconnected(addr) => vec![self.disconnect(addr)],
+            Event::Disconnected(addr) => self.disconnected(addr),
             Event::ShutdownRequested => vec![Command::Shutdown],
         }
     }
@@ -159,7 +166,14 @@ impl EventHandler {
         addr: SocketAddr,
         socket: Option<BoxedStream>,
     ) -> Vec<Command> {
-        self.stats.connected_peers += 1;
+        if self.peers.contains_key(&addr) {
+            // Already connected, or still closing: wait for its `Disconnected`
+            debug!("ignoring connection to {}, which already has one", addr);
+            return Vec::new();
+        }
+        let config = &self.download.config;
+        let rates = PeerRates::new(config.display_rate_window, config.choking_rate_window);
+        self.peers.insert(addr, Peer::Connected(Box::new(rates)));
         let mut commands = Vec::with_capacity(2);
         commands.push(Command::EstablishConnection(addr, socket));
         if !self.has_pieces.is_empty() {
@@ -172,8 +186,7 @@ impl EventHandler {
     /// Peers transfer in parallel, so the global rate is the sum of their rates.
     fn update_global_rates(&mut self) {
         let (upload, download) = self
-            .peer_rates
-            .values()
+            .connected_peers()
             .fold((0.0, 0.0), |(upload, download), rates| {
                 (upload + rates.upload.rate().bps(), download + rates.download.rate().bps())
             });
@@ -186,13 +199,48 @@ impl EventHandler {
         Command::Send(addr, Message::Request(block))
     }
 
-    fn disconnect(&mut self, addr: SocketAddr) -> Command {
-        self.choker.peer_disconnected(&addr);
-        self.scheduler.peer_disconnected(&addr);
-        self.sweeper.peer_disconnected(&addr);
-        self.peer_rates.remove(&addr);
-        self.stats.connected_peers -= 1;
-        Command::RemovePeer(addr)
+    /// The rates of a live peer, or `None` if its events should be ignored.
+    fn connected_peer(&mut self, addr: &SocketAddr) -> Option<&mut PeerRates> {
+        match self.peers.get_mut(addr) {
+            Some(Peer::Connected(rates)) => Some(rates.as_mut()),
+            Some(Peer::Closing) | None => None,
+        }
+    }
+
+    fn connected_peers(&self) -> impl Iterator<Item = &PeerRates> {
+        self.peers.values().filter_map(|peer| match peer {
+            Peer::Connected(rates) => Some(rates.as_ref()),
+            Peer::Closing => None,
+        })
+    }
+
+    /// We decided to drop a peer. Its work goes to other peers right away, but
+    /// the connection is only forgotten once it reports `Event::Disconnected`.
+    fn close(&mut self, addr: SocketAddr) -> Option<Command> {
+        self.connected_peer(&addr)?;
+        self.peers.insert(addr, Peer::Closing);
+        self.release(&addr);
+        Some(Command::Disconnect(addr))
+    }
+
+    /// A connection ended. This is the last event it sends.
+    fn disconnected(&mut self, addr: SocketAddr) -> Vec<Command> {
+        match self.peers.remove(&addr) {
+            Some(Peer::Connected(_)) => self.release(&addr),
+            Some(Peer::Closing) => (),
+            None => {
+                debug!("ignoring disconnect of {}, which is not connected", addr);
+                return Vec::new();
+            }
+        }
+        vec![Command::RemovePeer(addr)]
+    }
+
+    /// Forget everything the decision makers know about a peer.
+    fn release(&mut self, addr: &SocketAddr) {
+        self.choker.peer_disconnected(addr);
+        self.scheduler.peer_disconnected(addr);
+        self.sweeper.peer_disconnected(addr);
     }
 
     fn have(&mut self, addr: SocketAddr, piece: usize, now: Instant) -> Vec<Command> {
@@ -285,6 +333,14 @@ impl EventHandler {
             }
         }
     }
+}
+
+/// A peer connection, as the handler sees it.
+enum Peer {
+    /// Live: its events are handled
+    Connected(Box<PeerRates>),
+    /// We asked it to close: its events are ignored until it reports `Disconnected`
+    Closing,
 }
 
 /// Rolling transfer rates of a single peer.
@@ -473,6 +529,121 @@ mod tests {
         // Stats keep flowing while seeding
         let stats = reported_stats(&mut handler);
         assert!(stats.download_complete());
+    }
+
+    /// Let the peer go quiet past the idle timeout, then sweep
+    fn sweep_idle(handler: &mut EventHandler, addr: SocketAddr) -> Vec<Command> {
+        handler.handle(Event::MessageReceived(addr, Message::KeepAlive));
+        let timeout = handler.download.config.idle_peer_timeout;
+        let later = Instant::now() + timeout + std::time::Duration::from_secs(1);
+        handler.handle(Event::SweepTicked(later))
+    }
+
+    fn block_data(piece: usize) -> BlockData {
+        BlockData {
+            piece,
+            offset: 0,
+            data: vec![0; 16384],
+        }
+    }
+
+    #[test]
+    fn idle_peer_is_closed_then_removed_once_disconnected() {
+        let mut handler = create_event_handler();
+        let peer = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer));
+
+        assert_eq!(sweep_idle(&mut handler, peer), vec![Command::Disconnect(peer)]);
+        assert_eq!(reported_stats(&mut handler).connected_peers, 0);
+
+        assert_eq!(
+            handler.handle(Event::Disconnected(peer)),
+            vec![Command::RemovePeer(peer)]
+        );
+        assert_eq!(handler.handle(Event::Disconnected(peer)), vec![]);
+        assert_eq!(reported_stats(&mut handler).connected_peers, 0);
+    }
+
+    #[test]
+    fn late_events_from_a_closed_peer_are_ignored() {
+        let mut handler = create_event_handler();
+        let peer = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer));
+        handler.handle(Event::StatsUpdated(peer, peer_stats(10, 10)));
+        sweep_idle(&mut handler, peer);
+
+        // Events the peer had queued before its connection closed
+        let total_pieces = handler.download.torrent.info.total_pieces();
+        let late_events = vec![
+            Event::StatsUpdated(peer, peer_stats(10, 10)),
+            Event::MessageReceived(peer, Message::Have(0)),
+            Event::MessageReceived(peer, Message::Bitfield(BitSet::from_iter(0..total_pieces))),
+            Event::MessageReceived(peer, Message::Unchoke),
+            Event::MessageReceived(peer, Message::Interested),
+            Event::MessageReceived(peer, Message::Piece(block_data(0))),
+        ];
+        for event in late_events {
+            let description = format!("{:?}", event);
+            assert_eq!(handler.handle(event), vec![], "{}", description);
+        }
+
+        let stats = reported_stats(&mut handler);
+        assert_eq!(stats.download_rate, TransferRate::kbps(0));
+        assert_eq!(stats.upload_rate, TransferRate::kbps(0));
+    }
+
+    #[test]
+    fn events_from_unknown_peers_are_ignored() {
+        let mut handler = create_event_handler();
+        let stranger = "127.0.0.9:6881".parse().unwrap();
+
+        assert_eq!(handler.handle(Event::MessageReceived(stranger, Message::Have(0))), vec![]);
+        assert_eq!(handler.handle(Event::StatsUpdated(stranger, peer_stats(10, 0))), vec![]);
+        assert_eq!(handler.handle(Event::Disconnected(stranger)), vec![]);
+        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(0));
+    }
+
+    #[test]
+    fn piece_from_a_peer_that_never_unchoked_us_is_ignored() {
+        let mut handler = create_event_handler();
+        let peer = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer));
+
+        assert_eq!(
+            handler.handle(Event::MessageReceived(peer, Message::Piece(block_data(0)))),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn repeated_connection_requests_connect_once() {
+        let mut handler = create_event_handler();
+        let peer = "127.0.0.1:6881".parse().unwrap();
+
+        assert_eq!(
+            handler.handle(Event::ConnectionRequested(peer)),
+            vec![Command::EstablishConnection(peer, None)]
+        );
+        assert_eq!(handler.handle(Event::ConnectionRequested(peer)), vec![]);
+        let (socket, _) = tokio::io::duplex(64);
+        assert_eq!(handler.handle(Event::ConnectionAccepted(peer, Box::new(socket))), vec![]);
+        assert_eq!(reported_stats(&mut handler).connected_peers, 1);
+    }
+
+    #[test]
+    fn closing_peer_can_reconnect_only_after_it_disconnected() {
+        let mut handler = create_event_handler();
+        let peer = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer));
+        sweep_idle(&mut handler, peer);
+
+        assert_eq!(handler.handle(Event::ConnectionRequested(peer)), vec![]);
+        handler.handle(Event::Disconnected(peer));
+        assert_eq!(
+            handler.handle(Event::ConnectionRequested(peer)),
+            vec![Command::EstablishConnection(peer, None)]
+        );
+        assert_eq!(reported_stats(&mut handler).connected_peers, 1);
     }
 
     fn create_event_handler() -> EventHandler {

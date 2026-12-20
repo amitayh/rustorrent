@@ -15,6 +15,9 @@ pub enum Command {
     Broadcast(Message),
     Upload(SocketAddr, Block),
     IntegrateBlock(BlockData),
+    /// Ask a peer's connection to close; it reports `Event::Disconnected` once it has
+    Disconnect(SocketAddr),
+    /// Forget a connection that has reported `Event::Disconnected`
     RemovePeer(SocketAddr),
     UpdateStats(GlobalStats),
     /// The last missing piece was verified: notify the application, once
@@ -39,6 +42,7 @@ impl std::fmt::Debug for Command {
                 block.offset,
                 block.data.len()
             ),
+            Self::Disconnect(addr) => write!(f, "Disconnect({:?})", addr),
             Self::RemovePeer(addr) => write!(f, "RemovePeer({:?})", addr),
             Self::UpdateStats(stats) => write!(f, "UpdateStats({:?})", stats),
             Self::DownloadComplete => write!(f, "DownloadComplete"),
@@ -61,6 +65,7 @@ impl PartialEq for Command {
                 addr1 == addr2 && block1 == block2
             }
             (Self::IntegrateBlock(block1), Self::IntegrateBlock(block2)) => block1 == block2,
+            (Self::Disconnect(addr1), Self::Disconnect(addr2)) => addr1 == addr2,
             (Self::RemovePeer(addr1), Self::RemovePeer(addr2)) => addr1 == addr2,
             (Self::UpdateStats(stats1), Self::UpdateStats(stats2)) => stats1 == stats2,
             (Self::DownloadComplete, Self::DownloadComplete) => true,

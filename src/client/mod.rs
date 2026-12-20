@@ -111,6 +111,10 @@ async fn run<L, C>(
         }
     }
 
+    // Nobody reads events any more: close the queue so tasks that are still
+    // reporting (such as a peer's final `Disconnected`) fail fast instead of
+    // waiting forever for room.
+    drop(rx);
     executor.join().await;
 }
 

@@ -152,9 +152,12 @@ impl Scheduler {
         self.available_pieces.insert(available_piece);
     }
 
+    /// Whether we asked this peer for this block. A peer we never assigned any
+    /// blocks to (it has not unchoked us) sent it unrequested.
     pub fn block_in_flight(&self, addr: &SocketAddr, block: &Block) -> bool {
-        let peer = self.peers.get(addr).expect("invalid peer");
-        peer.assigned_blocks.contains(block)
+        self.peers
+            .get(addr)
+            .is_some_and(|peer| peer.assigned_blocks.contains(block))
     }
 
     pub fn peer_disconnected(&mut self, addr: &SocketAddr) {

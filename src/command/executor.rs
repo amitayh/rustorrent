@@ -83,6 +83,8 @@ impl<C: PeerConnector> CommandExecutor<C> {
 
             Command::Broadcast(message) => self.connection_manager.broadcast(message),
 
+            Command::Disconnect(addr) => self.connection_manager.close(&addr),
+
             Command::RemovePeer(addr) => self.connection_manager.remove(&addr),
 
             Command::Upload(addr, block) => {

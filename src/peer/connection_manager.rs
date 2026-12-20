@@ -52,9 +52,16 @@ impl<C: PeerConnector> ConnectionManager<C> {
         self.peers.insert(addr, conn);
     }
 
+    /// Ask a connection to close. Its entry stays until it reports
+    /// `Event::Disconnected` and the handler asks to remove it.
+    pub fn close(&self, addr: &SocketAddr) {
+        self.peer(addr).close();
+    }
+
+    /// Forget a connection that has reported `Event::Disconnected`: its task
+    /// has already finished.
     pub fn remove(&mut self, addr: &SocketAddr) {
-        let peer = self.peers.remove(addr).expect("invalid peer");
-        peer.abort();
+        self.peers.remove(addr).expect("invalid peer");
     }
 
     pub fn peer_tx(&self, addr: &SocketAddr) -> Sender<Message> {
