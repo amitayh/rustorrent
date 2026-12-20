@@ -17,6 +17,8 @@ pub enum Command {
     IntegrateBlock(BlockData),
     RemovePeer(SocketAddr),
     UpdateStats(GlobalStats),
+    /// The last missing piece was verified: notify the application, once
+    DownloadComplete,
     Shutdown,
 }
 
@@ -39,6 +41,7 @@ impl std::fmt::Debug for Command {
             ),
             Self::RemovePeer(addr) => write!(f, "RemovePeer({:?})", addr),
             Self::UpdateStats(stats) => write!(f, "UpdateStats({:?})", stats),
+            Self::DownloadComplete => write!(f, "DownloadComplete"),
             Self::Shutdown => write!(f, "Shutdown"),
         }
     }
@@ -60,6 +63,7 @@ impl PartialEq for Command {
             (Self::IntegrateBlock(block1), Self::IntegrateBlock(block2)) => block1 == block2,
             (Self::RemovePeer(addr1), Self::RemovePeer(addr2)) => addr1 == addr2,
             (Self::UpdateStats(stats1), Self::UpdateStats(stats2)) => stats1 == stats2,
+            (Self::DownloadComplete, Self::DownloadComplete) => true,
             (Self::Shutdown, Self::Shutdown) => true,
             _ => false,
         }

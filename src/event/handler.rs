@@ -129,6 +129,9 @@ impl EventHandler {
                 for not_interesting in self.scheduler.client_has_piece(piece) {
                     commands.push(Command::Send(not_interesting, Message::NotInterested));
                 }
+                if self.stats.download_complete() {
+                    commands.push(Command::DownloadComplete);
+                }
                 commands
             }
 
@@ -443,6 +446,33 @@ mod tests {
             handler.handle(Event::StatsUpdated(peer, peer_stats(0, 0)));
         }
         assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(0));
+    }
+
+    #[test]
+    fn download_complete_is_reported_once_when_the_last_piece_completes() {
+        let mut handler = create_event_handler();
+        let total_pieces = handler.download.torrent.info.total_pieces();
+        // A seeder unchokes us, so every piece becomes active (completed pieces always were)
+        let seeder = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(seeder));
+        let all_pieces = BitSet::from_iter(0..total_pieces);
+        handler.handle(Event::MessageReceived(seeder, Message::Bitfield(all_pieces)));
+        handler.handle(Event::MessageReceived(seeder, Message::Unchoke));
+
+        for piece in 0..total_pieces - 1 {
+            let commands = handler.handle(Event::PieceCompleted(piece));
+            assert!(!commands.contains(&Command::DownloadComplete), "piece {}", piece);
+        }
+
+        let commands = handler.handle(Event::PieceCompleted(total_pieces - 1));
+        assert_eq!(
+            commands.iter().filter(|c| **c == Command::DownloadComplete).count(),
+            1
+        );
+
+        // Stats keep flowing while seeding
+        let stats = reported_stats(&mut handler);
+        assert!(stats.download_complete());
     }
 
     fn create_event_handler() -> EventHandler {

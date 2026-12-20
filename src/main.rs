@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Some(notification) = client.notifications.recv() => match notification {
                 Notification::DownloadComplete => {
-                    info!("download complete!");
+                    println!("Download complete, seeding (ctrl-c to stop)");
                 },
                 Notification::Stats(stats) => {
                     println!(

@@ -100,12 +100,10 @@ impl<C: PeerConnector> CommandExecutor<C> {
             Command::UpdateStats(stats) => {
                 self.tracker
                     .update_progress(stats.downloaded, stats.uploaded);
-                self.send_notification(if stats.download_complete() {
-                    Notification::DownloadComplete
-                } else {
-                    Notification::Stats(stats)
-                });
+                self.send_notification(Notification::Stats(stats));
             }
+
+            Command::DownloadComplete => self.send_notification(Notification::DownloadComplete),
 
             Command::Shutdown => {
                 self.send_notification(Notification::ShuttingDown);
