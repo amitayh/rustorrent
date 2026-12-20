@@ -29,6 +29,8 @@ pub enum Event {
     PieceCompleted(usize),
     /// A downloaded piece failed hash verification
     PieceVerificationFailed(usize),
+    /// A verified piece could not be written to disk
+    StorageFailed(usize, std::io::Error),
     /// Initiate connection to a peer
     ConnectionRequested(SocketAddr),
     /// Accept an incoming connection from a peer
@@ -50,6 +52,7 @@ impl std::fmt::Debug for Event {
             Self::StatsUpdated(addr, stats) => f.debug_tuple("StatsUpdated").field(addr).field(stats).finish(),
             Self::PieceCompleted(piece) => f.debug_tuple("PieceCompleted").field(piece).finish(),
             Self::PieceVerificationFailed(piece) => f.debug_tuple("PieceVerificationFailed").field(piece).finish(),
+            Self::StorageFailed(piece, err) => f.debug_tuple("StorageFailed").field(piece).field(err).finish(),
             Self::ConnectionRequested(addr) => f.debug_tuple("ConnectionRequested").field(addr).finish(),
             Self::ConnectionAccepted(addr, _) => write!(f, "ConnectionAccepted({:?}, <stream>)", addr),
             Self::Disconnected(addr) => f.debug_tuple("Disconnected").field(addr).finish(),

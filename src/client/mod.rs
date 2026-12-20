@@ -8,11 +8,11 @@ pub use download::*;
 pub use notification::*;
 use timers::Timers;
 
+use std::fs::{File, OpenOptions};
 use std::sync::Arc;
 
 use bit_set::BitSet;
 use log::trace;
-use tokio::fs::OpenOptions;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
@@ -45,13 +45,11 @@ impl Client {
                 BitSet::with_capacity(total_pieces)
             }
         };
-        if !seeding {
-            create_empty_file(&download).await.unwrap();
-        }
+        let file = Arc::new(open_storage(&download, seeding).unwrap());
 
         let (tx, rx) = mpsc::channel(download.config.channel_buffer);
         let join_handle = tokio::spawn(async move {
-            run(listener, connector, download, has_pieces, tx, cancellation_token).await
+            run(listener, connector, download, file, has_pieces, tx, cancellation_token).await
         });
 
         Self {
@@ -70,6 +68,7 @@ async fn run<L, C>(
     listener: L,
     connector: C,
     download: Arc<Download>,
+    file: Arc<File>,
     has_pieces: BitSet,
     notifications: Sender<Notification>,
     cancellation_token: CancellationToken,
@@ -84,6 +83,7 @@ async fn run<L, C>(
         tx,
         notifications,
         connector,
+        file,
         cancellation_token.clone(),
     );
     let mut timers = Timers::new(&download.config);
@@ -114,18 +114,23 @@ async fn run<L, C>(
     executor.join().await;
 }
 
-async fn create_empty_file(download: &Download) -> anyhow::Result<()> {
+/// Open the download file once, to be shared by the reader and writer.
+///
+/// When leeching, the file is created (or truncated) and pre-allocated to the
+/// torrent's total size. When seeding, the existing file is opened read-only.
+fn open_storage(download: &Download, seeding: bool) -> anyhow::Result<File> {
+    let path = &download.config.download_path;
+    if seeding {
+        return Ok(File::open(path)?);
+    }
     let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(true)
-        .open(&download.config.download_path)
-        .await?;
-
-    file.set_len(download.torrent.info.total_size() as u64)
-        .await?;
-
-    Ok(())
+        .open(path)?;
+    file.set_len(download.torrent.info.total_size() as u64)?;
+    Ok(file)
 }
 
 #[cfg(test)]

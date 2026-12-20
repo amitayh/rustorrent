@@ -1,7 +1,7 @@
+use std::fs::File;
 use std::sync::Arc;
 
 use log::warn;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
@@ -24,7 +24,7 @@ pub struct CommandExecutor<C> {
     /// Reader for accessing downloaded file data
     reader: Arc<FileReader>,
     /// Writer for saving downloaded pieces to disk
-    writer: Arc<Mutex<FileWriter>>,
+    writer: FileWriter,
     /// Tracker connection for peer discovery and stats reporting
     tracker: Tracker,
     /// DHT node for decentralized peer discovery
@@ -39,13 +39,19 @@ impl<C: PeerConnector> CommandExecutor<C> {
         events: Sender<Event>,
         notifications: Sender<Notification>,
         connector: C,
+        file: Arc<File>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let reader = Arc::new(FileReader::new(Arc::clone(&download)));
-        let writer = Arc::new(Mutex::new(FileWriter::new(
+        let reader = Arc::new(FileReader::new(
+            Arc::clone(&file),
+            download.torrent.info.piece_size,
+        ));
+        let writer = FileWriter::spawn(
             Arc::clone(&download),
+            file,
             events.clone(),
-        )));
+            cancellation_token.clone(),
+        );
         let tracker = Tracker::spawn(
             Arc::clone(&download),
             events.clone(),
@@ -82,13 +88,14 @@ impl<C: PeerConnector> CommandExecutor<C> {
             Command::Upload(addr, block) => {
                 let reader = Arc::clone(&self.reader);
                 let tx = self.connection_manager.peer_tx(&addr);
-                tokio::spawn(async move { reader.read(block, tx).await });
+                tokio::spawn(async move {
+                    if let Err(err) = reader.read(block, tx).await {
+                        warn!("[{}] failed uploading {:?}: {}", addr, block, err);
+                    }
+                });
             }
 
-            Command::IntegrateBlock(block_data) => {
-                let writer = Arc::clone(&self.writer);
-                tokio::spawn(async move { writer.lock().await.write(block_data).await });
-            }
+            Command::IntegrateBlock(block_data) => self.writer.write(block_data),
 
             Command::UpdateStats(stats) => {
                 self.tracker
@@ -115,6 +122,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
         if let Err(err) = self.dht.join().await {
             warn!("error encountered while shutting down DHT: {:?}", err);
         }
+        self.writer.join().await;
         self.connection_manager.join().await;
     }
 

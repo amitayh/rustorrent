@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bit_set::BitSet;
-use log::{info, warn};
+use log::{error, info, warn};
 use crate::peer::transport::BoxedStream;
 use tokio::time::Instant;
 
@@ -122,6 +122,11 @@ impl EventHandler {
             Event::PieceVerificationFailed(piece) => {
                 self.scheduler.invalidate(piece);
                 Vec::new()
+            }
+
+            Event::StorageFailed(piece, err) => {
+                error!("failed storing piece {}: {}, shutting down", piece, err);
+                vec![Command::Shutdown]
             }
 
             Event::ConnectionRequested(addr) => self.establish_connection(addr, None),
