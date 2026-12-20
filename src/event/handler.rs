@@ -253,7 +253,7 @@ impl EventHandler {
                     warn!("{} requested block which is not available", addr);
                     return Vec::new();
                 }
-                self.stats.uploaded += self.download.torrent.info.piece_size(block.piece);
+                self.stats.uploaded += block.length;
                 vec![Command::Upload(addr, block)]
             }
 
