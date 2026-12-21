@@ -17,7 +17,7 @@ use available_pieces::{AvailablePiece, AvailablePieces};
 ///
 /// Owns the pieces we still need that are not started yet, by how many
 /// connected peers have them.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RarestFirst {
     /// Pieces that no connected peer has announced (with Have / Bitfield messages)
     orphan: BitSet,
@@ -64,7 +64,12 @@ impl PickStrategy for RarestFirst {
         }
     }
 
-    fn piece_failed(&mut self, piece: usize, peers_with_piece: HashSet<SocketAddr>) {
+    fn piece_failed(
+        &mut self,
+        _active: &mut ActivePieces,
+        piece: usize,
+        peers_with_piece: HashSet<SocketAddr>,
+    ) {
         if peers_with_piece.is_empty() {
             self.orphan.insert(piece);
         } else {
@@ -95,7 +100,20 @@ impl PickStrategy for RarestFirst {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use crate::client::TorrentContext;
+    use crate::client::tests::{test_config, test_metainfo};
+
     use super::*;
+
+    fn active_pieces() -> ActivePieces {
+        let context = TorrentContext {
+            metainfo: test_metainfo(),
+            config: test_config("/tmp"),
+        };
+        ActivePieces::new(Arc::new(context))
+    }
 
     fn peer(i: u8) -> SocketAddr {
         format!("127.0.0.{}:6881", i).parse().unwrap()
@@ -136,7 +154,7 @@ mod tests {
         let mut strategy = RarestFirst::new([]);
         assert!(strategy.all_started());
 
-        strategy.piece_failed(0, HashSet::new());
+        strategy.piece_failed(&mut active_pieces(), 0, HashSet::new());
 
         assert!(!strategy.is_available(0));
         assert!(!strategy.all_started());
@@ -147,7 +165,7 @@ mod tests {
     fn failed_piece_with_peers_is_available() {
         let mut strategy = RarestFirst::new([]);
 
-        strategy.piece_failed(0, HashSet::from([peer(1)]));
+        strategy.piece_failed(&mut active_pieces(), 0, HashSet::from([peer(1)]));
 
         assert!(strategy.is_available(0));
     }

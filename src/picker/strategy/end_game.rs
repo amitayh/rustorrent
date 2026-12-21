@@ -2,49 +2,45 @@ use std::{collections::HashSet, net::SocketAddr};
 
 use crate::message::Block;
 use crate::picker::active_pieces::ActivePieces;
-use crate::picker::strategy::{PickStrategy, RarestFirst};
+use crate::picker::strategy::PickStrategy;
 
 /// The strategy for the end of a download, once every block we still need is
 /// requested. A few slow peers could hold up those last blocks, so blocks in
 /// flight are requested from other peers too. The first copy to arrive wins
 /// and the other requests are cancelled.
 ///
-/// Blocks no peer is asked for still come first, from the `RarestFirst` it
-/// took over: a piece that fails verification needs them again.
+/// Every piece we still need is being downloaded, so there is no piece to
+/// choose and nothing to rank by rarity: a piece that fails verification is
+/// started again at once. Blocks no peer is asked for still come first.
 #[derive(Debug)]
 pub struct EndGame {
-    /// The pieces not started yet, and the blocks no peer is asked for
-    rarest_first: RarestFirst,
-
     /// The most peers one block is requested from at once
     max_requesters: usize,
 }
 
 impl EndGame {
-    pub fn new(rarest_first: RarestFirst, max_requesters: usize) -> Self {
-        Self {
-            rarest_first,
-            max_requesters,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn is_available(&self, piece: usize) -> bool {
-        self.rarest_first.is_available(piece)
+    pub fn new(max_requesters: usize) -> Self {
+        Self { max_requesters }
     }
 }
 
 impl PickStrategy for EndGame {
-    fn peer_has_piece(&mut self, piece: usize, addr: SocketAddr) -> bool {
-        self.rarest_first.peer_has_piece(piece, addr)
+    fn peer_has_piece(&mut self, _piece: usize, _addr: SocketAddr) -> bool {
+        // Every piece we still need is active, and the picker handles those
+        false
     }
 
-    fn peer_lost_piece(&mut self, piece: usize, addr: &SocketAddr) {
-        self.rarest_first.peer_lost_piece(piece, addr);
+    fn peer_lost_piece(&mut self, piece: usize, _addr: &SocketAddr) {
+        unreachable!("in end game, piece {piece} we still need must be active");
     }
 
-    fn piece_failed(&mut self, piece: usize, peers_with_piece: HashSet<SocketAddr>) {
-        self.rarest_first.piece_failed(piece, peers_with_piece);
+    fn piece_failed(
+        &mut self,
+        active: &mut ActivePieces,
+        piece: usize,
+        peers_with_piece: HashSet<SocketAddr>,
+    ) {
+        active.start(piece, peers_with_piece);
     }
 
     fn pick(
@@ -54,9 +50,7 @@ impl PickStrategy for EndGame {
         n: usize,
         picked: &mut Vec<Block>,
     ) {
-        let before = picked.len();
-        self.rarest_first.pick(active, addr, n, picked);
-        let left = n - (picked.len() - before);
+        let left = n - active.take_pending(addr, n, picked);
         if left == 0 {
             return;
         }

@@ -175,7 +175,7 @@ impl PiecePicker {
         // Downloaded again from scratch, as if it was never started
         let piece = self.active.remove(piece);
         self.strategy
-            .piece_failed(piece.index, piece.peers_with_piece);
+            .piece_failed(&mut self.active, piece.index, piece.peers_with_piece);
         self.check_invariants();
     }
 
@@ -870,6 +870,27 @@ mod tests {
         assert_eq!(
             blocks[2..].iter().copied().collect::<HashSet<_>>(),
             blocks_of(&picker, 1..6)
+        );
+    }
+
+    #[test]
+    fn piece_that_fails_in_end_game_after_its_peers_left_resumes_with_a_new_peer() {
+        let mut picker = end_game_picker(64, 2);
+        seeder_unchokes(&mut picker, peer(1));
+        for block in blocks_of(&picker, 0..1) {
+            picker.block_downloaded(&peer(1), &block);
+        }
+        picker.peer_disconnected(&peer(1));
+        picker.piece_failed(0);
+        assert!(picker.in_end_game());
+
+        assert_eq!(
+            picker.peer_has_piece(peer(2), 0),
+            PickResult::ExpressInterest
+        );
+        assert_eq!(
+            sent(picker.peer_unchoked(peer(2))),
+            vec![Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
         );
     }
 

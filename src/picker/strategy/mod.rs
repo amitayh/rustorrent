@@ -1,7 +1,7 @@
 mod end_game;
 mod rarest_first;
 
-use std::{collections::HashSet, mem, net::SocketAddr};
+use std::{collections::HashSet, net::SocketAddr};
 
 use crate::message::Block;
 use crate::picker::active_pieces::ActivePieces;
@@ -23,8 +23,14 @@ pub trait PickStrategy {
     fn peer_lost_piece(&mut self, piece: usize, addr: &SocketAddr);
 
     /// `piece` failed verification, and the peers in `peers_with_piece` have
-    /// it: it is to be downloaded again from scratch.
-    fn piece_failed(&mut self, piece: usize, peers_with_piece: HashSet<SocketAddr>);
+    /// it: it is to be downloaded again from scratch, either queued or started
+    /// in `active` at once.
+    fn piece_failed(
+        &mut self,
+        active: &mut ActivePieces,
+        piece: usize,
+        peers_with_piece: HashSet<SocketAddr>,
+    );
 
     /// Append to `picked` up to `n` blocks to request from `addr`, starting
     /// pieces in `active` as needed.
@@ -61,14 +67,14 @@ impl Strategy {
             && active.all_requested()
     }
 
-    /// Switch to end game, for the rest of the download. The pieces not
-    /// started yet move over as they are.
+    /// Switch to end game, for the rest of the download. Every piece we still
+    /// need is started by now, so the rarest-first queue is empty and dropped.
     pub fn enter_end_game(&mut self, max_requesters: usize) {
         let Strategy::RarestFirst(rarest_first) = self else {
             panic!("already in end game");
         };
-        let rarest_first = mem::take(rarest_first);
-        *self = Strategy::EndGame(EndGame::new(rarest_first, max_requesters));
+        assert!(rarest_first.all_started(), "pieces left to start");
+        *self = Strategy::EndGame(EndGame::new(max_requesters));
     }
 
     #[cfg(test)]
@@ -80,7 +86,7 @@ impl Strategy {
     pub fn is_available(&self, piece: usize) -> bool {
         match self {
             Strategy::RarestFirst(strategy) => strategy.is_available(piece),
-            Strategy::EndGame(strategy) => strategy.is_available(piece),
+            Strategy::EndGame(_) => false,
         }
     }
 }
@@ -100,10 +106,17 @@ impl PickStrategy for Strategy {
         }
     }
 
-    fn piece_failed(&mut self, piece: usize, peers_with_piece: HashSet<SocketAddr>) {
+    fn piece_failed(
+        &mut self,
+        active: &mut ActivePieces,
+        piece: usize,
+        peers_with_piece: HashSet<SocketAddr>,
+    ) {
         match self {
-            Strategy::RarestFirst(strategy) => strategy.piece_failed(piece, peers_with_piece),
-            Strategy::EndGame(strategy) => strategy.piece_failed(piece, peers_with_piece),
+            Strategy::RarestFirst(strategy) => {
+                strategy.piece_failed(active, piece, peers_with_piece)
+            }
+            Strategy::EndGame(strategy) => strategy.piece_failed(active, piece, peers_with_piece),
         }
     }
 
