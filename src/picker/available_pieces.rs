@@ -3,7 +3,6 @@ use std::{
     net::SocketAddr,
 };
 
-use crate::picker::active_pieces::ActivePiece;
 use crate::picker::availability::Availability;
 
 /// Tracks pieces that are available from peers but not yet selected for download.
@@ -111,13 +110,6 @@ impl AvailablePiece {
         Self {
             index,
             peers_with_piece: HashSet::from_iter([addr]),
-        }
-    }
-
-    pub fn from(piece: ActivePiece) -> Self {
-        Self {
-            index: piece.index,
-            peers_with_piece: piece.peers_with_piece,
         }
     }
 

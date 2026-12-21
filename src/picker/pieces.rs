@@ -7,14 +7,10 @@ use crate::message::Block;
 use crate::picker::active_pieces::{ActivePiece, ActivePieces};
 use crate::picker::availability::Availability;
 use crate::picker::available_pieces::{AvailablePiece, AvailablePieces};
-use crate::picker::block_iter::BlockIter;
 
 /// Every piece we still need, by how far along it is: no connected peer has
 /// it (orphan), some peer has it (available), or it is being downloaded (active).
 pub struct Pieces {
-    /// The torrent and the settings, to split pieces into blocks
-    context: Arc<TorrentContext>,
-
     /// Pieces that no peer has announced to have yet (with a Have / Bitfield messages)
     orphan: BitSet,
 
@@ -30,10 +26,9 @@ impl Pieces {
         let total_pieces = context.metainfo.info.total_pieces();
         let missing_pieces = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
         Self {
-            context,
             orphan: BitSet::from_iter(missing_pieces),
             available: AvailablePieces::new(),
-            active: ActivePieces::new(),
+            active: ActivePieces::new(context),
         }
     }
 
@@ -94,10 +89,7 @@ impl Pieces {
     /// Start downloading the rarest available piece that `addr` has.
     pub fn activate_rarest(&mut self, addr: &SocketAddr) -> Option<&mut ActivePiece> {
         let piece = self.available.take_next(addr)?;
-        let index = piece.index;
-        let blocks = BlockIter::for_piece(&self.context, index);
-        self.active.insert(index, ActivePiece::new(piece, blocks));
-        Some(self.active.get_mut(index))
+        Some(self.active.start(piece.index, piece.peers_with_piece))
     }
 
     /// The piece was downloaded and verified.
@@ -108,7 +100,10 @@ impl Pieces {
     /// The piece failed verification: it is downloaded again from scratch.
     pub fn fail(&mut self, piece: usize) {
         let piece = self.active.remove(piece);
-        self.available.insert(AvailablePiece::from(piece));
+        self.available.insert(AvailablePiece {
+            index: piece.index,
+            peers_with_piece: piece.peers_with_piece,
+        });
     }
 
     #[cfg(test)]

@@ -1,10 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
+    sync::Arc,
 };
 
+use crate::client::TorrentContext;
 use crate::message::Block;
-use crate::picker::available_pieces::AvailablePiece;
 use crate::picker::block_iter::BlockIter;
 
 /// The peers a block is requested from: one, or a few in end game.
@@ -17,19 +18,41 @@ pub type Requesters = Vec<SocketAddr>;
 ///
 /// The active pieces are tracked separately from available pieces to manage the state of ongoing
 /// downloads, including block assignments, peer availability, and download progress.
-pub struct ActivePieces(HashMap<usize, ActivePiece>);
+pub struct ActivePieces {
+    /// The torrent and the settings, to split pieces into blocks
+    context: Arc<TorrentContext>,
+    pieces: HashMap<usize, ActivePiece>,
+}
 
 impl ActivePieces {
-    pub fn new() -> Self {
-        Self(HashMap::new())
+    pub fn new(context: Arc<TorrentContext>) -> Self {
+        Self {
+            context,
+            pieces: HashMap::new(),
+        }
     }
 
-    pub fn insert(&mut self, index: usize, piece: ActivePiece) {
-        self.0.insert(index, piece);
+    /// Start downloading `index`, which the peers in `peers_with_piece` have.
+    pub fn start(
+        &mut self,
+        index: usize,
+        peers_with_piece: HashSet<SocketAddr>,
+    ) -> &mut ActivePiece {
+        let blocks = BlockIter::for_piece(&self.context, index);
+        self.insert(ActivePiece::new(index, peers_with_piece, blocks))
+    }
+
+    fn insert(&mut self, piece: ActivePiece) -> &mut ActivePiece {
+        let index = piece.index;
+        assert!(
+            self.pieces.insert(index, piece).is_none(),
+            "piece already active"
+        );
+        self.get_mut(index)
     }
 
     pub fn get_mut(&mut self, piece: usize) -> &mut ActivePiece {
-        self.0.get_mut(&piece).expect("invalid piece")
+        self.pieces.get_mut(&piece).expect("invalid piece")
     }
 
     pub fn peer_has_piece(&mut self, piece: usize, addr: SocketAddr) {
@@ -45,12 +68,12 @@ impl ActivePieces {
     }
 
     pub fn contains(&self, piece: usize) -> bool {
-        self.0.contains_key(&piece)
+        self.pieces.contains_key(&piece)
     }
 
     /// Stop tracking a piece. All of its blocks must have arrived.
     pub fn remove(&mut self, piece: usize) -> ActivePiece {
-        let piece = self.0.remove(&piece).expect("invalid piece");
+        let piece = self.pieces.remove(&piece).expect("invalid piece");
         assert!(piece.in_flight.is_empty(), "piece has blocks in flight");
         piece
     }
@@ -68,29 +91,29 @@ impl ActivePieces {
 
     /// The pieces being downloaded that `addr` has.
     pub fn pieces_of(&self, addr: &SocketAddr) -> impl Iterator<Item = &ActivePiece> {
-        self.0
+        self.pieces
             .values()
             .filter(|piece| piece.peers_with_piece.contains(addr))
     }
 
     /// Whether every block of every piece being downloaded has been requested.
     pub fn all_requested(&self) -> bool {
-        self.0.values().all(|piece| !piece.has_pending())
+        self.pieces.values().all(|piece| !piece.has_pending())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.pieces.is_empty()
     }
 
     fn peer_pieces(&mut self, addr: &SocketAddr) -> impl Iterator<Item = &mut ActivePiece> {
-        self.0
+        self.pieces
             .values_mut()
             .filter(|piece| piece.peers_with_piece.contains(addr))
     }
 
     #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = &ActivePiece> {
-        self.0.values()
+        self.pieces.values()
     }
 }
 
@@ -108,13 +131,13 @@ pub struct ActivePiece {
 }
 
 impl ActivePiece {
-    pub fn new(piece: AvailablePiece, blocks: BlockIter) -> Self {
+    pub fn new(index: usize, peers_with_piece: HashSet<SocketAddr>, blocks: BlockIter) -> Self {
         Self {
-            index: piece.index,
+            index,
+            peers_with_piece,
             unassigned_blocks: blocks,
             released_blocks: Vec::new(),
             in_flight: HashMap::new(),
-            peers_with_piece: piece.peers_with_piece,
         }
     }
 
@@ -188,11 +211,25 @@ impl ActivePiece {
 
 #[cfg(test)]
 mod tests {
+    use crate::client::tests::{test_config, test_metainfo};
+
     use super::*;
+
+    fn active_pieces() -> ActivePieces {
+        let context = TorrentContext {
+            metainfo: test_metainfo(),
+            config: test_config("/tmp"),
+        };
+        ActivePieces::new(Arc::new(context))
+    }
+
+    fn piece(index: usize, addr: SocketAddr, blocks: BlockIter) -> ActivePiece {
+        ActivePiece::new(index, HashSet::from([addr]), blocks)
+    }
 
     #[test]
     fn no_pieces_to_assign_from() {
-        let mut pieces = ActivePieces::new();
+        let mut pieces = active_pieces();
         let addr = "127.0.0.1:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
@@ -204,13 +241,11 @@ mod tests {
 
     #[test]
     fn assign_one_piece() {
-        let mut pieces = ActivePieces::new();
+        let mut pieces = active_pieces();
         let addr = "127.0.0.1:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
-        let piece = AvailablePiece::new(0, addr);
-        let piece_blocks = BlockIter::new(0, 8, 8);
-        pieces.insert(0, ActivePiece::new(piece, piece_blocks));
+        pieces.insert(piece(0, addr, BlockIter::new(0, 8, 8)));
 
         let assigned = pieces.take_pending(&addr, 1, &mut blocks);
 
@@ -220,13 +255,11 @@ mod tests {
 
     #[test]
     fn assign_multiple_pieces() {
-        let mut pieces = ActivePieces::new();
+        let mut pieces = active_pieces();
         let addr = "127.0.0.1:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
-        let piece = AvailablePiece::new(0, addr);
-        let piece_blocks = BlockIter::new(0, 16, 8);
-        pieces.insert(0, ActivePiece::new(piece, piece_blocks));
+        pieces.insert(piece(0, addr, BlockIter::new(0, 16, 8)));
 
         let assigned = pieces.take_pending(&addr, 2, &mut blocks);
 
@@ -236,13 +269,11 @@ mod tests {
 
     #[test]
     fn assign_less_blocks_than_requested() {
-        let mut pieces = ActivePieces::new();
+        let mut pieces = active_pieces();
         let addr = "127.0.0.1:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
-        let piece = AvailablePiece::new(0, addr);
-        let piece_blocks = BlockIter::new(0, 16, 8);
-        pieces.insert(0, ActivePiece::new(piece, piece_blocks));
+        pieces.insert(piece(0, addr, BlockIter::new(0, 16, 8)));
 
         let assigned = pieces.take_pending(&addr, 3, &mut blocks);
 
@@ -252,17 +283,13 @@ mod tests {
 
     #[test]
     fn assign_blocks_from_multiple_pieces_if_needed() {
-        let mut pieces = ActivePieces::new();
+        let mut pieces = active_pieces();
         let addr = "127.0.0.1:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
-        let piece0 = AvailablePiece::new(0, addr);
-        let piece0_blocks = BlockIter::new(0, 16, 8);
-        pieces.insert(0, ActivePiece::new(piece0, piece0_blocks));
+        pieces.insert(piece(0, addr, BlockIter::new(0, 16, 8)));
 
-        let piece1 = AvailablePiece::new(1, addr);
-        let piece1_blocks = BlockIter::new(1, 16, 8);
-        pieces.insert(1, ActivePiece::new(piece1, piece1_blocks));
+        pieces.insert(piece(1, addr, BlockIter::new(1, 16, 8)));
 
         let assigned = pieces.take_pending(&addr, 3, &mut blocks);
 
@@ -273,9 +300,7 @@ mod tests {
     fn assign_released_blocks_first() {
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        let available_piece = AvailablePiece::new(0, addr);
-        let piece_blocks = BlockIter::new(0, 16, 8);
-        let mut piece = ActivePiece::new(available_piece, piece_blocks);
+        let mut piece = piece(0, addr, BlockIter::new(0, 16, 8));
 
         let mut blocks = Vec::new();
         assert_eq!(piece.take_pending(1, &mut blocks), 1);
@@ -298,7 +323,7 @@ mod tests {
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
-        let mut piece = ActivePiece::new(AvailablePiece::new(0, addr1), BlockIter::new(0, 8, 8));
+        let mut piece = piece(0, addr1, BlockIter::new(0, 8, 8));
         assert_eq!(piece.take_pending(1, &mut Vec::new()), 1);
         piece.add_requester(block, addr1);
         piece.add_requester(block, addr2);
@@ -317,7 +342,7 @@ mod tests {
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
-        let mut piece = ActivePiece::new(AvailablePiece::new(0, addr1), BlockIter::new(0, 8, 8));
+        let mut piece = piece(0, addr1, BlockIter::new(0, 8, 8));
         piece.add_requester(block, addr1);
         piece.add_requester(block, addr2);
 
@@ -327,14 +352,12 @@ mod tests {
 
     #[test]
     fn ignore_pieces_peer_does_not_have() {
-        let mut pieces = ActivePieces::new();
+        let mut pieces = active_pieces();
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
-        let piece = AvailablePiece::new(0, addr1);
-        let piece_blocks = BlockIter::new(0, 16, 8);
-        pieces.insert(0, ActivePiece::new(piece, piece_blocks));
+        pieces.insert(piece(0, addr1, BlockIter::new(0, 16, 8)));
 
         let assigned = pieces.take_pending(&addr2, 1, &mut blocks);
 
