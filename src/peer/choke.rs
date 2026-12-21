@@ -13,7 +13,8 @@ const TOP_PEERS: usize = 3;
 /// The choker maintains sets of interested and unchoked peers, along with their transfer rates.
 /// Every choking interval (usually 10 seconds), it:
 /// - Unchokes the top 3 peers by transfer rate (regular unchoke slots)
-/// - Periodically (usually every 30 seconds) unchokes an additional random peer (optimistic unchoking)
+/// - Periodically (usually every 30 seconds) unchokes an additional random peer (optimistic unchoking),
+///   which keeps its slot until the next rotation
 ///
 /// This helps find better peers while rewarding those that provide good transfer rates.
 pub struct Choker {
@@ -25,6 +26,10 @@ pub struct Choker {
 
     /// Map of peer addresses to their transfer rates
     transfer_rates: HashMap<SocketAddr, TransferRate>,
+
+    /// The peer in the optimistic slot. It stays unchoked until the slot
+    /// rotates, it loses interest or it disconnects, however slow it is.
+    optimistic: Option<SocketAddr>,
 
     /// Number of ticks between optimistic unchoking decisions
     optimistic_choking_cycle: usize,
@@ -39,6 +44,7 @@ impl Choker {
             interested_peers: HashSet::new(),
             unchoked_peers: HashSet::new(),
             transfer_rates: HashMap::new(),
+            optimistic: None,
             optimistic_choking_cycle,
             tick: 0,
         }
@@ -60,6 +66,9 @@ impl Choker {
         self.interested_peers.remove(addr);
         self.unchoked_peers.remove(addr);
         self.transfer_rates.remove(addr);
+        if self.optimistic == Some(*addr) {
+            self.optimistic = None;
+        }
     }
 
     pub fn run(&mut self) -> ChokeDecision {
@@ -78,12 +87,18 @@ impl Choker {
 
         self.tick += 1;
         if self.tick % self.optimistic_choking_cycle == 0 {
-            // Optimistic run: randomly unchaoke one remaining peer
-            if let Some(peer) = self.random_interested_peer() {
-                self.unchoked_peers.insert(peer);
-                if !peers_to_choke.remove(&peer) {
-                    peers_to_unchoke.insert(peer);
-                }
+            // Optimistic run: rotate the slot to a random remaining peer
+            self.optimistic = self.random_interested_peer();
+        } else if self
+            .optimistic
+            .is_some_and(|peer| !self.interested_peers.contains(&peer))
+        {
+            self.optimistic = None;
+        }
+        if let Some(peer) = self.optimistic {
+            self.unchoked_peers.insert(peer);
+            if !peers_to_choke.remove(&peer) {
+                peers_to_unchoke.insert(peer);
             }
         }
 
@@ -255,6 +270,62 @@ mod tests {
             decision.peers_to_unchoke,
             HashSet::from([peer1, peer2, peer3, peer4])
         );
+    }
+
+    /// Four interested peers; with three regular slots, peer 1 (the slowest)
+    /// can only be unchoked optimistically.
+    fn choker_with_one_slow_peer(cycle: usize) -> (Choker, SocketAddr) {
+        let mut choker = Choker::new(cycle);
+        for (i, kib) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
+            let peer = format!("127.0.0.{}:6881", i).parse().unwrap();
+            choker.update_peer_transfer_rate(peer, TransferRate(Size::from_kibibytes(kib), SEC));
+            choker.peer_interested(peer);
+        }
+        (choker, "127.0.0.1:6881".parse().unwrap())
+    }
+
+    #[test]
+    fn optimistic_unchoke_lasts_until_the_next_rotation() {
+        let (mut choker, slow) = choker_with_one_slow_peer(3);
+
+        choker.run();
+        choker.run();
+        let decision = choker.run();
+        assert_eq!(decision.peers_to_unchoke, HashSet::from([slow]));
+
+        // Not an optimistic round: the optimistic peer keeps its slot
+        for _ in 0..2 {
+            let decision = choker.run();
+            assert!(decision.peers_to_choke.is_empty());
+            assert!(choker.is_unchoked(&slow));
+        }
+    }
+
+    #[test]
+    fn disconnected_optimistic_peer_is_not_unchoked_again() {
+        let (mut choker, slow) = choker_with_one_slow_peer(2);
+        choker.run();
+        choker.run();
+        assert!(choker.is_unchoked(&slow));
+
+        choker.peer_disconnected(&slow);
+
+        let decision = choker.run();
+        assert!(decision.peers_to_unchoke.is_empty());
+        assert!(!choker.is_unchoked(&slow));
+    }
+
+    #[test]
+    fn optimistic_peer_that_lost_interest_is_choked() {
+        let (mut choker, slow) = choker_with_one_slow_peer(2);
+        choker.run();
+        choker.run();
+        assert!(choker.is_unchoked(&slow));
+
+        choker.peer_not_interested(&slow);
+
+        let decision = choker.run();
+        assert_eq!(decision.peers_to_choke, HashSet::from([slow]));
     }
 
     #[test]
