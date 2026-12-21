@@ -865,6 +865,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn choking_requester_leaves_a_block_in_flight_at_its_other_requester() {
+        let mut picker = end_game_picker(64, 2);
+        seeder_unchokes(&mut picker, peer(1));
+        picker.peer_has_piece(peer(2), 0);
+        picker.peer_unchoked(peer(2));
+
+        picker.peer_choked(peer(1));
+
+        // Only blocks no other peer is asked for are released; piece #0 is still
+        // in flight at peer 2, so a new peer gets copies of it last
+        let blocks = sent(seeder_unchokes(&mut picker, peer(3)));
+        assert_eq!(
+            blocks[..9].iter().copied().collect::<HashSet<_>>(),
+            blocks_of(&picker, 1..6)
+        );
+        assert_eq!(
+            blocks[9..],
+            [Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
+        );
+    }
+
+    #[test]
+    fn block_is_released_once_its_last_requester_disconnects() {
+        let mut picker = end_game_picker(64, 2);
+        seeder_unchokes(&mut picker, peer(1));
+        picker.peer_has_piece(peer(2), 0);
+        picker.peer_unchoked(peer(2));
+
+        picker.peer_disconnected(&peer(1));
+        picker.peer_disconnected(&peer(2));
+
+        // Every block goes out again, each once
+        let blocks = sent(seeder_unchokes(&mut picker, peer(3)));
+        assert_eq!(blocks.len(), 11);
+        assert_eq!(
+            blocks.into_iter().collect::<HashSet<_>>(),
+            all_blocks(&picker)
+        );
+    }
+
+    #[test]
+    fn timed_out_requester_is_asked_again_while_the_other_keeps_the_block() {
+        let mut picker = end_game_picker(64, 2);
+        let block = Block::new(0, 0, BLOCK);
+        seeder_unchokes(&mut picker, peer(1));
+        picker.peer_has_piece(peer(2), 0);
+        picker.peer_unchoked(peer(2));
+
+        // As in rarest first, the freed slot is filled at once, here with a copy
+        assert_eq!(
+            picker.block_timed_out(&peer(1), block),
+            requests(peer(1), &[block])
+        );
+        assert!(picker.block_in_flight(&peer(2), &block));
+    }
+
     /// The blocks to request, in order, whichever peer they go to
     fn sent(requests: Requests) -> Vec<Block> {
         requests.send.into_iter().map(|(_, block)| block).collect()
