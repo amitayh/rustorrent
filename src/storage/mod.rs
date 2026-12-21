@@ -1,7 +1,7 @@
-mod joiner;
+mod assembler;
 mod reader;
 mod writer;
 
-pub use joiner::*;
+pub use assembler::*;
 pub use reader::*;
 pub use writer::*;

@@ -11,9 +11,9 @@ use tokio_util::sync::CancellationToken;
 use crate::client::TorrentContext;
 use crate::event::Event;
 use crate::message::BlockData;
-use crate::storage::{Joiner, Status};
+use crate::storage::{Assembly, PieceAssembler};
 
-/// Handle to the storage task, which owns the `Joiner` and writes verified
+/// Handle to the storage task, which owns the `PieceAssembler` and writes verified
 /// pieces to disk.
 ///
 /// Blocks are queued through an unbounded channel so the event loop never
@@ -32,8 +32,8 @@ impl FileWriter {
         cancellation_token: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let joiner = Joiner::new(&context);
-        let join_handle = tokio::spawn(run(joiner, file, rx, events, cancellation_token));
+        let assembler = PieceAssembler::new(&context);
+        let join_handle = tokio::spawn(run(assembler, file, rx, events, cancellation_token));
         Self { tx, join_handle }
     }
 
@@ -53,7 +53,7 @@ impl FileWriter {
 }
 
 async fn run(
-    mut joiner: Joiner,
+    mut assembler: PieceAssembler,
     file: Arc<File>,
     mut rx: UnboundedReceiver<BlockData>,
     events: Sender<Event>,
@@ -69,13 +69,13 @@ async fn run(
         };
 
         let piece = block_data.piece;
-        let event = match joiner.add(block_data) {
-            Status::Incomplete => continue,
-            Status::Invalid => {
+        let event = match assembler.add(block_data) {
+            Assembly::Incomplete => continue,
+            Assembly::HashMismatch => {
                 warn!("piece {} sha1 mismatch", piece);
                 Event::PieceVerificationFailed(piece)
             }
-            Status::Complete { offset, data } => {
+            Assembly::Complete { offset, data } => {
                 let file = Arc::clone(&file);
                 let result =
                     tokio::task::spawn_blocking(move || file.write_all_at(&data, offset)).await;
