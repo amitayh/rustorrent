@@ -48,7 +48,7 @@ pub struct PiecePicker {
 
 impl PiecePicker {
     pub fn new(context: Arc<TorrentContext>, has_pieces: &BitSet) -> Self {
-        let total_pieces = context.torrent.info.total_pieces();
+        let total_pieces = context.metainfo.info.total_pieces();
         let missing_pieces = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
         let orphan_pieces = BitSet::from_iter(missing_pieces);
         Self {
@@ -263,7 +263,7 @@ mod tests {
     use size::Size;
 
     use crate::client::Config;
-    use crate::client::tests::{test_config, test_torrent};
+    use crate::client::tests::{test_config, test_metainfo};
 
     use super::*;
 
@@ -534,8 +534,8 @@ mod tests {
     }
 
     fn test_picker_with_config(config: Config, has_pieces: &[usize]) -> PiecePicker {
-        let torrent = test_torrent();
-        let context = Arc::new(TorrentContext { torrent, config });
+        let metainfo = test_metainfo();
+        let context = Arc::new(TorrentContext { metainfo, config });
         let has_pieces = BitSet::from_iter(has_pieces.iter().copied());
         PiecePicker::new(context, &has_pieces)
     }

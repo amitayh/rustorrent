@@ -1,6 +1,6 @@
 use anyhow::{Error, Result, anyhow};
 
-use crate::torrent::DownloadType;
+use crate::metainfo::FileLayout;
 use crate::{bencoding::Value, core::Sha1};
 
 const SHA1_LEN: usize = 20;
@@ -10,7 +10,7 @@ pub struct Info {
     pub info_hash: Sha1,
     pub piece_size: usize,
     pub pieces: Vec<Sha1>,
-    pub download_type: DownloadType,
+    pub file_layout: FileLayout,
 }
 
 impl Info {
@@ -29,9 +29,9 @@ impl Info {
     }
 
     pub fn total_size(&self) -> usize {
-        match &self.download_type {
-            DownloadType::SingleFile { size, .. } => *size,
-            DownloadType::MultiFile { files, .. } => files.iter().map(|file| file.size).sum(),
+        match &self.file_layout {
+            FileLayout::SingleFile { size, .. } => *size,
+            FileLayout::MultiFile { files, .. } => files.iter().map(|file| file.size).sum(),
         }
     }
 }
@@ -44,12 +44,12 @@ impl TryFrom<Value> for Info {
         let piece_length = value.remove_entry("piece length")?.try_into()?;
         let pieces: Vec<_> = value.remove_entry("pieces")?.try_into()?;
         let pieces = build_pieces(&pieces)?;
-        let download_type = value.try_into()?;
+        let file_layout = value.try_into()?;
         Ok(Info {
             info_hash,
             piece_size: piece_length,
             pieces,
-            download_type,
+            file_layout,
         })
     }
 }

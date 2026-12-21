@@ -14,7 +14,7 @@ pub struct Joiner {
 // TODO: alternative names: Combiner, Stitcher, Fuser
 impl Joiner {
     pub fn new(context: &TorrentContext) -> Self {
-        let info = &context.torrent.info;
+        let info = &context.metainfo.info;
         let mut pieces = Vec::with_capacity(info.total_pieces());
         for (piece, sha1) in info.pieces.iter().enumerate() {
             let offset = info.piece_offset(piece) as u64;
@@ -53,7 +53,7 @@ struct PieceState {
 
 impl PieceState {
     fn new(piece: usize, offset: u64, sha1: Sha1, context: &TorrentContext) -> Self {
-        let piece_size = context.torrent.info.piece_size(piece);
+        let piece_size = context.metainfo.info.piece_size(piece);
         let block_size = context.config.block_size.bytes() as f64;
         let blocks = ((piece_size as f64) / block_size).ceil() as usize;
         let data = vec![None; blocks];
@@ -97,12 +97,12 @@ impl PieceState {
 mod tests {
     use super::*;
 
-    use crate::client::tests::{test_config, test_torrent};
+    use crate::client::tests::{test_config, test_metainfo};
 
     fn test_context() -> TorrentContext {
         let config = test_config("/tmp");
-        let torrent = test_torrent();
-        TorrentContext { config, torrent }
+        let metainfo = test_metainfo();
+        TorrentContext { config, metainfo }
     }
 
     #[test]

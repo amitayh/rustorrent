@@ -32,7 +32,8 @@ impl Tracker {
         events_tx: mpsc::Sender<Event>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let (tx, mut rx) = watch::channel(DownloadProgress::new(context.torrent.info.total_size()));
+        let (tx, mut rx) =
+            watch::channel(DownloadProgress::new(context.metainfo.info.total_size()));
         let join_handle = tokio::spawn(async move {
             let mut event = Some(request::Event::Started);
             let mut tracker_id = None;
@@ -121,8 +122,8 @@ fn create_request(
     tracker_id: Option<String>,
 ) -> TrackerRequest {
     TrackerRequest {
-        announce: context.torrent.announce.clone(),
-        info_hash: context.torrent.info.info_hash.clone(),
+        announce: context.metainfo.announce.clone(),
+        info_hash: context.metainfo.info.info_hash.clone(),
         peer_id: context.config.client_id.clone(),
         port: context.config.port,
         uploaded: progress.uploaded,
@@ -156,7 +157,7 @@ mod tests {
     use crate::{
         crypto::Sha1,
         peer::PeerId,
-        torrent::{DownloadType, Info},
+        metainfo::{FileLayout, Info},
     };
 
     use super::*;
@@ -195,13 +196,13 @@ mod tests {
         let announce_url = format!("{}/announce", mock_tracker.uri());
         let info_hash = hex::decode("c47d187067c6cf953245f128b5fde62a3b8fa3b0").unwrap();
         let info_hash = Sha1(info_hash.try_into().unwrap());
-        let torrent = Torrent {
+        let metainfo = Metainfo {
             announce: Url::parse(&announce_url).unwrap(),
             info: Info {
                 info_hash,
                 piece_length: Size::from_bytes(1234),
                 pieces: Vec::new(),
-                download_type: DownloadType::SingleFile {
+                file_layout: FileLayout::SingleFile {
                     name: "foo".to_string(),
                     length: Size::from_bytes(1234),
                     md5sum: None,
@@ -209,7 +210,7 @@ mod tests {
             },
         };
 
-        let result = request(&torrent, &CONFIG, None)
+        let result = request(&metainfo, &CONFIG, None)
             .await
             .expect("failed to contact tracker");
 
@@ -227,7 +228,7 @@ mod lifecycle_tests {
 
     use super::*;
     use crate::client::Config;
-    use crate::client::tests::test_torrent_with_announce_url;
+    use crate::client::tests::test_metainfo_with_announce_url;
     use crate::core::Encoder;
 
     #[tokio::test]
@@ -254,7 +255,7 @@ mod lifecycle_tests {
             .await;
         let announce = Url::parse(&format!("{}/announce", server.uri())).unwrap();
         let context = TorrentContext {
-            torrent: test_torrent_with_announce_url(announce),
+            metainfo: test_metainfo_with_announce_url(announce),
             config: Config::new("/tmp".into()),
         };
         let (events_tx, events_rx) = mpsc::channel(1);

@@ -114,7 +114,7 @@ async fn run<C: PeerConnector>(
     context: &TorrentContext,
 ) -> anyhow::Result<()> {
     let handshake = Handshake::new(
-        context.torrent.info.info_hash.clone(),
+        context.metainfo.info.info_hash.clone(),
         context.config.client_id.clone(),
     );
     // The largest message we should accept is a `Piece` message, which should
@@ -266,7 +266,7 @@ mod tests {
     /// Complete the handshake from the peer's side
     async fn handshake(theirs: &mut DuplexStream, context: &TorrentContext) {
         let handshake = Handshake::new(
-            context.torrent.info.info_hash.clone(),
+            context.metainfo.info.info_hash.clone(),
             context.config.client_id.clone(),
         );
         handshake.encode(theirs).await.unwrap();
@@ -361,7 +361,7 @@ mod tests {
         let (ours, mut theirs) = tokio::io::duplex(1024);
         let (_session, mut events, context) = spawn(ours, CancellationToken::new());
         let handshake = Handshake::new(
-            context.torrent.info.info_hash.clone(),
+            context.metainfo.info.info_hash.clone(),
             context.config.client_id.clone(),
         );
         handshake.encode(&mut theirs).await.unwrap();
@@ -378,7 +378,7 @@ mod tests {
         let token = CancellationToken::new();
         let (session, mut events, context) = spawn(ours, token.clone());
         let handshake = Handshake::new(
-            context.torrent.info.info_hash.clone(),
+            context.metainfo.info.info_hash.clone(),
             context.config.client_id.clone(),
         );
         handshake.encode(&mut theirs).await.unwrap();

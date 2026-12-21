@@ -4,8 +4,9 @@ use anyhow::{Error, Result, anyhow};
 
 use crate::{bencoding::Value, core::Md5};
 
+/// Whether the torrent holds a single file or a directory of files.
 #[derive(Debug, PartialEq, Clone)]
-pub enum DownloadType {
+pub enum FileLayout {
     SingleFile {
         name: String,
         size: usize,
@@ -13,11 +14,11 @@ pub enum DownloadType {
     },
     MultiFile {
         directory_name: String,
-        files: Vec<File>,
+        files: Vec<FileEntry>,
     },
 }
 
-impl TryFrom<Value> for DownloadType {
+impl TryFrom<Value> for FileLayout {
     type Error = Error;
 
     fn try_from(mut value: Value) -> Result<Self> {
@@ -28,7 +29,7 @@ impl TryFrom<Value> for DownloadType {
                 Ok(Some(value)) => Some(value.try_into()?),
                 _ => None,
             };
-            return Ok(DownloadType::SingleFile {
+            return Ok(FileLayout::SingleFile {
                 name,
                 size: length,
                 md5sum,
@@ -41,7 +42,7 @@ impl TryFrom<Value> for DownloadType {
             for file in files {
                 result.push(file.try_into()?);
             }
-            return Ok(DownloadType::MultiFile {
+            return Ok(FileLayout::MultiFile {
                 directory_name: name,
                 files: result,
             });
@@ -51,14 +52,15 @@ impl TryFrom<Value> for DownloadType {
     }
 }
 
+/// One file of a multi-file torrent.
 #[derive(Debug, PartialEq, Clone)]
-pub struct File {
+pub struct FileEntry {
     pub path: PathBuf,
     pub size: usize,
     pub md5sum: Option<Md5>,
 }
 
-impl TryFrom<Value> for File {
+impl TryFrom<Value> for FileEntry {
     type Error = Error;
 
     fn try_from(mut value: Value) -> Result<Self> {
@@ -73,6 +75,6 @@ impl TryFrom<Value> for File {
             Ok(Some(value)) => Some(value.try_into()?),
             _ => None,
         };
-        Ok(File { size, path, md5sum })
+        Ok(FileEntry { size, path, md5sum })
     }
 }

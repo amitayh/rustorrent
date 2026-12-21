@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
 
 use crate::core::AsyncDecoder;
-use crate::torrent::Torrent;
+use crate::metainfo::Metainfo;
 
 mod bencoding;
 mod client;
@@ -20,16 +20,16 @@ mod core;
 mod dht;
 mod event;
 mod message;
+mod metainfo;
 mod peer;
 mod picker;
 mod storage;
-mod torrent;
 mod tracker;
 
-async fn load_torrent(path: &str) -> anyhow::Result<Torrent> {
+async fn load_metainfo(path: &str) -> anyhow::Result<Metainfo> {
     let mut file = File::open(path).await?;
     let value = Value::decode(&mut file).await?;
-    Torrent::try_from(value)
+    Metainfo::try_from(value)
 }
 
 #[tokio::main]
@@ -39,9 +39,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).expect("file must be provided");
 
     // Parse .torrent file
-    let torrent = load_torrent(&path).await?;
+    let metainfo = load_metainfo(&path).await?;
     let context = Arc::new(TorrentContext {
-        torrent,
+        metainfo,
         config: Config::new("/tmp/foo".into()),
     });
 

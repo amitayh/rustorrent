@@ -160,7 +160,7 @@ mod tests {
     #[tokio::test]
     async fn writes_verified_piece_received_out_of_order() {
         let context = Arc::new(create_context());
-        let info = &context.torrent.info;
+        let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
         let (temp, file) = TempFile::new("writer-ok", info.total_size());
@@ -188,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn reports_invalid_piece_without_writing() {
         let context = Arc::new(create_context());
-        let info = &context.torrent.info;
+        let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let (temp, file) = TempFile::new("writer-invalid", info.total_size());
         let (events_tx, mut events_rx) = mpsc::channel(8);
@@ -211,7 +211,7 @@ mod tests {
     #[tokio::test]
     async fn join_returns_after_cancel_when_events_channel_is_full() {
         let context = Arc::new(create_context());
-        let info = &context.torrent.info;
+        let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let (_temp, file) = TempFile::new("writer-cancel", info.total_size());
         let (events_tx, _events_rx) = mpsc::channel(1);

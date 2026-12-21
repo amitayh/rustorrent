@@ -38,7 +38,7 @@ impl Client {
         C: PeerConnector,
     {
         let has_pieces = {
-            let total_pieces = context.torrent.info.total_pieces();
+            let total_pieces = context.metainfo.info.total_pieces();
             if seeding {
                 BitSet::from_iter(0..total_pieces)
             } else {
@@ -142,7 +142,7 @@ fn open_storage(context: &TorrentContext, seeding: bool) -> anyhow::Result<File>
         .write(true)
         .truncate(true)
         .open(path)?;
-    file.set_len(context.torrent.info.total_size() as u64)?;
+    file.set_len(context.metainfo.info.total_size() as u64)?;
     Ok(file)
 }
 
@@ -162,7 +162,7 @@ pub mod tests {
     use crate::{
         bencoding::Value,
         core::{Encoder, Md5, Sha1},
-        torrent::{DownloadType, Info, Torrent},
+        metainfo::{FileLayout, Info, Metainfo},
     };
 
     use super::*;
@@ -176,17 +176,17 @@ pub mod tests {
 
     // TODO: remove duplication
     pub fn create_context() -> TorrentContext {
-        let torrent = test_torrent();
+        let metainfo = test_metainfo();
         let config = Config::new("/tmp".into());
-        TorrentContext { torrent, config }
+        TorrentContext { metainfo, config }
     }
 
-    pub fn test_torrent() -> Torrent {
-        test_torrent_with_announce_url("https://foo.bar".try_into().unwrap())
+    pub fn test_metainfo() -> Metainfo {
+        test_metainfo_with_announce_url("https://foo.bar".try_into().unwrap())
     }
 
-    pub fn test_torrent_with_announce_url(announce_url: Url) -> Torrent {
-        Torrent {
+    pub fn test_metainfo_with_announce_url(announce_url: Url) -> Metainfo {
+        Metainfo {
             announce: announce_url,
             info: Info {
                 info_hash: Sha1::from_hex("e90cf5ec83e174d7dcb94821560dac201ae1f663").unwrap(),
@@ -199,7 +199,7 @@ pub mod tests {
                     Sha1::from_hex("5be107ddea900b7710f619beafe81a14164d3dee").unwrap(),
                     Sha1::from_hex("08a840f1713e297bf07c077fd76e5476ed9b9edd").unwrap(),
                 ],
-                download_type: DownloadType::SingleFile {
+                file_layout: FileLayout::SingleFile {
                     name: "alice_in_wonderland.txt".to_string(),
                     size: 170597,
                     md5sum: Some(Md5::from_hex("1399df3245f0d70f4b25d4ae748f008e").unwrap()),
@@ -256,7 +256,7 @@ pub mod tests {
             TcpListenerAdapter(seeder_listener),
             TcpConnector,
             Arc::new(TorrentContext {
-                torrent: test_torrent_with_announce_url(announce_url.clone()),
+                metainfo: test_metainfo_with_announce_url(announce_url.clone()),
                 config: test_config(source_path).with_unchoking_interval(Duration::from_secs(2)),
             }),
             true,
@@ -269,7 +269,7 @@ pub mod tests {
             TcpListenerAdapter(leecher_listener),
             TcpConnector,
             Arc::new(TorrentContext {
-                torrent: test_torrent_with_announce_url(announce_url),
+                metainfo: test_metainfo_with_announce_url(announce_url),
                 config: test_config(download_path),
             }),
             false,

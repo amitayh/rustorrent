@@ -46,7 +46,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
     ) -> Self {
         let reader = Arc::new(FileReader::new(
             Arc::clone(&file),
-            context.torrent.info.piece_size,
+            context.metainfo.info.piece_size,
         ));
         let writer = FileWriter::spawn(
             Arc::clone(&context),

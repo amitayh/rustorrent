@@ -22,7 +22,7 @@ impl Dht {
         cancellation_token: CancellationToken,
     ) -> Self {
         let join_handle = tokio::spawn(async move {
-            let info_hash = Id::from(context.torrent.info.info_hash.0);
+            let info_hash = Id::from(context.metainfo.info.info_hash.0);
             let port = context.config.port;
 
             info!("starting DHT node...");

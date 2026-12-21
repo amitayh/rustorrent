@@ -1,28 +1,29 @@
 use anyhow::{Error, Result};
 use url::Url;
 
-mod download_type;
+mod file_layout;
 mod info;
 
-pub use download_type::*;
+pub use file_layout::*;
 pub use info::*;
 
 use crate::bencoding::Value;
 
+/// A parsed `.torrent` file (BEP 3 calls it the metainfo file).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Torrent {
+pub struct Metainfo {
     pub announce: Url,
     pub info: Info,
 }
 
-impl TryFrom<Value> for Torrent {
+impl TryFrom<Value> for Metainfo {
     type Error = Error;
 
     fn try_from(mut value: Value) -> Result<Self> {
         let announce: String = value.remove_entry("announce")?.try_into()?;
         let announce = Url::parse(&announce)?;
         let info = value.remove_entry("info")?.try_into()?;
-        Ok(Torrent { announce, info })
+        Ok(Metainfo { announce, info })
     }
 }
 
@@ -51,7 +52,7 @@ mod tests {
         pieces.extend_from_slice(&piece1);
         pieces.extend_from_slice(&piece2);
 
-        let metainfo = Value::dictionary()
+        let value = Value::dictionary()
             .with_entry(
                 "announce",
                 Value::string("udp://tracker.opentrackr.org:1337/announce"),
@@ -66,31 +67,31 @@ mod tests {
                     .with_entry("md5sum", Value::string("5d41402abc4b2a76b9719d911017c592")),
             );
 
-        let torrent = Torrent::try_from(metainfo).expect("invalid metainfo");
+        let metainfo = Metainfo::try_from(value).expect("invalid metainfo");
 
         assert_eq!(
-            torrent.announce.to_string(),
+            metainfo.announce.to_string(),
             "udp://tracker.opentrackr.org:1337/announce".to_string()
         );
-        assert_eq!(torrent.info.piece_size, 1234);
-        assert_eq!(torrent.info.pieces, vec![Sha1(piece1), Sha1(piece2)]);
-        if let DownloadType::SingleFile {
+        assert_eq!(metainfo.info.piece_size, 1234);
+        assert_eq!(metainfo.info.pieces, vec![Sha1(piece1), Sha1(piece2)]);
+        if let FileLayout::SingleFile {
             name,
             size: length,
             md5sum,
-        } = torrent.info.download_type
+        } = metainfo.info.file_layout
         {
             assert_eq!(name, "image.iso");
             assert_eq!(length, 5678);
             assert!(md5sum.is_some());
         } else {
-            panic!("unexpected download type");
+            panic!("unexpected file layout");
         };
     }
 
     #[test]
     fn multi_file_torrent_metainfo() {
-        let metainfo = Value::dictionary()
+        let value = Value::dictionary()
             .with_entry(
                 "announce",
                 Value::string("udp://tracker.opentrackr.org:1337/announce"),
@@ -135,12 +136,12 @@ mod tests {
                     ),
             );
 
-        let torrent = Torrent::try_from(metainfo).expect("invalid metainfo");
+        let metainfo = Metainfo::try_from(value).expect("invalid metainfo");
 
-        if let DownloadType::MultiFile {
+        if let FileLayout::MultiFile {
             directory_name,
             files,
-        } = torrent.info.download_type
+        } = metainfo.info.file_layout
         {
             assert_eq!(directory_name, "root");
             assert_eq!(files.len(), 2);
@@ -153,7 +154,7 @@ mod tests {
             assert_eq!(files[1].path, PathBuf::from("dir/file2"));
             assert!(files[1].md5sum.is_some());
         } else {
-            panic!("unexpected download type");
+            panic!("unexpected file layout");
         };
     }
 
@@ -174,7 +175,7 @@ mod tests {
                     Sha1::from_hex("5be107ddea900b7710f619beafe81a14164d3dee").unwrap(),
                     Sha1::from_hex("08a840f1713e297bf07c077fd76e5476ed9b9edd").unwrap()
                 ],
-                download_type: DownloadType::SingleFile {
+                file_layout: FileLayout::SingleFile {
                     name: "alice_in_wonderland.txt".to_string(),
                     size: 170597,
                     md5sum: Some(Md5::from_hex("1399df3245f0d70f4b25d4ae748f008e").unwrap())

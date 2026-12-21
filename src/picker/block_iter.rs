@@ -22,7 +22,7 @@ impl BlockIter {
     pub fn for_piece(context: &TorrentContext, piece: usize) -> BlockIter {
         BlockIter::new(
             piece,
-            context.torrent.info.piece_size(piece),
+            context.metainfo.info.piece_size(piece),
             context.config.block_size.bytes() as usize,
         )
     }

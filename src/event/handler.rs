@@ -54,7 +54,7 @@ pub struct EventHandler {
 impl EventHandler {
     pub fn new(context: Arc<TorrentContext>, has_pieces: BitSet) -> Self {
         let config = &context.config;
-        let stats = GlobalStats::new(context.torrent.info.pieces.len(), has_pieces.len());
+        let stats = GlobalStats::new(context.metainfo.info.pieces.len(), has_pieces.len());
         let choker = Choker::new(config.optimistic_choking_cycle);
         let picker = PiecePicker::new(Arc::clone(&context), &has_pieces);
         let watchdog = Watchdog::new(config.idle_peer_timeout, config.block_timeout);
@@ -134,7 +134,7 @@ impl EventHandler {
             Event::PieceCompleted(piece) => {
                 self.stats.completed_pieces += 1;
                 self.has_pieces.insert(piece);
-                self.stats.downloaded += self.context.torrent.info.piece_size(piece);
+                self.stats.downloaded += self.context.metainfo.info.piece_size(piece);
                 let mut commands = vec![Command::Broadcast(Message::Have(piece))];
                 for not_interesting in self.picker.piece_completed(piece) {
                     commands.push(Command::Send(not_interesting, Message::NotInterested));
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn download_complete_is_reported_once_when_the_last_piece_completes() {
         let mut handler = create_event_handler();
-        let total_pieces = handler.context.torrent.info.total_pieces();
+        let total_pieces = handler.context.metainfo.info.total_pieces();
         // A seeder unchokes us, so every piece becomes active (completed pieces always were)
         let seeder = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(seeder));
@@ -601,7 +601,7 @@ mod tests {
         expire_idle(&mut handler, peer);
 
         // Events the peer had queued before its connection closed
-        let total_pieces = handler.context.torrent.info.total_pieces();
+        let total_pieces = handler.context.metainfo.info.total_pieces();
         let late_events = vec![
             Event::StatsUpdated(peer, peer_stats(10, 10)),
             Event::MessageReceived(peer, Message::Have(0)),
