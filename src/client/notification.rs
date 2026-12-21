@@ -1,8 +1,8 @@
-use crate::peer::stats::GlobalStats;
+use crate::peer::stats::TorrentStats;
 
 #[derive(Debug)]
 pub enum Notification {
     DownloadComplete,
-    Stats(GlobalStats),
+    Stats(TorrentStats),
     ShuttingDown,
 }

@@ -19,7 +19,7 @@ use crate::client::TorrentContext;
 use crate::core::{AsyncDecoder, AsyncEncoder, TransferRate, TransportMessage};
 use crate::event::Event;
 use crate::message::{Handshake, Message, MessageCodec};
-use crate::peer::stats::PeerStats;
+use crate::peer::stats::PeerTraffic;
 
 /// Handle to the task that owns one peer, from connecting and the handshake
 /// until it reports `Event::Disconnected`.
@@ -167,7 +167,7 @@ async fn run<C: PeerConnector>(
                 let now = Instant::now();
                 let elapsed = now - last_report;
                 last_report = now;
-                let stats = PeerStats {
+                let stats = PeerTraffic {
                     upload: TransferRate(Size::from_bytes(std::mem::take(&mut uploaded)), elapsed),
                     download: TransferRate(Size::from_bytes(std::mem::take(&mut downloaded)), elapsed),
                 };

@@ -2,13 +2,14 @@ use crate::core::TransferRate;
 
 /// Traffic with a single peer during one stats interval (not cumulative).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PeerStats {
+pub struct PeerTraffic {
     pub upload: TransferRate,
     pub download: TransferRate,
 }
 
+/// Progress and transfer totals for the whole torrent, as reported to the app.
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct GlobalStats {
+pub struct TorrentStats {
     pub total_pieces: usize,
     pub completed_pieces: usize,
     pub connected_peers: usize,
@@ -18,7 +19,7 @@ pub struct GlobalStats {
     pub download_rate: TransferRate,
 }
 
-impl GlobalStats {
+impl TorrentStats {
     pub fn new(total_pieces: usize, completed_pieces: usize) -> Self {
         Self {
             total_pieces,

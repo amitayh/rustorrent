@@ -14,7 +14,7 @@ use crate::event::Event;
 use crate::event::watchdog::Watchdog;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
-use crate::peer::stats::{GlobalStats, PeerStats};
+use crate::peer::stats::{PeerTraffic, TorrentStats};
 use crate::picker::PickResult;
 use crate::picker::PiecePicker;
 
@@ -37,7 +37,7 @@ pub struct EventHandler {
     watchdog: Watchdog,
 
     /// Tracks global download statistics
-    stats: GlobalStats,
+    stats: TorrentStats,
 
     /// Every peer connection that has not yet reported `Event::Disconnected`.
     /// Peer events are checked against it before the choker, picker or
@@ -54,7 +54,7 @@ pub struct EventHandler {
 impl EventHandler {
     pub fn new(context: Arc<TorrentContext>, has_pieces: BitSet) -> Self {
         let config = &context.config;
-        let stats = GlobalStats::new(context.metainfo.info.pieces.len(), has_pieces.len());
+        let stats = TorrentStats::new(context.metainfo.info.pieces.len(), has_pieces.len());
         let choker = Choker::new(config.optimistic_choking_cycle);
         let picker = PiecePicker::new(Arc::clone(&context), &has_pieces);
         let watchdog = Watchdog::new(config.idle_peer_timeout, config.block_timeout);
@@ -367,7 +367,7 @@ impl PeerRates {
         }
     }
 
-    fn record(&mut self, stats: &PeerStats) {
+    fn record(&mut self, stats: &PeerTraffic) {
         self.upload.record(stats.upload);
         self.download.record(stats.download);
         self.choking_download.record(stats.download);
@@ -442,14 +442,14 @@ mod tests {
         );
     }
 
-    fn peer_stats(download_kbps: i32, upload_kbps: i32) -> PeerStats {
-        PeerStats {
+    fn peer_traffic(download_kbps: i32, upload_kbps: i32) -> PeerTraffic {
+        PeerTraffic {
             download: TransferRate::kbps(download_kbps),
             upload: TransferRate::kbps(upload_kbps),
         }
     }
 
-    fn reported_stats(handler: &mut EventHandler) -> GlobalStats {
+    fn reported_stats(handler: &mut EventHandler) -> TorrentStats {
         match handler.handle(Event::StatsTicked).as_slice() {
             [Command::UpdateStats(stats)] => stats.clone(),
             other => panic!("unexpected commands: {:?}", other),
@@ -464,8 +464,8 @@ mod tests {
         handler.handle(Event::ConnectionRequested(peer1));
         handler.handle(Event::ConnectionRequested(peer2));
 
-        handler.handle(Event::StatsUpdated(peer1, peer_stats(10, 1)));
-        handler.handle(Event::StatsUpdated(peer2, peer_stats(10, 3)));
+        handler.handle(Event::StatsUpdated(peer1, peer_traffic(10, 1)));
+        handler.handle(Event::StatsUpdated(peer2, peer_traffic(10, 3)));
 
         let stats = reported_stats(&mut handler);
         assert_eq!(stats.download_rate, TransferRate::kbps(20));
@@ -479,8 +479,8 @@ mod tests {
         let peer2 = "127.0.0.2:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(peer1));
         handler.handle(Event::ConnectionRequested(peer2));
-        handler.handle(Event::StatsUpdated(peer1, peer_stats(10, 0)));
-        handler.handle(Event::StatsUpdated(peer2, peer_stats(10, 0)));
+        handler.handle(Event::StatsUpdated(peer1, peer_traffic(10, 0)));
+        handler.handle(Event::StatsUpdated(peer2, peer_traffic(10, 0)));
 
         handler.handle(Event::Disconnected(peer2));
 
@@ -499,10 +499,10 @@ mod tests {
 
         // A long fast stretch, then the peer slows down
         for _ in 0..60 {
-            handler.handle(Event::StatsUpdated(peer, peer_stats(1000, 0)));
+            handler.handle(Event::StatsUpdated(peer, peer_traffic(1000, 0)));
         }
         for _ in 0..window {
-            handler.handle(Event::StatsUpdated(peer, peer_stats(10, 0)));
+            handler.handle(Event::StatsUpdated(peer, peer_traffic(10, 0)));
         }
         assert_eq!(
             reported_stats(&mut handler).download_rate,
@@ -511,7 +511,7 @@ mod tests {
 
         // The peer goes idle
         for _ in 0..window {
-            handler.handle(Event::StatsUpdated(peer, peer_stats(0, 0)));
+            handler.handle(Event::StatsUpdated(peer, peer_traffic(0, 0)));
         }
         assert_eq!(
             reported_stats(&mut handler).download_rate,
@@ -597,13 +597,13 @@ mod tests {
         let mut handler = create_event_handler();
         let peer = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(peer));
-        handler.handle(Event::StatsUpdated(peer, peer_stats(10, 10)));
+        handler.handle(Event::StatsUpdated(peer, peer_traffic(10, 10)));
         expire_idle(&mut handler, peer);
 
         // Events the peer had queued before its connection closed
         let total_pieces = handler.context.metainfo.info.total_pieces();
         let late_events = vec![
-            Event::StatsUpdated(peer, peer_stats(10, 10)),
+            Event::StatsUpdated(peer, peer_traffic(10, 10)),
             Event::MessageReceived(peer, Message::Have(0)),
             Event::MessageReceived(peer, Message::Bitfield(BitSet::from_iter(0..total_pieces))),
             Event::MessageReceived(peer, Message::Unchoke),
@@ -632,7 +632,7 @@ mod tests {
             vec![]
         );
         assert_eq!(
-            handler.handle(Event::StatsUpdated(stranger, peer_stats(10, 0))),
+            handler.handle(Event::StatsUpdated(stranger, peer_traffic(10, 0))),
             vec![]
         );
         assert_eq!(handler.handle(Event::Disconnected(stranger)), vec![]);

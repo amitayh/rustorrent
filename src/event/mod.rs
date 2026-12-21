@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use tokio::time::Instant;
 
 use crate::message::Message;
-use crate::peer::stats::PeerStats;
+use crate::peer::stats::PeerTraffic;
 use crate::peer::transport::BoxedStream;
 
 pub use handler::*;
@@ -24,7 +24,7 @@ pub enum Event {
     /// Received a BitTorrent protocol message from a peer
     MessageReceived(SocketAddr, Message),
     /// Received updated statistics for a peer
-    StatsUpdated(SocketAddr, PeerStats),
+    StatsUpdated(SocketAddr, PeerTraffic),
     /// A piece was successfully downloaded and verified
     PieceCompleted(usize),
     /// A downloaded piece failed hash verification

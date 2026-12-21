@@ -4,7 +4,7 @@ use std::fmt::Formatter;
 use std::net::SocketAddr;
 
 use crate::message::{Block, BlockData, Message};
-use crate::peer::stats::GlobalStats;
+use crate::peer::stats::TorrentStats;
 use crate::peer::transport::BoxedStream;
 
 pub use executor::*;
@@ -19,7 +19,7 @@ pub enum Command {
     Disconnect(SocketAddr),
     /// Forget a session that has reported `Event::Disconnected`
     RemovePeer(SocketAddr),
-    UpdateStats(GlobalStats),
+    UpdateStats(TorrentStats),
     /// The last missing piece was verified: notify the application, once
     DownloadComplete,
     Shutdown,
