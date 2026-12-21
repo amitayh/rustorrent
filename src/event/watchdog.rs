@@ -174,4 +174,23 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn cancelled_request_does_not_expire_but_other_requests_of_the_block_do() {
+        let mut watchdog = Watchdog::new(Duration::ZERO, Duration::from_secs(2));
+        let now = Instant::now();
+
+        let addr1 = "127.0.0.1:6881".parse().unwrap();
+        let addr2 = "127.0.0.2:6881".parse().unwrap();
+        let block = Block::new(0, 0, 8);
+        watchdog.block_requested(addr1, block, now);
+        watchdog.block_requested(addr2, block, now);
+
+        watchdog.request_cancelled(addr1, block);
+
+        assert_eq!(
+            watchdog.expired(now + Duration::from_secs(2)).blocks,
+            vec![(addr2, block)]
+        );
+    }
 }

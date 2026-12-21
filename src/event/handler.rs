@@ -321,7 +321,12 @@ impl EventHandler {
             Message::Piece(block_data) => {
                 let block = Block::from(&block_data);
                 if !self.picker.block_in_flight(&addr, &block) {
-                    warn!("{} sent block {:?} which was not requested", &addr, &block);
+                    // Expected in end game: another peer delivered it first, and
+                    // this copy crossed our cancel
+                    debug!(
+                        "ignoring block {:?} from {}, which is not requested from it",
+                        &block, &addr
+                    );
                     return Vec::new();
                 }
                 self.watchdog.block_downloaded(addr, block);
@@ -709,6 +714,50 @@ mod tests {
             vec![Command::EstablishConnection(peer, None)]
         );
         assert_eq!(reported_stats(&mut handler).connected_peers, 1);
+    }
+
+    #[test]
+    fn in_end_game_the_first_copy_of_a_block_wins_and_the_others_are_cancelled() {
+        let mut handler = create_event_handler();
+        let total_pieces = handler.context.metainfo.info.total_pieces();
+        let seeder = "127.0.0.1:6881".parse().unwrap();
+        let other = "127.0.0.2:6881".parse().unwrap();
+        let block = Block::new(0, 0, 16384);
+
+        // The seeder is asked for every block, which starts end game
+        handler.handle(Event::ConnectionRequested(seeder));
+        handler.handle(Event::MessageReceived(
+            seeder,
+            Message::Bitfield(BitSet::from_iter(0..total_pieces)),
+        ));
+        let requested =
+            requested_blocks(handler.handle(Event::MessageReceived(seeder, Message::Unchoke)));
+        assert!(requested.contains(&block));
+
+        // Another peer with piece #0 is asked for copies of its blocks
+        handler.handle(Event::ConnectionRequested(other));
+        handler.handle(Event::MessageReceived(other, Message::Have(0)));
+        let requested =
+            requested_blocks(handler.handle(Event::MessageReceived(other, Message::Unchoke)));
+        assert!(requested.contains(&block));
+
+        // The other peer delivers first: the seeder's request is cancelled
+        assert_eq!(
+            handler.handle(Event::MessageReceived(other, Message::Piece(block_data(0)))),
+            vec![
+                Command::IntegrateBlock(block_data(0)),
+                Command::Send(seeder, Message::Cancel(block)),
+            ]
+        );
+
+        // The seeder's copy crossed the cancel, and is not integrated again
+        assert_eq!(
+            handler.handle(Event::MessageReceived(
+                seeder,
+                Message::Piece(block_data(0))
+            )),
+            vec![]
+        );
     }
 
     fn create_event_handler() -> EventHandler {
