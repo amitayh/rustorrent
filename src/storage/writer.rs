@@ -17,7 +17,7 @@ use crate::storage::{Joiner, Status};
 /// pieces to disk.
 ///
 /// Blocks are queued through an unbounded channel so the event loop never
-/// waits on disk I/O. The queue is effectively bounded by the scheduler, which
+/// waits on disk I/O. The queue is effectively bounded by the picker, which
 /// only receives blocks it explicitly requested.
 pub struct FileWriter {
     tx: UnboundedSender<BlockData>,

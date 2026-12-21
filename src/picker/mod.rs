@@ -19,7 +19,7 @@ mod piece_state;
 
 /// Manages piece selection and block assignment for downloading pieces from peers.
 ///
-/// The scheduler is responsible for:
+/// The picker is responsible for:
 /// - Tracking which pieces are available from which peers
 /// - Selecting pieces to download based on availability and rarity
 /// - Assigning blocks to peers for downloading
@@ -29,7 +29,7 @@ mod piece_state;
 /// It uses a rarest-first piece selection strategy to prioritize downloading pieces
 /// that are less available in the swarm. This helps ensure rare pieces get downloaded
 /// and improves overall piece availability.
-pub struct Scheduler {
+pub struct PiecePicker {
     /// Download metadata and configuration
     download: Arc<Download>,
 
@@ -46,7 +46,7 @@ pub struct Scheduler {
     active_pieces: ActivePieces,
 }
 
-impl Scheduler {
+impl PiecePicker {
     pub fn new(download: Arc<Download>, has_pieces: &BitSet) -> Self {
         let total_pieces = download.torrent.info.total_pieces();
         let missing_pieces = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
@@ -93,7 +93,7 @@ impl Scheduler {
     /// Only a block the peer still holds goes back. If the peer choked us or
     /// disconnected, its blocks were already released, and releasing one again
     /// would hand it out twice.
-    pub fn release(&mut self, addr: &SocketAddr, block: Block) -> Vec<Block> {
+    pub fn block_timed_out(&mut self, addr: &SocketAddr, block: Block) -> Vec<Block> {
         let still_assigned = self
             .peers
             .get_mut(addr)
@@ -107,7 +107,7 @@ impl Scheduler {
         self.try_assign(addr)
     }
 
-    pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> PeerPieceResponse {
+    pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> PickResult {
         if self.orphan_pieces.remove(piece) {
             self.available_pieces
                 .insert(AvailablePiece::new(piece, addr));
@@ -117,7 +117,7 @@ impl Scheduler {
             self.active_pieces.peer_has_piece(piece, addr);
         } else {
             // Ignore if client already has piece
-            return PeerPieceResponse::NoAction;
+            return PickResult::NoAction;
         }
 
         let peer = self.peers.entry(addr).or_default();
@@ -126,15 +126,15 @@ impl Scheduler {
         peer.has_pieces.insert(piece);
 
         match (peer.choking, interested) {
-            (true, false) => PeerPieceResponse::NoAction,
-            (true, true) => PeerPieceResponse::ExpressInterest,
-            (false, false) => PeerPieceResponse::RequestBlocks(self.try_assign(&addr)),
-            (false, true) => PeerPieceResponse::ExpressInterestAndRequest(self.try_assign(&addr)),
+            (true, false) => PickResult::NoAction,
+            (true, true) => PickResult::ExpressInterest,
+            (false, false) => PickResult::RequestBlocks(self.try_assign(&addr)),
+            (false, true) => PickResult::ExpressInterestAndRequest(self.try_assign(&addr)),
         }
     }
 
     /// Returns peers that are no longer interesting (don't have any piece we don't already have)
-    pub fn client_has_piece(&mut self, piece: usize) -> HashSet<SocketAddr> {
+    pub fn piece_completed(&mut self, piece: usize) -> HashSet<SocketAddr> {
         let mut not_interested = HashSet::new();
         // If a piece is completed it means it was active
         let piece = self.active_pieces.remove(piece);
@@ -152,7 +152,7 @@ impl Scheduler {
         not_interested
     }
 
-    pub fn invalidate(&mut self, piece: usize) {
+    pub fn piece_failed(&mut self, piece: usize) {
         let active_piece = self.active_pieces.remove(piece);
         let available_piece = AvailablePiece::from(active_piece);
         self.available_pieces.insert(available_piece);
@@ -226,7 +226,7 @@ impl Scheduler {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum PeerPieceResponse {
+pub enum PickResult {
     /// No action needed (either we already have the piece or peer is choking)
     NoAction,
     /// Need to express interest in the peer's pieces
@@ -268,45 +268,39 @@ mod tests {
 
     #[test]
     fn peer_unchoked_but_has_no_pieces() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert!(scheduler.peer_unchoked(addr).is_empty());
+        assert!(picker.peer_unchoked(addr).is_empty());
     }
 
     #[test]
     fn peer_unchoked_but_client_already_has_that_piece() {
-        let mut scheduler = test_scheduler(&[0]);
+        let mut picker = test_picker(&[0]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::NoAction
-        );
-        assert!(scheduler.peer_unchoked(addr).is_empty());
+        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::NoAction);
+        assert!(picker.peer_unchoked(addr).is_empty());
     }
 
     #[test]
     fn assign_a_block_to_request_from_peer() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr), vec![Block::new(0, 0, 8)]);
+        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr), vec![Block::new(0, 0, 8)]);
     }
 
     #[test]
     fn peer_unchoked_before_notifying_on_completed_piece() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert!(scheduler.peer_unchoked(addr).is_empty());
+        assert!(picker.peer_unchoked(addr).is_empty());
         assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::ExpressInterestAndRequest(vec![Block::new(0, 0, 8)])
+            picker.peer_has_piece(addr, 0),
+            PickResult::ExpressInterestAndRequest(vec![Block::new(0, 0, 8)])
         );
     }
 
@@ -315,180 +309,144 @@ mod tests {
         let config = test_config("/tmp")
             .with_block_size(Size::from_kib(16))
             .with_max_concurrent_requests_per_peer(3);
-        let mut scheduler = test_scheduler_with_config(config, &[]);
+        let mut picker = test_picker_with_config(config, &[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert!(scheduler.peer_unchoked(addr).is_empty());
+        assert!(picker.peer_unchoked(addr).is_empty());
         assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::ExpressInterestAndRequest(vec![
+            picker.peer_has_piece(addr, 0),
+            PickResult::ExpressInterestAndRequest(vec![
                 Block::new(0, 0, 16384),
                 Block::new(0, 16384, 16384)
             ])
         );
         assert_eq!(
-            scheduler.peer_has_piece(addr, 1),
-            PeerPieceResponse::RequestBlocks(vec![Block::new(1, 0, 16384)])
+            picker.peer_has_piece(addr, 1),
+            PickResult::RequestBlocks(vec![Block::new(1, 0, 16384)])
         );
     }
 
     #[test]
     fn distribute_same_piece_between_two_peers() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
 
         // Both peers have piece #0. Distribute its blocks among them.
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![Block::new(0, 0, 8)]);
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![Block::new(0, 8, 8)]);
+        assert_eq!(picker.peer_unchoked(addr1), vec![Block::new(0, 0, 8)]);
+        assert_eq!(picker.peer_unchoked(addr2), vec![Block::new(0, 8, 8)]);
     }
 
     #[test]
     fn select_rarest_pieces_first() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 1),
-            PeerPieceResponse::NoAction
-        );
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 1), PickResult::NoAction);
 
         // Peer 2 has both piece #0 and #1. Since piece #1 is rarer, select it first.
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![Block::new(1, 0, 8)]);
+        assert_eq!(picker.peer_unchoked(addr2), vec![Block::new(1, 0, 8)]);
 
         // Peer 1 only has piece #0, select it.
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![Block::new(0, 0, 8)]);
+        assert_eq!(picker.peer_unchoked(addr1), vec![Block::new(0, 0, 8)]);
     }
 
     #[test]
     fn prioritize_pieces_that_already_started_downloading() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 1),
-            PeerPieceResponse::NoAction
-        );
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 1), PickResult::NoAction);
 
         // Peer 1 only has piece #0, select it.
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![Block::new(0, 0, 8)]);
+        assert_eq!(picker.peer_unchoked(addr1), vec![Block::new(0, 0, 8)]);
 
         // Peer 2 has both piece #0 and #1. Piece #1 is rarer, but peer 1 already started
         // downloading piece #0, so prioritize it first.
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![Block::new(0, 8, 8)]);
+        assert_eq!(picker.peer_unchoked(addr2), vec![Block::new(0, 8, 8)]);
     }
 
     #[test]
     fn continue_to_next_block_after_previous_block_completed_downloading() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
 
         let addr = "127.0.0.1:6881".parse().unwrap();
         let block1 = Block::new(0, 0, 8);
         let block2 = Block::new(0, 8, 8);
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr), vec![block1]);
+        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr), vec![block1]);
 
         // Continue with next block once previous one completes
-        assert_eq!(scheduler.block_downloaded(&addr, &block1), vec![block2]);
+        assert_eq!(picker.block_downloaded(&addr, &block1), vec![block2]);
     }
 
     #[test]
     fn release_abandoned_block() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr), vec![block]);
+        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr), vec![block]);
 
         // Block abandoned, mark it as unassigned and re-assigns the same abandoned block
-        assert_eq!(scheduler.release(&addr, block), vec![block]);
+        assert_eq!(picker.block_timed_out(&addr, block), vec![block]);
     }
 
     #[test]
     fn release_block_after_peer_disconnected() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let block = Block::new(0, 0, 8);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![block]);
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr1), vec![block]);
 
-        scheduler.peer_disconnected(&addr1);
-        assert!(scheduler.release(&addr1, block).is_empty());
+        picker.peer_disconnected(&addr1);
+        assert!(picker.block_timed_out(&addr1, block).is_empty());
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![block]);
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr2), vec![block]);
     }
 
     /// Peer 1 gets blocks, loses them through `lose_blocks`, and then one of them
     /// times out. Every block must still be handed out exactly once.
     fn assert_timed_out_block_is_not_handed_out_twice(
-        lose_blocks: impl Fn(&mut Scheduler, SocketAddr),
+        lose_blocks: impl Fn(&mut PiecePicker, SocketAddr),
     ) {
         let config = test_config("/tmp")
             .with_block_size(Size::from_bytes(8))
             .with_max_concurrent_requests_per_peer(4);
-        let mut scheduler = test_scheduler_with_config(config, &[]);
+        let mut picker = test_picker_with_config(config, &[]);
         let peers: Vec<SocketAddr> = (1..=3)
             .map(|i| format!("127.0.0.{}:6881", i).parse().unwrap())
             .collect();
         for &peer in &peers {
-            scheduler.peer_has_piece(peer, 0);
+            picker.peer_has_piece(peer, 0);
         }
-        let first = scheduler.peer_unchoked(peers[0]);
+        let first = picker.peer_unchoked(peers[0]);
         assert_eq!(first.len(), 4);
 
-        lose_blocks(&mut scheduler, peers[0]);
+        lose_blocks(&mut picker, peers[0]);
         // The watchdog still had the first block in flight, and it times out
-        assert!(scheduler.release(&peers[0], first[0]).is_empty());
+        assert!(picker.block_timed_out(&peers[0], first[0]).is_empty());
 
-        let mut handed_out = scheduler.peer_unchoked(peers[1]);
-        handed_out.extend(scheduler.peer_unchoked(peers[2]));
+        let mut handed_out = picker.peer_unchoked(peers[1]);
+        handed_out.extend(picker.peer_unchoked(peers[2]));
         assert_eq!(handed_out.len(), 8);
         let unique: std::collections::HashSet<_> = handed_out.iter().collect();
         assert_eq!(
@@ -501,132 +459,103 @@ mod tests {
 
     #[test]
     fn timed_out_block_of_a_disconnected_peer_is_not_handed_out_twice() {
-        assert_timed_out_block_is_not_handed_out_twice(|scheduler, peer| {
-            scheduler.peer_disconnected(&peer)
+        assert_timed_out_block_is_not_handed_out_twice(|picker, peer| {
+            picker.peer_disconnected(&peer)
         });
     }
 
     #[test]
     fn timed_out_block_of_a_choking_peer_is_not_handed_out_twice() {
-        assert_timed_out_block_is_not_handed_out_twice(|scheduler, peer| {
-            scheduler.peer_choked(peer)
-        });
+        assert_timed_out_block_is_not_handed_out_twice(|picker, peer| picker.peer_choked(peer));
     }
 
     #[test]
     fn assign_abandoned_block_to_other_peer_if_needed() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
 
         let block = Block::new(0, 0, 8);
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![block]);
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr1), vec![block]);
 
         // Peer 1 choked before completing the block, assign to peer 2
-        scheduler.peer_choked(addr1);
+        picker.peer_choked(addr1);
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![block]);
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr2), vec![block]);
     }
 
     #[test]
     fn do_not_reassign_downloaded_block() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let block1 = Block::new(0, 0, 8);
         let block2 = Block::new(0, 8, 8);
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![block1]);
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr1), vec![block1]);
 
         // Peer 1 completed downloading block #1 and choked. Assign next block to peer 2
-        assert_eq!(scheduler.block_downloaded(&addr1, &block1), vec![block2]);
-        scheduler.peer_choked(addr1);
+        assert_eq!(picker.block_downloaded(&addr1, &block1), vec![block2]);
+        picker.peer_choked(addr1);
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![block2]);
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr2), vec![block2]);
     }
 
     #[test]
     fn find_all_peers_that_are_no_longer_interesting() {
         let config = test_config("/tmp").with_block_size(Size::from_kib(16));
-        let mut scheduler = test_scheduler_with_config(config, &[]);
+        let mut picker = test_picker_with_config(config, &[]);
 
         // Peer 1 has pieces #0 and #1
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 1),
-            PeerPieceResponse::NoAction
-        );
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 1), PickResult::NoAction);
 
         // Peer 2 has only piece #0
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
 
         // Peer #1 downloads all blocks
-        for block in scheduler.peer_unchoked(addr1) {
-            scheduler.block_downloaded(&addr1, &block);
+        for block in picker.peer_unchoked(addr1) {
+            picker.block_downloaded(&addr1, &block);
         }
 
         // Once piece #0 is downloaded, we're no longer interested in peer 2
-        let not_interesting = scheduler.client_has_piece(0);
+        let not_interesting = picker.piece_completed(0);
         assert_eq!(not_interesting.len(), 1);
         assert!(not_interesting.contains(&addr2));
     }
 
-    fn test_scheduler_with_config(config: Config, has_pieces: &[usize]) -> Scheduler {
+    fn test_picker_with_config(config: Config, has_pieces: &[usize]) -> PiecePicker {
         let torrent = test_torrent();
         let download = Arc::new(Download { torrent, config });
         let has_pieces = BitSet::from_iter(has_pieces.iter().copied());
-        Scheduler::new(download, &has_pieces)
+        PiecePicker::new(download, &has_pieces)
     }
 
     #[test]
     fn peer_disconnection_releases_blocks() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
         // Peer gets a block assigned
-        assert_eq!(
-            scheduler.peer_has_piece(addr, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        let blocks = scheduler.peer_unchoked(addr);
+        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        let blocks = picker.peer_unchoked(addr);
         assert_eq!(blocks.len(), 1);
 
         // When peer disconnects, block should be available again
-        scheduler.peer_disconnected(&addr);
+        picker.peer_disconnected(&addr);
 
         // New peer should get the same block
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr2), blocks);
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr2), blocks);
     }
 
     #[test]
@@ -634,23 +563,17 @@ mod tests {
         let config = test_config("/tmp")
             .with_block_size(Size::from_bytes(8))
             .with_max_concurrent_requests_per_peer(2);
-        let mut scheduler = test_scheduler_with_config(config, &[]);
+        let mut picker = test_picker_with_config(config, &[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        let blocks1 = scheduler.peer_unchoked(addr1);
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        let blocks1 = picker.peer_unchoked(addr1);
         assert_eq!(blocks1.len(), 2);
 
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        let blocks2 = scheduler.peer_unchoked(addr2);
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        let blocks2 = picker.peer_unchoked(addr2);
         assert_eq!(blocks2.len(), 2);
 
         // Verify blocks are different
@@ -661,37 +584,31 @@ mod tests {
 
     #[test]
     fn active_piece_resumes_after_its_last_peer_disconnects() {
-        let mut scheduler = test_scheduler(&[]);
+        let mut picker = test_picker(&[]);
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let block1 = Block::new(0, 0, 8);
         let block2 = Block::new(0, 8, 8);
 
         // Peer 1 downloads the first block of piece #0, making it active
-        assert_eq!(
-            scheduler.peer_has_piece(addr1, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert_eq!(scheduler.peer_unchoked(addr1), vec![block1]);
-        assert_eq!(scheduler.block_downloaded(&addr1, &block1), vec![block2]);
+        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_unchoked(addr1), vec![block1]);
+        assert_eq!(picker.block_downloaded(&addr1, &block1), vec![block2]);
 
         // The only peer with piece #0 disconnects
-        scheduler.peer_disconnected(&addr1);
+        picker.peer_disconnected(&addr1);
 
         // A new peer announces piece #0. It should continue the active piece
         // rather than restart it from scratch.
-        assert_eq!(
-            scheduler.peer_has_piece(addr2, 0),
-            PeerPieceResponse::ExpressInterest
-        );
-        assert!(!scheduler.available_pieces.contains(0));
-        assert_eq!(scheduler.peer_unchoked(addr2), vec![block2]);
+        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert!(!picker.available_pieces.contains(0));
+        assert_eq!(picker.peer_unchoked(addr2), vec![block2]);
     }
 
-    fn test_scheduler(has_pieces: &[usize]) -> Scheduler {
+    fn test_picker(has_pieces: &[usize]) -> PiecePicker {
         let config = test_config("/tmp")
             .with_block_size(Size::from_bytes(8))
             .with_max_concurrent_requests_per_peer(1);
-        test_scheduler_with_config(config, has_pieces)
+        test_picker_with_config(config, has_pieces)
     }
 }

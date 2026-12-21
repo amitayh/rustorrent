@@ -15,7 +15,7 @@ pub struct Config {
     /// Port number to listen for incoming connections
     pub port: u16,
 
-    // Scheduler Settings
+    // Piece Picker Settings
     /// Maximum number of concurrent block requests per peer
     pub max_concurrent_requests_per_peer: usize,
     /// Size of data blocks for piece transfers

@@ -21,7 +21,7 @@ mod dht;
 mod event;
 mod message;
 mod peer;
-mod scheduler;
+mod picker;
 mod storage;
 mod torrent;
 mod tracker;

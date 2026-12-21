@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::message::Block;
-use crate::scheduler::available_pieces::AvailablePiece;
-use crate::scheduler::blocks::Blocks;
+use crate::picker::available_pieces::AvailablePiece;
+use crate::picker::blocks::Blocks;
 
 /// Tracks pieces that are currently being downloaded.
 ///

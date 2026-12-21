@@ -15,14 +15,14 @@ use crate::event::watchdog::Watchdog;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
 use crate::peer::stats::{GlobalStats, PeerStats};
-use crate::scheduler::PeerPieceResponse;
-use crate::scheduler::Scheduler;
+use crate::picker::PickResult;
+use crate::picker::PiecePicker;
 
 /// Handles events from peers and maintains the state of the download.
 ///
 /// The `EventHandler` is responsible for:
 /// - Managing peer choking/unchoking decisions through the `Choker`
-/// - Scheduling piece downloads and tracking piece availability via the `Scheduler`
+/// - Picking pieces to download and tracking their availability via the `PiecePicker`
 /// - Handling timeouts for idle peers and stalled block requests with the `Watchdog`
 /// - Tracking global download statistics
 /// - Maintaining the set of pieces this peer has
@@ -31,7 +31,7 @@ pub struct EventHandler {
     choker: Choker,
 
     /// Schedules piece downloads and tracks piece availability
-    scheduler: Scheduler,
+    picker: PiecePicker,
 
     /// Handles timeouts for idle peers and stalled block requests
     watchdog: Watchdog,
@@ -40,7 +40,7 @@ pub struct EventHandler {
     stats: GlobalStats,
 
     /// Every peer connection that has not yet reported `Event::Disconnected`.
-    /// Peer events are checked against it before the choker, scheduler or
+    /// Peer events are checked against it before the choker, picker or
     /// watchdog see them, so they only ever hear about live peers.
     peers: HashMap<SocketAddr, Peer>,
 
@@ -56,11 +56,11 @@ impl EventHandler {
         let config = &download.config;
         let stats = GlobalStats::new(download.torrent.info.pieces.len(), has_pieces.len());
         let choker = Choker::new(config.optimistic_choking_cycle);
-        let scheduler = Scheduler::new(Arc::clone(&download), &has_pieces);
+        let picker = PiecePicker::new(Arc::clone(&download), &has_pieces);
         let watchdog = Watchdog::new(config.idle_peer_timeout, config.block_timeout);
         Self {
             choker,
-            scheduler,
+            picker,
             watchdog,
             stats,
             peers: HashMap::new(),
@@ -101,7 +101,7 @@ impl EventHandler {
                 }
                 for (addr, block) in expired.blocks {
                     warn!("block requet timed out: {} - {:?}", &addr, &block);
-                    for next_block in self.scheduler.release(&addr, block) {
+                    for next_block in self.picker.block_timed_out(&addr, block) {
                         commands.push(self.request(addr, next_block, now));
                     }
                 }
@@ -136,7 +136,7 @@ impl EventHandler {
                 self.has_pieces.insert(piece);
                 self.stats.downloaded += self.download.torrent.info.piece_size(piece);
                 let mut commands = vec![Command::Broadcast(Message::Have(piece))];
-                for not_interesting in self.scheduler.client_has_piece(piece) {
+                for not_interesting in self.picker.piece_completed(piece) {
                     commands.push(Command::Send(not_interesting, Message::NotInterested));
                 }
                 if self.stats.download_complete() {
@@ -146,7 +146,7 @@ impl EventHandler {
             }
 
             Event::PieceVerificationFailed(piece) => {
-                self.scheduler.invalidate(piece);
+                self.picker.piece_failed(piece);
                 Vec::new()
             }
 
@@ -245,15 +245,15 @@ impl EventHandler {
     /// Forget everything the decision makers know about a peer.
     fn release(&mut self, addr: &SocketAddr) {
         self.choker.peer_disconnected(addr);
-        self.scheduler.peer_disconnected(addr);
+        self.picker.peer_disconnected(addr);
         self.watchdog.peer_disconnected(addr);
     }
 
     fn have(&mut self, addr: SocketAddr, piece: usize, now: Instant) -> Vec<Command> {
-        match self.scheduler.peer_has_piece(addr, piece) {
-            PeerPieceResponse::NoAction => Vec::new(),
-            PeerPieceResponse::ExpressInterest => vec![Command::Send(addr, Message::Interested)],
-            PeerPieceResponse::ExpressInterestAndRequest(blocks) => {
+        match self.picker.peer_has_piece(addr, piece) {
+            PickResult::NoAction => Vec::new(),
+            PickResult::ExpressInterest => vec![Command::Send(addr, Message::Interested)],
+            PickResult::ExpressInterestAndRequest(blocks) => {
                 let mut commands = Vec::with_capacity(blocks.len() + 1);
                 commands.push(Command::Send(addr, Message::Interested));
                 for block in blocks {
@@ -261,7 +261,7 @@ impl EventHandler {
                 }
                 commands
             }
-            PeerPieceResponse::RequestBlocks(blocks) => blocks
+            PickResult::RequestBlocks(blocks) => blocks
                 .into_iter()
                 .map(|block| self.request(addr, block, now))
                 .collect(),
@@ -273,12 +273,12 @@ impl EventHandler {
             Message::KeepAlive => Vec::new(),
 
             Message::Choke => {
-                self.scheduler.peer_choked(addr);
+                self.picker.peer_choked(addr);
                 Vec::new()
             }
 
             Message::Unchoke => self
-                .scheduler
+                .picker
                 .peer_unchoked(addr)
                 .into_iter()
                 .map(|block| self.request(addr, block, now))
@@ -316,13 +316,13 @@ impl EventHandler {
 
             Message::Piece(block_data) => {
                 let block = Block::from(&block_data);
-                if !self.scheduler.block_in_flight(&addr, &block) {
+                if !self.picker.block_in_flight(&addr, &block) {
                     warn!("{} sent block {:?} which was not requested", &addr, &block);
                     return Vec::new();
                 }
                 self.watchdog.block_downloaded(addr, block);
                 let mut commands = vec![Command::IntegrateBlock(block_data)];
-                for next_block in self.scheduler.block_downloaded(&addr, &block) {
+                for next_block in self.picker.block_downloaded(&addr, &block) {
                     commands.push(self.request(addr, next_block, now));
                 }
                 commands
