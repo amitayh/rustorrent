@@ -11,7 +11,7 @@ use crate::{bencoding::Value, core::PeerId};
 const ADDR_LEN: usize = 6;
 
 #[derive(Debug, PartialEq)]
-pub struct TrackerResponse {
+pub struct AnnounceResponse {
     /// Number of peers with the entire file, i.e. seeders.
     pub complete: usize,
     /// Number of non-seeder peers, aka "leechers".
@@ -26,7 +26,7 @@ pub struct TrackerResponse {
     pub peers: Vec<PeerInfo>,
 }
 
-impl TryFrom<Value> for TrackerResponse {
+impl TryFrom<Value> for AnnounceResponse {
     type Error = Error;
 
     fn try_from(mut value: Value) -> Result<Self> {
@@ -62,7 +62,7 @@ impl TryFrom<Value> for TrackerResponse {
             }
             value => Err(anyhow!("unexpected value for peers: {value:?}")),
         }?;
-        Ok(TrackerResponse {
+        Ok(AnnounceResponse {
             complete,
             incomplete,
             interval,
@@ -153,11 +153,11 @@ mod tests {
                 ),
             );
 
-        let response = TrackerResponse::try_from(body).expect("invalid response body");
+        let response = AnnounceResponse::try_from(body).expect("invalid response body");
 
         assert_eq!(
             response,
-            TrackerResponse {
+            AnnounceResponse {
                 complete: 12,
                 incomplete: 34,
                 interval: Duration::from_secs(1800),
@@ -186,7 +186,7 @@ mod tests {
                 ),
             );
 
-        let response = TrackerResponse::try_from(body).expect("invalid response body");
+        let response = AnnounceResponse::try_from(body).expect("invalid response body");
 
         assert_eq!(
             response.peers[0].address,
@@ -205,7 +205,7 @@ mod tests {
                 Value::String(b"\x01\x02\x03\x04\x04\xD2\x05\x06\x07\x08\x16\x2E".to_vec()),
             );
 
-        let response = TrackerResponse::try_from(body).expect("invalid response body");
+        let response = AnnounceResponse::try_from(body).expect("invalid response body");
 
         assert_eq!(
             response.peers,
@@ -231,7 +231,7 @@ mod tests {
             .with_entry("min interval", Value::Integer(900))
             .with_entry("peers", Value::list());
 
-        let response = TrackerResponse::try_from(body).expect("invalid response body");
+        let response = AnnounceResponse::try_from(body).expect("invalid response body");
 
         assert_eq!(response.min_interval, Some(Duration::from_secs(900)));
     }

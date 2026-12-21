@@ -13,6 +13,7 @@ use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
 use crate::core::AsyncDecoder;
 use crate::metainfo::Metainfo;
 
+mod announcer;
 mod bencoding;
 mod client;
 mod command;
@@ -24,7 +25,6 @@ mod metainfo;
 mod peer;
 mod picker;
 mod storage;
-mod tracker;
 
 async fn load_metainfo(path: &str) -> anyhow::Result<Metainfo> {
     let mut file = File::open(path).await?;

@@ -5,7 +5,7 @@ use crate::core::{PeerId, Sha1};
 
 #[allow(dead_code)]
 #[derive(Debug)]
-pub struct TrackerRequest {
+pub struct AnnounceRequest {
     pub announce: Url,
     pub info_hash: Sha1,
     pub peer_id: PeerId,
@@ -25,8 +25,8 @@ pub struct TrackerRequest {
     pub tracker_id: Option<String>,
 }
 
-impl From<TrackerRequest> for Url {
-    fn from(request: TrackerRequest) -> Self {
+impl From<AnnounceRequest> for Url {
+    fn from(request: AnnounceRequest) -> Self {
         let mut query = format!(
             "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}",
             url_encode(&request.info_hash.0),

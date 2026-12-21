@@ -14,19 +14,22 @@ use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::announcer::request::{AnnounceRequest, Mode};
+use crate::announcer::response::AnnounceResponse;
 use crate::bencoding::Value;
 use crate::client::TorrentContext;
 use crate::core::AsyncDecoder;
 use crate::event::Event;
-use crate::tracker::request::{Mode, TrackerRequest};
-use crate::tracker::response::TrackerResponse;
 
-pub struct Tracker {
+/// Handle to the task that announces to the torrent's tracker: "started"
+/// first, then on the interval the tracker asks for, and "stopped" on shutdown.
+/// Each announce reports our progress and brings back peers to connect to.
+pub struct Announcer {
     tx: watch::Sender<DownloadProgress>,
     join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
-impl Tracker {
+impl Announcer {
     pub fn spawn(
         context: Arc<TorrentContext>,
         events_tx: mpsc::Sender<Event>,
@@ -61,7 +64,7 @@ impl Tracker {
                 tokio::select! {
                     _ = tokio::time::sleep(response.interval) => (),
                     _ = cancellation_token.cancelled() => {
-                        info!("tracker shutting down...");
+                        info!("announcer shutting down...");
                         // Send "stopped" event before shutting down
                         let request = create_request(
                             &context,
@@ -70,7 +73,7 @@ impl Tracker {
                             tracker_id.clone(),
                         );
                         if let Err(err) = send_request(request).await {
-                            error!("error when shutting down tracker: {}", err);
+                            error!("error when shutting down announcer: {}", err);
                         }
                         break;
                     }
@@ -120,8 +123,8 @@ fn create_request(
     progress: &DownloadProgress,
     event: Option<request::Event>,
     tracker_id: Option<String>,
-) -> TrackerRequest {
-    TrackerRequest {
+) -> AnnounceRequest {
+    AnnounceRequest {
         announce: context.metainfo.announce.clone(),
         info_hash: context.metainfo.info.info_hash.clone(),
         peer_id: context.config.client_id.clone(),
@@ -135,7 +138,7 @@ fn create_request(
     }
 }
 
-async fn send_request(request: TrackerRequest) -> Result<TrackerResponse> {
+async fn send_request(request: AnnounceRequest) -> Result<AnnounceResponse> {
     let url = Url::from(request);
     info!("sending request to tracker {}", &url);
     let response = reqwest::get(url).await?;
@@ -147,7 +150,7 @@ async fn send_request(request: TrackerRequest) -> Result<TrackerResponse> {
         .map(|bytes| bytes.map_err(Error::other));
     let mut reader = StreamReader::new(stream);
     let value = Value::decode(&mut reader).await?;
-    let result = TrackerResponse::try_from(value)?;
+    let result = AnnounceResponse::try_from(value)?;
     Ok(result)
 }
 
@@ -260,13 +263,13 @@ mod lifecycle_tests {
         };
         let (events_tx, events_rx) = mpsc::channel(1);
         let token = CancellationToken::new();
-        let tracker = Tracker::spawn(Arc::new(context), events_tx, token.clone());
+        let announcer = Announcer::spawn(Arc::new(context), events_tx, token.clone());
 
         // Ctrl-C while the first announce is in flight: the client stops
-        // reading events before the tracker hears back
+        // reading events before the tracker answers
         drop(events_rx);
         token.cancel();
-        tracker.join().await.expect("tracker failed");
+        announcer.join().await.expect("announcer failed");
 
         let requests = server.received_requests().await.unwrap();
         assert!(

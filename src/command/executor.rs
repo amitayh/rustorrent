@@ -5,6 +5,7 @@ use log::warn;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
+use crate::announcer::Announcer;
 use crate::client::Notification;
 use crate::client::TorrentContext;
 use crate::command::Command;
@@ -14,7 +15,6 @@ use crate::peer::sessions::PeerSessions;
 use crate::peer::transport::PeerConnector;
 use crate::storage::FileReader;
 use crate::storage::FileWriter;
-use crate::tracker::Tracker;
 
 /// Executes commands for managing peer connections, file I/O, and tracker communication
 /// in a BitTorrent download.
@@ -25,8 +25,8 @@ pub struct CommandExecutor<C> {
     reader: Arc<FileReader>,
     /// Writer for saving downloaded pieces to disk
     writer: FileWriter,
-    /// Tracker connection for peer discovery and stats reporting
-    tracker: Tracker,
+    /// Announces to the tracker for peer discovery and progress reporting
+    announcer: Announcer,
     /// DHT node for decentralized peer discovery
     dht: Dht,
     /// Channel for sending notifications about download progress
@@ -54,7 +54,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             events.clone(),
             cancellation_token.clone(),
         );
-        let tracker = Tracker::spawn(
+        let announcer = Announcer::spawn(
             Arc::clone(&context),
             events.clone(),
             cancellation_token.clone(),
@@ -74,7 +74,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             sessions,
             reader,
             writer,
-            tracker,
+            announcer,
             dht,
             notifications,
             cancellation_token,
@@ -106,7 +106,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             Command::IntegrateBlock(block_data) => self.writer.write(block_data),
 
             Command::UpdateStats(stats) => {
-                self.tracker
+                self.announcer
                     .update_progress(stats.downloaded, stats.uploaded);
                 self.send_notification(Notification::Stats(stats));
             }
@@ -115,7 +115,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
 
             Command::Shutdown => {
                 // Shutdown can come from inside (a storage failure), not only
-                // from Ctrl-C: stop the tracker, DHT and peers either way.
+                // from Ctrl-C: stop the announcer, DHT and peers either way.
                 self.cancellation_token.cancel();
                 self.send_notification(Notification::ShuttingDown);
                 return ExecutionResult::Stop;
@@ -125,8 +125,8 @@ impl<C: PeerConnector> CommandExecutor<C> {
     }
 
     pub async fn join(self) {
-        if let Err(err) = self.tracker.join().await {
-            warn!("error encountered while shutting down tracker: {:?}", err);
+        if let Err(err) = self.announcer.join().await {
+            warn!("error encountered while shutting down announcer: {:?}", err);
         }
         if let Err(err) = self.dht.join().await {
             warn!("error encountered while shutting down DHT: {:?}", err);
