@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
 };
 
-use crate::picker::availability::Availability;
+use super::availability::Availability;
 
 /// Tracks pieces that are available from peers but not yet selected for download.
 ///
@@ -13,6 +13,7 @@ use crate::picker::availability::Availability;
 ///
 /// The priority queue is used to implement the rarest-first piece selection strategy,
 /// where pieces that are available from fewer peers are prioritized for download.
+#[derive(Debug, Default)]
 pub struct AvailablePieces {
     /// Maps piece indices to their availability state
     pieces: HashMap<usize, AvailablePiece>,

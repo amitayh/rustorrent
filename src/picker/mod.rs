@@ -8,15 +8,11 @@ use bit_set::BitSet;
 use log::info;
 
 use crate::{client::TorrentContext, message::Block};
-use active_pieces::Requesters;
-use pieces::Pieces;
-use strategy::{EndGame, PickStrategy, RarestFirst, Strategy};
+use active_pieces::{ActivePieces, Requesters};
+use strategy::{PickStrategy, Strategy};
 
 mod active_pieces;
-mod availability;
-mod available_pieces;
 mod block_iter;
-mod pieces;
 mod strategy;
 
 /// Manages piece selection and block assignment for downloading pieces from peers.
@@ -42,21 +38,22 @@ pub struct PiecePicker {
     /// Maintains state for connected peers
     peers: HashMap<SocketAddr, Peer>,
 
-    /// The pieces we still need
-    pieces: Pieces,
+    /// The pieces being downloaded, and the blocks of each in flight
+    active: ActivePieces,
 
-    /// Chooses the blocks to request
+    /// Owns the pieces not started yet, and chooses the blocks to request
     strategy: Strategy,
 }
 
 impl PiecePicker {
     pub fn new(context: Arc<TorrentContext>, has_pieces: &BitSet) -> Self {
-        let pieces = Pieces::new(Arc::clone(&context), has_pieces);
+        let total_pieces = context.metainfo.info.total_pieces();
+        let missing = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
         Self {
+            active: ActivePieces::new(Arc::clone(&context)),
             context,
             peers: HashMap::new(),
-            pieces,
-            strategy: Strategy::RarestFirst(RarestFirst),
+            strategy: Strategy::new(missing),
         }
     }
 
@@ -87,7 +84,7 @@ impl PiecePicker {
             peer.assigned_blocks.remove(block),
             "peer should have the block assigned"
         );
-        let requesters = self.pieces.active(block.piece).block_arrived(block);
+        let requesters = self.active.get_mut(block.piece).block_arrived(block);
         let others: Requesters = requesters
             .into_iter()
             .filter(|requester| requester != addr)
@@ -128,7 +125,9 @@ impl PiecePicker {
     }
 
     pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> PickResult {
-        if !self.pieces.peer_has_piece(piece, addr) {
+        if self.active.contains(piece) {
+            self.active.peer_has_piece(piece, addr);
+        } else if !self.strategy.peer_has_piece(piece, addr) {
             // Ignore if client already has piece
             return PickResult::NoAction;
         }
@@ -156,7 +155,7 @@ impl PiecePicker {
     pub fn piece_completed(&mut self, piece: usize) -> HashSet<SocketAddr> {
         let mut not_interested = HashSet::new();
         // If a piece is completed it means it was active
-        let piece = self.pieces.complete(piece);
+        let piece = self.active.remove(piece);
         for addr in piece.peers() {
             let peer = self.peers.get_mut(addr).expect("invalid peer");
             assert!(
@@ -173,7 +172,10 @@ impl PiecePicker {
     }
 
     pub fn piece_failed(&mut self, piece: usize) {
-        self.pieces.fail(piece);
+        // Downloaded again from scratch, as if it was never started
+        let piece = self.active.remove(piece);
+        self.strategy
+            .piece_failed(piece.index, piece.peers_with_piece);
         self.check_invariants();
     }
 
@@ -190,7 +192,13 @@ impl PiecePicker {
         if let Some(peer) = self.peers.remove(addr) {
             // Remove peer association form its pieces
             for piece in &peer.has_pieces {
-                self.pieces.peer_disconnected(piece, addr);
+                if self.active.contains(piece) {
+                    // Active pieces stay active even with no peers left, so download
+                    // progress is kept and a peer announcing the piece later resumes it.
+                    self.active.peer_disconnected(piece, addr);
+                } else {
+                    self.strategy.peer_lost_piece(piece, addr);
+                }
             }
         }
         self.check_invariants();
@@ -200,7 +208,7 @@ impl PiecePicker {
     /// there is no block left that nobody is asked for.
     fn assign(&mut self, addr: &SocketAddr, requests: &mut Requests) {
         self.fill(addr, requests);
-        if matches!(self.strategy, Strategy::RarestFirst(_)) && self.pieces.all_requested() {
+        if self.strategy.should_enter_end_game(&self.active) {
             self.enter_end_game(requests);
         }
     }
@@ -209,8 +217,8 @@ impl PiecePicker {
     /// peer with free slots gets them now, rather than at its next event.
     fn enter_end_game(&mut self, requests: &mut Requests) {
         info!("entering end game: every missing block is requested");
-        let max_requesters = self.context.config.end_game_max_requesters;
-        self.strategy = Strategy::EndGame(EndGame::new(max_requesters));
+        self.strategy
+            .enter_end_game(self.context.config.end_game_max_requesters);
         let mut unchoked: Vec<SocketAddr> = self
             .peers
             .iter()
@@ -235,7 +243,7 @@ impl PiecePicker {
         let free_slots = max_blocks.saturating_sub(peer.assigned_blocks.len());
         let mut blocks = Vec::with_capacity(free_slots);
         self.strategy
-            .pick(&mut self.pieces, addr, free_slots, &mut blocks);
+            .pick(&mut self.active, addr, free_slots, &mut blocks);
 
         for block in blocks {
             self.record_request(*addr, block);
@@ -251,7 +259,7 @@ impl PiecePicker {
             peer.assigned_blocks.insert(block),
             "block already assigned to peer"
         );
-        self.pieces.active(block.piece).add_requester(block, addr);
+        self.active.get_mut(block.piece).add_requester(block, addr);
     }
 
     /// `addr` will not deliver `block`. Returns false if it was not requested from `addr`.
@@ -261,8 +269,8 @@ impl PiecePicker {
             .get_mut(addr)
             .is_some_and(|peer| peer.assigned_blocks.remove(&block));
         if requested {
-            self.pieces
-                .active(block.piece)
+            self.active
+                .get_mut(block.piece)
                 .remove_requester(block, addr);
         }
         requested
@@ -274,15 +282,15 @@ impl PiecePicker {
             return;
         };
         for block in peer.assigned_blocks.drain() {
-            self.pieces
-                .active(block.piece)
+            self.active
+                .get_mut(block.piece)
                 .remove_requester(block, addr);
         }
     }
 
     #[cfg(test)]
     fn in_end_game(&self) -> bool {
-        matches!(self.strategy, Strategy::EndGame(_))
+        self.strategy.is_end_game()
     }
 
     /// A block is assigned to a peer exactly when the peer is one of its requesters.
@@ -292,7 +300,7 @@ impl PiecePicker {
     #[cfg(test)]
     fn check_invariants(&self) {
         let mut assigned = 0;
-        for piece in self.pieces.active_pieces() {
+        for piece in self.active.iter() {
             for (block, requesters) in piece.in_flight() {
                 assert!(!requesters.is_empty(), "{:?} has no requesters", block);
                 for requester in requesters {
@@ -703,7 +711,7 @@ mod tests {
         // A new peer announces piece #0. It should continue the active piece
         // rather than restart it from scratch.
         assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
-        assert!(!picker.pieces.is_available(0));
+        assert!(!picker.strategy.is_available(0));
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block2]);
     }
 
