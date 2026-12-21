@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::bencoding::Value;
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::core::AsyncDecoder;
 use crate::event::Event;
 use crate::tracker::request::{Mode, TrackerRequest};
@@ -28,23 +28,18 @@ pub struct Tracker {
 
 impl Tracker {
     pub fn spawn(
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         events_tx: mpsc::Sender<Event>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let (tx, mut rx) =
-            watch::channel(DownloadProgress::new(download.torrent.info.total_size()));
+        let (tx, mut rx) = watch::channel(DownloadProgress::new(context.torrent.info.total_size()));
         let join_handle = tokio::spawn(async move {
             let mut event = Some(request::Event::Started);
             let mut tracker_id = None;
 
             loop {
-                let request = create_request(
-                    &download,
-                    &rx.borrow_and_update(),
-                    event,
-                    tracker_id.clone(),
-                );
+                let request =
+                    create_request(&context, &rx.borrow_and_update(), event, tracker_id.clone());
 
                 info!("refreshing list of peers...");
                 let mut response = send_request(request).await?;
@@ -68,7 +63,7 @@ impl Tracker {
                         info!("tracker shutting down...");
                         // Send "stopped" event before shutting down
                         let request = create_request(
-                            &download,
+                            &context,
                             &rx.borrow_and_update(),
                             Some(request::Event::Stopped),
                             tracker_id.clone(),
@@ -120,16 +115,16 @@ impl DownloadProgress {
 }
 
 fn create_request(
-    download: &Download,
+    context: &TorrentContext,
     progress: &DownloadProgress,
     event: Option<request::Event>,
     tracker_id: Option<String>,
 ) -> TrackerRequest {
     TrackerRequest {
-        announce: download.torrent.announce.clone(),
-        info_hash: download.torrent.info.info_hash.clone(),
-        peer_id: download.config.client_id.clone(),
-        port: download.config.port,
+        announce: context.torrent.announce.clone(),
+        info_hash: context.torrent.info.info_hash.clone(),
+        peer_id: context.config.client_id.clone(),
+        port: context.config.port,
         uploaded: progress.uploaded,
         downloaded: progress.downloaded,
         left: progress.left(),
@@ -258,13 +253,13 @@ mod lifecycle_tests {
             .mount(&server)
             .await;
         let announce = Url::parse(&format!("{}/announce", server.uri())).unwrap();
-        let download = Download {
+        let context = TorrentContext {
             torrent: test_torrent_with_announce_url(announce),
             config: Config::new("/tmp".into()),
         };
         let (events_tx, events_rx) = mpsc::channel(1);
         let token = CancellationToken::new();
-        let tracker = Tracker::spawn(Arc::new(download), events_tx, token.clone());
+        let tracker = Tracker::spawn(Arc::new(context), events_tx, token.clone());
 
         // Ctrl-C while the first announce is in flight: the client stops
         // reading events before the tracker hears back

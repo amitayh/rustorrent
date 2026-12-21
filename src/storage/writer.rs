@@ -8,7 +8,7 @@ use tokio::sync::mpsc::{self, Sender, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::event::Event;
 use crate::message::BlockData;
 use crate::storage::{Joiner, Status};
@@ -26,13 +26,13 @@ pub struct FileWriter {
 
 impl FileWriter {
     pub fn spawn(
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         file: Arc<File>,
         events: Sender<Event>,
         cancellation_token: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let joiner = Joiner::new(&download);
+        let joiner = Joiner::new(&context);
         let join_handle = tokio::spawn(run(joiner, file, rx, events, cancellation_token));
         Self { tx, join_handle }
     }
@@ -109,7 +109,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::client::tests::create_download;
+    use crate::client::tests::create_context;
 
     const SOURCE: &str = "assets/alice_in_wonderland.txt";
 
@@ -159,14 +159,14 @@ mod tests {
 
     #[tokio::test]
     async fn writes_verified_piece_received_out_of_order() {
-        let download = Arc::new(create_download());
-        let info = &download.torrent.info;
-        let block_size = download.config.block_size.bytes() as usize;
+        let context = Arc::new(create_context());
+        let info = &context.torrent.info;
+        let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
         let (temp, file) = TempFile::new("writer-ok", info.total_size());
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let token = CancellationToken::new();
-        let writer = FileWriter::spawn(Arc::clone(&download), file, events_tx, token);
+        let writer = FileWriter::spawn(Arc::clone(&context), file, events_tx, token);
 
         let piece = 1;
         let start = info.piece_offset(piece);
@@ -187,13 +187,13 @@ mod tests {
 
     #[tokio::test]
     async fn reports_invalid_piece_without_writing() {
-        let download = Arc::new(create_download());
-        let info = &download.torrent.info;
-        let block_size = download.config.block_size.bytes() as usize;
+        let context = Arc::new(create_context());
+        let info = &context.torrent.info;
+        let block_size = context.config.block_size.bytes() as usize;
         let (temp, file) = TempFile::new("writer-invalid", info.total_size());
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let token = CancellationToken::new();
-        let writer = FileWriter::spawn(Arc::clone(&download), file, events_tx, token);
+        let writer = FileWriter::spawn(Arc::clone(&context), file, events_tx, token);
 
         let garbage = vec![0xab; block_size];
         writer.write(block(0, 0, &garbage));
@@ -210,14 +210,14 @@ mod tests {
 
     #[tokio::test]
     async fn join_returns_after_cancel_when_events_channel_is_full() {
-        let download = Arc::new(create_download());
-        let info = &download.torrent.info;
-        let block_size = download.config.block_size.bytes() as usize;
+        let context = Arc::new(create_context());
+        let info = &context.torrent.info;
+        let block_size = context.config.block_size.bytes() as usize;
         let (_temp, file) = TempFile::new("writer-cancel", info.total_size());
         let (events_tx, _events_rx) = mpsc::channel(1);
         events_tx.try_send(Event::ShutdownRequested).unwrap(); // fill the channel
         let token = CancellationToken::new();
-        let writer = FileWriter::spawn(Arc::clone(&download), file, events_tx, token.clone());
+        let writer = FileWriter::spawn(Arc::clone(&context), file, events_tx, token.clone());
 
         // An invalid piece makes the task try to send an event into the full channel
         let garbage = vec![0xab; block_size];

@@ -1,10 +1,10 @@
 mod config;
-mod download;
+mod context;
 mod notification;
 mod timers;
 
 pub use config::*;
-pub use download::*;
+pub use context::*;
 pub use notification::*;
 use timers::Timers;
 
@@ -29,7 +29,7 @@ impl Client {
     pub async fn spawn<L, C>(
         listener: L,
         connector: C,
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         seeding: bool,
         cancellation_token: CancellationToken,
     ) -> Self
@@ -38,21 +38,21 @@ impl Client {
         C: PeerConnector,
     {
         let has_pieces = {
-            let total_pieces = download.torrent.info.total_pieces();
+            let total_pieces = context.torrent.info.total_pieces();
             if seeding {
                 BitSet::from_iter(0..total_pieces)
             } else {
                 BitSet::with_capacity(total_pieces)
             }
         };
-        let file = Arc::new(open_storage(&download, seeding).unwrap());
+        let file = Arc::new(open_storage(&context, seeding).unwrap());
 
-        let (tx, rx) = mpsc::channel(download.config.channel_buffer);
+        let (tx, rx) = mpsc::channel(context.config.channel_buffer);
         let join_handle = tokio::spawn(async move {
             run(
                 listener,
                 connector,
-                download,
+                context,
                 file,
                 has_pieces,
                 tx,
@@ -76,7 +76,7 @@ impl Client {
 async fn run<L, C>(
     listener: L,
     connector: C,
-    download: Arc<Download>,
+    context: Arc<TorrentContext>,
     file: Arc<File>,
     has_pieces: BitSet,
     notifications: Sender<Notification>,
@@ -85,17 +85,17 @@ async fn run<L, C>(
     L: PeerListener,
     C: PeerConnector,
 {
-    let (tx, mut rx) = mpsc::channel(download.config.events_buffer);
-    let mut handler = EventHandler::new(Arc::clone(&download), has_pieces);
+    let (tx, mut rx) = mpsc::channel(context.config.events_buffer);
+    let mut handler = EventHandler::new(Arc::clone(&context), has_pieces);
     let mut executor = CommandExecutor::new(
-        Arc::clone(&download),
+        Arc::clone(&context),
         tx,
         notifications,
         connector,
         file,
         cancellation_token.clone(),
     );
-    let mut timers = Timers::new(&download.config);
+    let mut timers = Timers::new(&context.config);
 
     let mut running = true;
     while running {
@@ -131,8 +131,8 @@ async fn run<L, C>(
 ///
 /// When leeching, the file is created (or truncated) and pre-allocated to the
 /// torrent's total size. When seeding, the existing file is opened read-only.
-fn open_storage(download: &Download, seeding: bool) -> anyhow::Result<File> {
-    let path = &download.config.download_path;
+fn open_storage(context: &TorrentContext, seeding: bool) -> anyhow::Result<File> {
+    let path = &context.config.download_path;
     if seeding {
         return Ok(File::open(path)?);
     }
@@ -142,7 +142,7 @@ fn open_storage(download: &Download, seeding: bool) -> anyhow::Result<File> {
         .write(true)
         .truncate(true)
         .open(path)?;
-    file.set_len(download.torrent.info.total_size() as u64)?;
+    file.set_len(context.torrent.info.total_size() as u64)?;
     Ok(file)
 }
 
@@ -175,10 +175,10 @@ pub mod tests {
     }
 
     // TODO: remove duplication
-    pub fn create_download() -> Download {
+    pub fn create_context() -> TorrentContext {
         let torrent = test_torrent();
         let config = Config::new("/tmp".into());
-        Download { torrent, config }
+        TorrentContext { torrent, config }
     }
 
     pub fn test_torrent() -> Torrent {
@@ -255,7 +255,7 @@ pub mod tests {
         let seeder_handle = Client::spawn(
             TcpListenerAdapter(seeder_listener),
             TcpConnector,
-            Arc::new(Download {
+            Arc::new(TorrentContext {
                 torrent: test_torrent_with_announce_url(announce_url.clone()),
                 config: test_config(source_path).with_unchoking_interval(Duration::from_secs(2)),
             }),
@@ -268,7 +268,7 @@ pub mod tests {
         let mut leecher_handle = Client::spawn(
             TcpListenerAdapter(leecher_listener),
             TcpConnector,
-            Arc::new(Download {
+            Arc::new(TorrentContext {
                 torrent: test_torrent_with_announce_url(announce_url),
                 config: test_config(download_path),
             }),

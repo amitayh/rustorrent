@@ -1,4 +1,4 @@
-use crate::{client::Download, message::Block};
+use crate::{client::TorrentContext, message::Block};
 
 /// The blocks of one piece, in order.
 #[derive(Debug)]
@@ -19,11 +19,11 @@ impl BlockIter {
         }
     }
 
-    pub fn for_piece(download: &Download, piece: usize) -> BlockIter {
+    pub fn for_piece(context: &TorrentContext, piece: usize) -> BlockIter {
         BlockIter::new(
             piece,
-            download.torrent.info.piece_size(piece),
-            download.config.block_size.bytes() as usize,
+            context.torrent.info.piece_size(piece),
+            context.config.block_size.bytes() as usize,
         )
     }
 }

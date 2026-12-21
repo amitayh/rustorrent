@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bencoding::Value;
-use client::{Client, Config, Download, Notification};
+use client::{Client, Config, Notification, TorrentContext};
 use log::{info, warn};
 use tokio::{fs::File, net::TcpListener};
 use tokio_util::sync::CancellationToken;
@@ -40,13 +40,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Parse .torrent file
     let torrent = load_torrent(&path).await?;
-    let download = Arc::new(Download {
+    let context = Arc::new(TorrentContext {
         torrent,
         config: Config::new("/tmp/foo".into()),
     });
 
     // Run server
-    let address = SocketAddr::new("::".parse()?, download.config.port);
+    let address = SocketAddr::new("::".parse()?, context.config.port);
     info!("starting server...");
     let listener = TcpListener::bind(&address).await?;
     info!("listening on {}", &address);
@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = Client::spawn(
         TcpListenerAdapter(listener),
         TcpConnector,
-        download,
+        context,
         false,
         cancellation_token.clone(),
     )
@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             notification = client.notifications.recv() => match notification {
                 Some(Notification::DownloadComplete) => {
-                    println!("Download complete, seeding (ctrl-c to stop)");
+                    println!("TorrentContext complete, seeding (ctrl-c to stop)");
                 },
                 Some(Notification::Stats(stats)) => {
                     println!(

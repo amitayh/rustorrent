@@ -15,7 +15,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::core::{AsyncDecoder, AsyncEncoder, TransferRate, TransportMessage};
 use crate::event::Event;
 use crate::message::{Handshake, Message, MessageCodec};
@@ -36,10 +36,10 @@ impl PeerSession {
         socket: Option<BoxedStream>,
         connector: Arc<C>,
         events_tx: Sender<Event>,
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(download.config.channel_buffer);
+        let (tx, rx) = mpsc::channel(context.config.channel_buffer);
         let token = cancellation_token.clone();
         let join_handle = tokio::spawn(async move {
             // Cancelling ends the session wherever it is: connecting, in the
@@ -51,7 +51,7 @@ impl PeerSession {
                 connector,
                 events_tx.clone(),
                 rx,
-                &download,
+                &context,
             ));
             let result = tokio::select! {
                 result = run.catch_unwind() => result.unwrap_or_else(|_| Err(anyhow!("peer task panicked"))),
@@ -111,15 +111,15 @@ async fn run<C: PeerConnector>(
     connector: Arc<C>,
     events_tx: Sender<Event>,
     mut rx: Receiver<Message>,
-    download: &Download,
+    context: &TorrentContext,
 ) -> anyhow::Result<()> {
     let handshake = Handshake::new(
-        download.torrent.info.info_hash.clone(),
-        download.config.client_id.clone(),
+        context.torrent.info.info_hash.clone(),
+        context.config.client_id.clone(),
     );
     // The largest message we should accept is a `Piece` message, which should
     // always have size of `config.block_size` + 9
-    let config = &download.config;
+    let config = &context.config;
     let max_size = (config.block_size.bytes() as usize) + 9;
     // A peer gets one deadline to connect and complete the handshake: until it
     // sends a message, the watchdog doesn't know it is idle.
@@ -226,7 +226,7 @@ mod tests {
     use tokio::io::{AsyncWriteExt, DuplexStream};
 
     use super::*;
-    use crate::client::tests::create_download;
+    use crate::client::tests::create_context;
     use crate::message::BlockData;
     use crate::peer::transport::TcpConnector;
 
@@ -235,9 +235,9 @@ mod tests {
     fn spawn(
         socket: DuplexStream,
         token: CancellationToken,
-    ) -> (PeerSession, Receiver<Event>, Arc<Download>) {
+    ) -> (PeerSession, Receiver<Event>, Arc<TorrentContext>) {
         spawn_with(
-            create_download(),
+            create_context(),
             Some(Box::new(socket)),
             TcpConnector,
             token,
@@ -245,29 +245,29 @@ mod tests {
     }
 
     fn spawn_with<C: PeerConnector>(
-        download: Download,
+        context: TorrentContext,
         socket: Option<BoxedStream>,
         connector: C,
         token: CancellationToken,
-    ) -> (PeerSession, Receiver<Event>, Arc<Download>) {
-        let download = Arc::new(download);
+    ) -> (PeerSession, Receiver<Event>, Arc<TorrentContext>) {
+        let context = Arc::new(context);
         let (events_tx, events_rx) = mpsc::channel(16);
         let session = PeerSession::spawn(
             ADDR.parse().unwrap(),
             socket,
             Arc::new(connector),
             events_tx,
-            Arc::clone(&download),
+            Arc::clone(&context),
             token,
         );
-        (session, events_rx, download)
+        (session, events_rx, context)
     }
 
     /// Complete the handshake from the peer's side
-    async fn handshake(theirs: &mut DuplexStream, download: &Download) {
+    async fn handshake(theirs: &mut DuplexStream, context: &TorrentContext) {
         let handshake = Handshake::new(
-            download.torrent.info.info_hash.clone(),
-            download.config.client_id.clone(),
+            context.torrent.info.info_hash.clone(),
+            context.config.client_id.clone(),
         );
         handshake.encode(theirs).await.unwrap();
         Handshake::decode(theirs).await.unwrap();
@@ -275,11 +275,11 @@ mod tests {
 
     #[tokio::test]
     async fn peer_that_never_completes_the_handshake_is_disconnected() {
-        let mut download = create_download();
-        download.config.connect_timeout = Duration::from_millis(100);
+        let mut context = create_context();
+        context.config.connect_timeout = Duration::from_millis(100);
         let (ours, _theirs) = tokio::io::duplex(1024);
         let (_session, mut events, _) = spawn_with(
-            download,
+            context,
             Some(Box::new(ours)),
             TcpConnector,
             CancellationToken::new(),
@@ -303,7 +303,7 @@ mod tests {
     #[tokio::test]
     async fn panicking_session_still_reports_disconnected() {
         let (_session, mut events, _) = spawn_with(
-            create_download(),
+            create_context(),
             None,
             PanickingConnector,
             CancellationToken::new(),
@@ -315,8 +315,8 @@ mod tests {
     #[tokio::test]
     async fn undecodable_message_ends_the_session() {
         let (ours, mut theirs) = tokio::io::duplex(1024);
-        let (_session, mut events, download) = spawn(ours, CancellationToken::new());
-        handshake(&mut theirs, &download).await;
+        let (_session, mut events, context) = spawn(ours, CancellationToken::new());
+        handshake(&mut theirs, &context).await;
 
         // A message far larger than any block: the stream can't be resynced
         theirs
@@ -359,10 +359,10 @@ mod tests {
     #[tokio::test]
     async fn peer_hanging_up_reports_disconnected() {
         let (ours, mut theirs) = tokio::io::duplex(1024);
-        let (_session, mut events, download) = spawn(ours, CancellationToken::new());
+        let (_session, mut events, context) = spawn(ours, CancellationToken::new());
         let handshake = Handshake::new(
-            download.torrent.info.info_hash.clone(),
-            download.config.client_id.clone(),
+            context.torrent.info.info_hash.clone(),
+            context.config.client_id.clone(),
         );
         handshake.encode(&mut theirs).await.unwrap();
         Handshake::decode(&mut theirs).await.unwrap();
@@ -376,10 +376,10 @@ mod tests {
     async fn closing_while_blocked_on_a_write_reports_disconnected() {
         let (ours, mut theirs) = tokio::io::duplex(64);
         let token = CancellationToken::new();
-        let (session, mut events, download) = spawn(ours, token.clone());
+        let (session, mut events, context) = spawn(ours, token.clone());
         let handshake = Handshake::new(
-            download.torrent.info.info_hash.clone(),
-            download.config.client_id.clone(),
+            context.torrent.info.info_hash.clone(),
+            context.config.client_id.clone(),
         );
         handshake.encode(&mut theirs).await.unwrap();
         Handshake::decode(&mut theirs).await.unwrap();

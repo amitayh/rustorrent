@@ -7,7 +7,7 @@ use std::{
 use availability::Availability;
 use bit_set::BitSet;
 
-use crate::{client::Download, message::Block};
+use crate::{client::TorrentContext, message::Block};
 use active_pieces::*;
 use available_pieces::*;
 use block_iter::*;
@@ -30,8 +30,8 @@ mod block_iter;
 /// that are less available in the swarm. This helps ensure rare pieces get downloaded
 /// and improves overall piece availability.
 pub struct PiecePicker {
-    /// Download metadata and configuration
-    download: Arc<Download>,
+    /// The torrent and the settings
+    context: Arc<TorrentContext>,
 
     /// Maintains state for connected peers
     peers: HashMap<SocketAddr, Peer>,
@@ -47,12 +47,12 @@ pub struct PiecePicker {
 }
 
 impl PiecePicker {
-    pub fn new(download: Arc<Download>, has_pieces: &BitSet) -> Self {
-        let total_pieces = download.torrent.info.total_pieces();
+    pub fn new(context: Arc<TorrentContext>, has_pieces: &BitSet) -> Self {
+        let total_pieces = context.torrent.info.total_pieces();
         let missing_pieces = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
         let orphan_pieces = BitSet::from_iter(missing_pieces);
         Self {
-            download,
+            context,
             peers: HashMap::new(),
             orphan_pieces,
             available_pieces: AvailablePieces::new(),
@@ -198,7 +198,7 @@ impl PiecePicker {
             return Vec::new();
         }
 
-        let max_blocks = self.download.config.max_concurrent_requests_per_peer;
+        let max_blocks = self.context.config.max_concurrent_requests_per_peer;
         let mut blocks_to_request = max_blocks - peer.assigned_blocks.len();
         let mut blocks = Vec::with_capacity(blocks_to_request);
 
@@ -211,7 +211,7 @@ impl PiecePicker {
         // Assign remaining blocks from available pieces the peer has
         while blocks_to_request > 0 {
             if let Some(available_piece) = self.available_pieces.take_next(addr) {
-                let piece_blocks = BlockIter::for_piece(&self.download, available_piece.index);
+                let piece_blocks = BlockIter::for_piece(&self.context, available_piece.index);
                 let mut active_piece = ActivePiece::new(available_piece, piece_blocks);
                 blocks_to_request -= active_piece.try_assign_n(blocks_to_request, &mut blocks);
                 self.active_pieces.insert(active_piece.index, active_piece);
@@ -535,9 +535,9 @@ mod tests {
 
     fn test_picker_with_config(config: Config, has_pieces: &[usize]) -> PiecePicker {
         let torrent = test_torrent();
-        let download = Arc::new(Download { torrent, config });
+        let context = Arc::new(TorrentContext { torrent, config });
         let has_pieces = BitSet::from_iter(has_pieces.iter().copied());
-        PiecePicker::new(download, &has_pieces)
+        PiecePicker::new(context, &has_pieces)
     }
 
     #[test]

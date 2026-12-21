@@ -7,7 +7,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::event::Event;
 use crate::message::Message;
 use crate::peer::session::PeerSession;
@@ -16,7 +16,7 @@ use crate::peer::transport::{BoxedStream, PeerConnector};
 /// The sessions of all peers we are connected to, by address.
 pub struct PeerSessions<C> {
     peers: HashMap<SocketAddr, PeerSession>,
-    download: Arc<Download>,
+    context: Arc<TorrentContext>,
     events: Sender<Event>,
     connector: Arc<C>,
     cancellation_token: CancellationToken,
@@ -24,14 +24,14 @@ pub struct PeerSessions<C> {
 
 impl<C: PeerConnector> PeerSessions<C> {
     pub fn new(
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         events: Sender<Event>,
         connector: Arc<C>,
         cancellation_token: CancellationToken,
     ) -> Self {
         Self {
             peers: HashMap::new(),
-            download,
+            context,
             events,
             connector,
             cancellation_token,
@@ -47,7 +47,7 @@ impl<C: PeerConnector> PeerSessions<C> {
             socket,
             Arc::clone(&self.connector),
             self.events.clone(),
-            Arc::clone(&self.download),
+            Arc::clone(&self.context),
             self.cancellation_token.child_token(),
         );
         self.peers.insert(addr, session);

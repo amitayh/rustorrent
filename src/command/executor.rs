@@ -5,8 +5,8 @@ use log::warn;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::Download;
 use crate::client::Notification;
+use crate::client::TorrentContext;
 use crate::command::Command;
 use crate::dht::Dht;
 use crate::event::Event;
@@ -37,7 +37,7 @@ pub struct CommandExecutor<C> {
 
 impl<C: PeerConnector> CommandExecutor<C> {
     pub fn new(
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         events: Sender<Event>,
         notifications: Sender<Notification>,
         connector: C,
@@ -46,26 +46,26 @@ impl<C: PeerConnector> CommandExecutor<C> {
     ) -> Self {
         let reader = Arc::new(FileReader::new(
             Arc::clone(&file),
-            download.torrent.info.piece_size,
+            context.torrent.info.piece_size,
         ));
         let writer = FileWriter::spawn(
-            Arc::clone(&download),
+            Arc::clone(&context),
             file,
             events.clone(),
             cancellation_token.clone(),
         );
         let tracker = Tracker::spawn(
-            Arc::clone(&download),
+            Arc::clone(&context),
             events.clone(),
             cancellation_token.clone(),
         );
         let dht = Dht::spawn(
-            Arc::clone(&download),
+            Arc::clone(&context),
             events.clone(),
             cancellation_token.clone(),
         );
         let sessions = PeerSessions::new(
-            download,
+            context,
             events,
             Arc::new(connector),
             cancellation_token.clone(),

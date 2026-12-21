@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::event::Event;
 
 pub struct Dht {
@@ -17,13 +17,13 @@ pub struct Dht {
 
 impl Dht {
     pub fn spawn(
-        download: Arc<Download>,
+        context: Arc<TorrentContext>,
         events_tx: mpsc::Sender<Event>,
         cancellation_token: CancellationToken,
     ) -> Self {
         let join_handle = tokio::spawn(async move {
-            let info_hash = Id::from(download.torrent.info.info_hash.0);
-            let port = download.config.port;
+            let info_hash = Id::from(context.torrent.info.info_hash.0);
+            let port = context.config.port;
 
             info!("starting DHT node...");
             let dht = MainlineDht::client().map_err(|e| anyhow::anyhow!("{}", e))?;

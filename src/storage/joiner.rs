@@ -2,7 +2,7 @@ use core::f64;
 
 use sha1::Digest;
 
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::core::Sha1;
 use crate::message::BlockData;
 
@@ -13,15 +13,15 @@ pub struct Joiner {
 
 // TODO: alternative names: Combiner, Stitcher, Fuser
 impl Joiner {
-    pub fn new(download: &Download) -> Self {
-        let info = &download.torrent.info;
+    pub fn new(context: &TorrentContext) -> Self {
+        let info = &context.torrent.info;
         let mut pieces = Vec::with_capacity(info.total_pieces());
         for (piece, sha1) in info.pieces.iter().enumerate() {
             let offset = info.piece_offset(piece) as u64;
-            pieces.push(PieceState::new(piece, offset, sha1.clone(), download));
+            pieces.push(PieceState::new(piece, offset, sha1.clone(), context));
         }
         Self {
-            block_size: download.config.block_size.bytes() as usize,
+            block_size: context.config.block_size.bytes() as usize,
             pieces,
         }
     }
@@ -52,9 +52,9 @@ struct PieceState {
 }
 
 impl PieceState {
-    fn new(piece: usize, offset: u64, sha1: Sha1, download: &Download) -> Self {
-        let piece_size = download.torrent.info.piece_size(piece);
-        let block_size = download.config.block_size.bytes() as f64;
+    fn new(piece: usize, offset: u64, sha1: Sha1, context: &TorrentContext) -> Self {
+        let piece_size = context.torrent.info.piece_size(piece);
+        let block_size = context.config.block_size.bytes() as f64;
         let blocks = ((piece_size as f64) / block_size).ceil() as usize;
         let data = vec![None; blocks];
         Self {
@@ -99,16 +99,16 @@ mod tests {
 
     use crate::client::tests::{test_config, test_torrent};
 
-    fn test_download() -> Download {
+    fn test_context() -> TorrentContext {
         let config = test_config("/tmp");
         let torrent = test_torrent();
-        Download { config, torrent }
+        TorrentContext { config, torrent }
     }
 
     #[test]
     fn piece_incomplete() {
-        let download = test_download();
-        let mut joiner = Joiner::new(&download);
+        let context = test_context();
+        let mut joiner = Joiner::new(&context);
 
         assert_eq!(
             joiner.add(BlockData {

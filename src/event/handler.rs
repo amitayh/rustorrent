@@ -7,7 +7,7 @@ use bit_set::BitSet;
 use log::{debug, error, info, warn};
 use tokio::time::Instant;
 
-use crate::client::Download;
+use crate::client::TorrentContext;
 use crate::command::Command;
 use crate::core::{RollingRate, TransferRate};
 use crate::event::Event;
@@ -47,16 +47,16 @@ pub struct EventHandler {
     /// Set of pieces that this peer has
     has_pieces: BitSet,
 
-    /// Download metadata and configuration
-    download: Arc<Download>,
+    /// The torrent and the settings
+    context: Arc<TorrentContext>,
 }
 
 impl EventHandler {
-    pub fn new(download: Arc<Download>, has_pieces: BitSet) -> Self {
-        let config = &download.config;
-        let stats = GlobalStats::new(download.torrent.info.pieces.len(), has_pieces.len());
+    pub fn new(context: Arc<TorrentContext>, has_pieces: BitSet) -> Self {
+        let config = &context.config;
+        let stats = GlobalStats::new(context.torrent.info.pieces.len(), has_pieces.len());
         let choker = Choker::new(config.optimistic_choking_cycle);
-        let picker = PiecePicker::new(Arc::clone(&download), &has_pieces);
+        let picker = PiecePicker::new(Arc::clone(&context), &has_pieces);
         let watchdog = Watchdog::new(config.idle_peer_timeout, config.block_timeout);
         Self {
             choker,
@@ -65,7 +65,7 @@ impl EventHandler {
             stats,
             peers: HashMap::new(),
             has_pieces,
-            download,
+            context,
         }
     }
 
@@ -134,7 +134,7 @@ impl EventHandler {
             Event::PieceCompleted(piece) => {
                 self.stats.completed_pieces += 1;
                 self.has_pieces.insert(piece);
-                self.stats.downloaded += self.download.torrent.info.piece_size(piece);
+                self.stats.downloaded += self.context.torrent.info.piece_size(piece);
                 let mut commands = vec![Command::Broadcast(Message::Have(piece))];
                 for not_interesting in self.picker.piece_completed(piece) {
                     commands.push(Command::Send(not_interesting, Message::NotInterested));
@@ -174,7 +174,7 @@ impl EventHandler {
             debug!("ignoring connection to {}, which already has one", addr);
             return Vec::new();
         }
-        let config = &self.download.config;
+        let config = &self.context.config;
         let rates = PeerRates::new(config.display_rate_window, config.choking_rate_window);
         self.peers.insert(addr, Peer::Connected(Box::new(rates)));
         let mut commands = Vec::with_capacity(2);
@@ -376,7 +376,7 @@ impl PeerRates {
 
 #[cfg(test)]
 mod tests {
-    use crate::{client::tests::create_download, message::BlockData};
+    use crate::{client::tests::create_context, message::BlockData};
 
     use super::*;
 
@@ -495,7 +495,7 @@ mod tests {
         let mut handler = create_event_handler();
         let peer = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(peer));
-        let window = handler.download.config.display_rate_window.as_secs();
+        let window = handler.context.config.display_rate_window.as_secs();
 
         // A long fast stretch, then the peer slows down
         for _ in 0..60 {
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn download_complete_is_reported_once_when_the_last_piece_completes() {
         let mut handler = create_event_handler();
-        let total_pieces = handler.download.torrent.info.total_pieces();
+        let total_pieces = handler.context.torrent.info.total_pieces();
         // A seeder unchokes us, so every piece becomes active (completed pieces always were)
         let seeder = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(seeder));
@@ -559,7 +559,7 @@ mod tests {
     /// Let the peer go quiet past the idle timeout, then let the watchdog check
     fn expire_idle(handler: &mut EventHandler, addr: SocketAddr) -> Vec<Command> {
         handler.handle(Event::MessageReceived(addr, Message::KeepAlive));
-        let timeout = handler.download.config.idle_peer_timeout;
+        let timeout = handler.context.config.idle_peer_timeout;
         let later = Instant::now() + timeout + std::time::Duration::from_secs(1);
         handler.handle(Event::WatchdogTicked(later))
     }
@@ -601,7 +601,7 @@ mod tests {
         expire_idle(&mut handler, peer);
 
         // Events the peer had queued before its connection closed
-        let total_pieces = handler.download.torrent.info.total_pieces();
+        let total_pieces = handler.context.torrent.info.total_pieces();
         let late_events = vec![
             Event::StatsUpdated(peer, peer_stats(10, 10)),
             Event::MessageReceived(peer, Message::Have(0)),
@@ -689,6 +689,6 @@ mod tests {
     }
 
     fn create_event_handler() -> EventHandler {
-        EventHandler::new(Arc::new(create_download()), BitSet::new())
+        EventHandler::new(Arc::new(create_context()), BitSet::new())
     }
 }
