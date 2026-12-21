@@ -16,7 +16,7 @@ use log::trace;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
-use crate::command::{CommandExecutor, ExecutionResult};
+use crate::command::CommandExecutor;
 use crate::event::{Event, EventHandler};
 use crate::peer::transport::{PeerConnector, PeerListener};
 
@@ -114,7 +114,7 @@ async fn run<L, C>(
         trace!("handling event: {:?}", &event);
         for command in handler.handle(event) {
             trace!("command to perform: {:?}", &command);
-            if executor.execute(command) == ExecutionResult::Stop {
+            if executor.execute(command).is_break() {
                 running = false;
             }
         }

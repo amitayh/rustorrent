@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use log::warn;
@@ -81,7 +82,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
         }
     }
 
-    pub fn execute(&mut self, command: Command) -> ExecutionResult {
+    pub fn execute(&mut self, command: Command) -> ControlFlow<()> {
         match command {
             Command::EstablishConnection(addr, socket) => self.sessions.start(addr, socket),
 
@@ -118,10 +119,10 @@ impl<C: PeerConnector> CommandExecutor<C> {
                 // from Ctrl-C: stop the announcer, DHT and peers either way.
                 self.cancellation_token.cancel();
                 self.send_notification(Notification::ShuttingDown);
-                return ExecutionResult::Stop;
+                return ControlFlow::Break(());
             }
         }
-        ExecutionResult::Continue
+        ControlFlow::Continue(())
     }
 
     pub async fn join(self) {
@@ -140,10 +141,4 @@ impl<C: PeerConnector> CommandExecutor<C> {
             warn!("failed sending notification: {:?}", err);
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutionResult {
-    Continue,
-    Stop,
 }
