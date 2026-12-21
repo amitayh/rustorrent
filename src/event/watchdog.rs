@@ -43,6 +43,12 @@ impl Watchdog {
             .expect("block not found");
     }
 
+    /// The request was withdrawn: the block arrived from another peer.
+    pub fn request_cancelled(&mut self, addr: SocketAddr, block: Block) {
+        let removed = self.blocks_in_flight.remove(&(addr, block));
+        debug_assert!(removed.is_some(), "cancelled block not in flight");
+    }
+
     pub fn expired(&mut self, now: Instant) -> Expired {
         let mut peers = Vec::new();
         while let Some(addr) = self.pop_idle_peer(now) {

@@ -15,8 +15,7 @@ use crate::event::watchdog::Watchdog;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
 use crate::peer::stats::{PeerTraffic, TorrentStats};
-use crate::picker::PickResult;
-use crate::picker::PiecePicker;
+use crate::picker::{PickResult, PiecePicker, Requests};
 
 /// Handles events from peers and maintains the state of the download.
 ///
@@ -101,9 +100,8 @@ impl EventHandler {
                 }
                 for (addr, block) in expired.blocks {
                     warn!("block requet timed out: {} - {:?}", &addr, &block);
-                    for next_block in self.picker.block_timed_out(&addr, block) {
-                        commands.push(self.request(addr, next_block, now));
-                    }
+                    let requests = self.picker.block_timed_out(&addr, block);
+                    self.apply(requests, now, &mut commands);
                 }
                 commands
             }
@@ -200,9 +198,23 @@ impl EventHandler {
         self.stats.download_rate = TransferRate::from_bps(download);
     }
 
-    fn request(&mut self, addr: SocketAddr, block: Block, now: Instant) -> Command {
-        self.watchdog.block_requested(addr, block, now);
-        Command::Send(addr, Message::Request(block))
+    /// Turn the picker's requests into messages, and let the watchdog time them.
+    fn apply(&mut self, requests: Requests, now: Instant, commands: &mut Vec<Command>) {
+        commands.reserve(requests.cancel.len() + requests.send.len());
+        for (addr, block) in requests.cancel {
+            self.watchdog.request_cancelled(addr, block);
+            commands.push(Command::Send(addr, Message::Cancel(block)));
+        }
+        for (addr, block) in requests.send {
+            self.watchdog.block_requested(addr, block, now);
+            commands.push(Command::Send(addr, Message::Request(block)));
+        }
+    }
+
+    fn requested(&mut self, requests: Requests, now: Instant) -> Vec<Command> {
+        let mut commands = Vec::new();
+        self.apply(requests, now, &mut commands);
+        commands
     }
 
     /// The rates of a live peer, or `None` if its events should be ignored.
@@ -253,18 +265,12 @@ impl EventHandler {
         match self.picker.peer_has_piece(addr, piece) {
             PickResult::NoAction => Vec::new(),
             PickResult::ExpressInterest => vec![Command::Send(addr, Message::Interested)],
-            PickResult::ExpressInterestAndRequest(blocks) => {
-                let mut commands = Vec::with_capacity(blocks.len() + 1);
-                commands.push(Command::Send(addr, Message::Interested));
-                for block in blocks {
-                    commands.push(self.request(addr, block, now));
-                }
+            PickResult::ExpressInterestAndRequest(requests) => {
+                let mut commands = vec![Command::Send(addr, Message::Interested)];
+                self.apply(requests, now, &mut commands);
                 commands
             }
-            PickResult::RequestBlocks(blocks) => blocks
-                .into_iter()
-                .map(|block| self.request(addr, block, now))
-                .collect(),
+            PickResult::RequestBlocks(requests) => self.requested(requests, now),
         }
     }
 
@@ -277,12 +283,10 @@ impl EventHandler {
                 Vec::new()
             }
 
-            Message::Unchoke => self
-                .picker
-                .peer_unchoked(addr)
-                .into_iter()
-                .map(|block| self.request(addr, block, now))
-                .collect(),
+            Message::Unchoke => {
+                let requests = self.picker.peer_unchoked(addr);
+                self.requested(requests, now)
+            }
 
             Message::Interested => {
                 self.choker.peer_interested(addr);
@@ -322,9 +326,8 @@ impl EventHandler {
                 }
                 self.watchdog.block_downloaded(addr, block);
                 let mut commands = vec![Command::IntegrateBlock(block_data)];
-                for next_block in self.picker.block_downloaded(&addr, &block) {
-                    commands.push(self.request(addr, next_block, now));
-                }
+                let requests = self.picker.block_downloaded(&addr, &block);
+                self.apply(requests, now, &mut commands);
                 commands
             }
 
@@ -523,7 +526,7 @@ mod tests {
     fn download_complete_is_reported_once_when_the_last_piece_completes() {
         let mut handler = create_event_handler();
         let total_pieces = handler.context.metainfo.info.total_pieces();
-        // A seeder unchokes us, so every piece becomes active (completed pieces always were)
+        // A seeder unchokes us and delivers every block (completed pieces always were active)
         let seeder = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(seeder));
         let all_pieces = BitSet::from_iter(0..total_pieces);
@@ -531,7 +534,17 @@ mod tests {
             seeder,
             Message::Bitfield(all_pieces),
         ));
-        handler.handle(Event::MessageReceived(seeder, Message::Unchoke));
+        let mut requested =
+            requested_blocks(handler.handle(Event::MessageReceived(seeder, Message::Unchoke)));
+        while let Some(block) = requested.pop() {
+            let data = BlockData {
+                piece: block.piece,
+                offset: block.offset,
+                data: vec![0; block.length],
+            };
+            let commands = handler.handle(Event::MessageReceived(seeder, Message::Piece(data)));
+            requested.extend(requested_blocks(commands));
+        }
 
         for piece in 0..total_pieces - 1 {
             let commands = handler.handle(Event::PieceCompleted(piece));
@@ -554,6 +567,16 @@ mod tests {
         // Stats keep flowing while seeding
         let stats = reported_stats(&mut handler);
         assert!(stats.download_complete());
+    }
+
+    fn requested_blocks(commands: Vec<Command>) -> Vec<Block> {
+        commands
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Send(_, Message::Request(block)) => Some(block),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Let the peer go quiet past the idle timeout, then let the watchdog check

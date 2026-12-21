@@ -1620,6 +1620,7 @@ dependencies = [
  "reqwest",
  "sha1",
  "size",
+ "smallvec",
  "tokio",
  "tokio-stream",
  "tokio-util",
