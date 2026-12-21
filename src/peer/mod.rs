@@ -1,5 +1,5 @@
 pub mod choke;
-pub mod connection;
-pub mod connection_manager;
+pub mod session;
+pub mod sessions;
 pub mod stats;
 pub mod transport;

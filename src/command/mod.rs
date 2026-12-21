@@ -15,9 +15,9 @@ pub enum Command {
     Broadcast(Message),
     Upload(SocketAddr, Block),
     IntegrateBlock(BlockData),
-    /// Ask a peer's connection to close; it reports `Event::Disconnected` once it has
+    /// Ask a peer's session to close; it reports `Event::Disconnected` once it has
     Disconnect(SocketAddr),
-    /// Forget a connection that has reported `Event::Disconnected`
+    /// Forget a session that has reported `Event::Disconnected`
     RemovePeer(SocketAddr),
     UpdateStats(GlobalStats),
     /// The last missing piece was verified: notify the application, once

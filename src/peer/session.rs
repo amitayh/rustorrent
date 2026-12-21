@@ -21,14 +21,16 @@ use crate::event::Event;
 use crate::message::{Handshake, Message, MessageCodec};
 use crate::peer::stats::PeerStats;
 
-pub struct Connection {
+/// Handle to the task that owns one peer, from connecting and the handshake
+/// until it reports `Event::Disconnected`.
+pub struct PeerSession {
     pub tx: Sender<Message>,
     cancellation_token: CancellationToken,
     join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
     addr: SocketAddr,
 }
 
-impl Connection {
+impl PeerSession {
     pub fn spawn<C: PeerConnector>(
         addr: SocketAddr,
         socket: Option<BoxedStream>,
@@ -40,7 +42,7 @@ impl Connection {
         let (tx, rx) = mpsc::channel(download.config.channel_buffer);
         let token = cancellation_token.clone();
         let join_handle = tokio::spawn(async move {
-            // Cancelling drops the connection wherever it is: connecting, in the
+            // Cancelling ends the session wherever it is: connecting, in the
             // handshake, or blocked on a read, a write or a full event queue.
             // A panic is caught too, so even a bug can't skip the report below.
             let run = AssertUnwindSafe(run(
@@ -59,7 +61,7 @@ impl Connection {
                 warn!("[{}] error encountered during run: {}", addr, err);
             }
             info!("peer {} disconnected", addr);
-            // Always the connection's last event. The channel is only closed
+            // Always the session's last event. The channel is only closed
             // when the client is shutting down, so nobody is left to tell.
             if events_tx.send(Event::Disconnected(addr)).await.is_err() {
                 debug!("[{}] event loop is gone, not reporting disconnect", addr);
@@ -91,7 +93,7 @@ impl Connection {
         }
     }
 
-    /// Ask the connection to close. The task stops whatever it is doing and
+    /// Ask the session to close. The task stops whatever it is doing and
     /// sends `Event::Disconnected` as its last event.
     pub fn close(&self) {
         self.cancellation_token.cancel();
@@ -233,7 +235,7 @@ mod tests {
     fn spawn(
         socket: DuplexStream,
         token: CancellationToken,
-    ) -> (Connection, Receiver<Event>, Arc<Download>) {
+    ) -> (PeerSession, Receiver<Event>, Arc<Download>) {
         spawn_with(
             create_download(),
             Some(Box::new(socket)),
@@ -247,10 +249,10 @@ mod tests {
         socket: Option<BoxedStream>,
         connector: C,
         token: CancellationToken,
-    ) -> (Connection, Receiver<Event>, Arc<Download>) {
+    ) -> (PeerSession, Receiver<Event>, Arc<Download>) {
         let download = Arc::new(download);
         let (events_tx, events_rx) = mpsc::channel(16);
-        let connection = Connection::spawn(
+        let session = PeerSession::spawn(
             ADDR.parse().unwrap(),
             socket,
             Arc::new(connector),
@@ -258,7 +260,7 @@ mod tests {
             Arc::clone(&download),
             token,
         );
-        (connection, events_rx, download)
+        (session, events_rx, download)
     }
 
     /// Complete the handshake from the peer's side
@@ -276,7 +278,7 @@ mod tests {
         let mut download = create_download();
         download.config.connect_timeout = Duration::from_millis(100);
         let (ours, _theirs) = tokio::io::duplex(1024);
-        let (_connection, mut events, _) = spawn_with(
+        let (_session, mut events, _) = spawn_with(
             download,
             Some(Box::new(ours)),
             TcpConnector,
@@ -299,8 +301,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn panicking_connection_still_reports_disconnected() {
-        let (_connection, mut events, _) = spawn_with(
+    async fn panicking_session_still_reports_disconnected() {
+        let (_session, mut events, _) = spawn_with(
             create_download(),
             None,
             PanickingConnector,
@@ -311,9 +313,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undecodable_message_ends_the_connection() {
+    async fn undecodable_message_ends_the_session() {
         let (ours, mut theirs) = tokio::io::duplex(1024);
-        let (_connection, mut events, download) = spawn(ours, CancellationToken::new());
+        let (_session, mut events, download) = spawn(ours, CancellationToken::new());
         handshake(&mut theirs, &download).await;
 
         // A message far larger than any block: the stream can't be resynced
@@ -325,20 +327,20 @@ mod tests {
         disconnected(&mut events).await;
     }
 
-    /// Wait for the connection's `Disconnected`, skipping its stats reports
+    /// Wait for the session's `Disconnected`, skipping its stats reports
     async fn disconnected(events: &mut Receiver<Event>) {
         let wait = async {
             loop {
                 match events.recv().await {
                     Some(Event::Disconnected(addr)) => return addr,
                     Some(_) => continue,
-                    None => panic!("connection ended without reporting Disconnected"),
+                    None => panic!("session ended without reporting Disconnected"),
                 }
             }
         };
         let addr = timeout(Duration::from_secs(2), wait)
             .await
-            .expect("connection did not report Disconnected");
+            .expect("session did not report Disconnected");
         assert_eq!(addr, ADDR.parse().unwrap());
     }
 
@@ -347,7 +349,7 @@ mod tests {
         // The peer never sends its handshake
         let (ours, _theirs) = tokio::io::duplex(1024);
         let token = CancellationToken::new();
-        let (_connection, mut events, _) = spawn(ours, token.clone());
+        let (_session, mut events, _) = spawn(ours, token.clone());
 
         token.cancel();
 
@@ -357,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn peer_hanging_up_reports_disconnected() {
         let (ours, mut theirs) = tokio::io::duplex(1024);
-        let (_connection, mut events, download) = spawn(ours, CancellationToken::new());
+        let (_session, mut events, download) = spawn(ours, CancellationToken::new());
         let handshake = Handshake::new(
             download.torrent.info.info_hash.clone(),
             download.config.client_id.clone(),
@@ -374,7 +376,7 @@ mod tests {
     async fn closing_while_blocked_on_a_write_reports_disconnected() {
         let (ours, mut theirs) = tokio::io::duplex(64);
         let token = CancellationToken::new();
-        let (connection, mut events, download) = spawn(ours, token.clone());
+        let (session, mut events, download) = spawn(ours, token.clone());
         let handshake = Handshake::new(
             download.torrent.info.info_hash.clone(),
             download.config.client_id.clone(),
@@ -388,7 +390,7 @@ mod tests {
             offset: 0,
             data: vec![0; 16384],
         };
-        connection.tx.send(Message::Piece(block)).await.unwrap();
+        session.tx.send(Message::Piece(block)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         token.cancel();
 

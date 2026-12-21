@@ -10,7 +10,7 @@ use crate::client::Notification;
 use crate::command::Command;
 use crate::dht::Dht;
 use crate::event::Event;
-use crate::peer::connection_manager::ConnectionManager;
+use crate::peer::sessions::PeerSessions;
 use crate::peer::transport::PeerConnector;
 use crate::storage::FileReader;
 use crate::storage::FileWriter;
@@ -19,8 +19,8 @@ use crate::tracker::Tracker;
 /// Executes commands for managing peer connections, file I/O, and tracker communication
 /// in a BitTorrent download.
 pub struct CommandExecutor<C> {
-    /// Active peer connections
-    connection_manager: ConnectionManager<C>,
+    /// One session per connected peer
+    sessions: PeerSessions<C>,
     /// Reader for accessing downloaded file data
     reader: Arc<FileReader>,
     /// Writer for saving downloaded pieces to disk
@@ -64,14 +64,14 @@ impl<C: PeerConnector> CommandExecutor<C> {
             events.clone(),
             cancellation_token.clone(),
         );
-        let connection_manager = ConnectionManager::new(
+        let sessions = PeerSessions::new(
             download,
             events,
             Arc::new(connector),
             cancellation_token.clone(),
         );
         Self {
-            connection_manager,
+            sessions,
             reader,
             writer,
             tracker,
@@ -83,21 +83,19 @@ impl<C: PeerConnector> CommandExecutor<C> {
 
     pub fn execute(&mut self, command: Command) -> ExecutionResult {
         match command {
-            Command::EstablishConnection(addr, socket) => {
-                self.connection_manager.start(addr, socket)
-            }
+            Command::EstablishConnection(addr, socket) => self.sessions.start(addr, socket),
 
-            Command::Send(addr, message) => self.connection_manager.send(&addr, message),
+            Command::Send(addr, message) => self.sessions.send(&addr, message),
 
-            Command::Broadcast(message) => self.connection_manager.broadcast(message),
+            Command::Broadcast(message) => self.sessions.broadcast(message),
 
-            Command::Disconnect(addr) => self.connection_manager.close(&addr),
+            Command::Disconnect(addr) => self.sessions.close(&addr),
 
-            Command::RemovePeer(addr) => self.connection_manager.remove(&addr),
+            Command::RemovePeer(addr) => self.sessions.remove(&addr),
 
             Command::Upload(addr, block) => {
                 let reader = Arc::clone(&self.reader);
-                let tx = self.connection_manager.peer_tx(&addr);
+                let tx = self.sessions.peer_tx(&addr);
                 tokio::spawn(async move {
                     if let Err(err) = reader.read(block, tx).await {
                         warn!("[{}] failed uploading {:?}: {}", addr, block, err);
@@ -134,7 +132,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             warn!("error encountered while shutting down DHT: {:?}", err);
         }
         self.writer.join().await;
-        self.connection_manager.join().await;
+        self.sessions.join().await;
     }
 
     fn send_notification(&self, notification: Notification) {

@@ -10,18 +10,19 @@ use tokio_util::sync::CancellationToken;
 use crate::client::Download;
 use crate::event::Event;
 use crate::message::Message;
-use crate::peer::connection::Connection;
+use crate::peer::session::PeerSession;
 use crate::peer::transport::{BoxedStream, PeerConnector};
 
-pub struct ConnectionManager<C> {
-    peers: HashMap<SocketAddr, Connection>,
+/// The sessions of all peers we are connected to, by address.
+pub struct PeerSessions<C> {
+    peers: HashMap<SocketAddr, PeerSession>,
     download: Arc<Download>,
     events: Sender<Event>,
     connector: Arc<C>,
     cancellation_token: CancellationToken,
 }
 
-impl<C: PeerConnector> ConnectionManager<C> {
+impl<C: PeerConnector> PeerSessions<C> {
     pub fn new(
         download: Arc<Download>,
         events: Sender<Event>,
@@ -41,7 +42,7 @@ impl<C: PeerConnector> ConnectionManager<C> {
         if self.peers.contains_key(&addr) {
             return;
         }
-        let conn = Connection::spawn(
+        let session = PeerSession::spawn(
             addr,
             socket,
             Arc::clone(&self.connector),
@@ -49,7 +50,7 @@ impl<C: PeerConnector> ConnectionManager<C> {
             Arc::clone(&self.download),
             self.cancellation_token.child_token(),
         );
-        self.peers.insert(addr, conn);
+        self.peers.insert(addr, session);
     }
 
     /// Ask a connection to close. Its entry stays until it reports
@@ -90,7 +91,7 @@ impl<C: PeerConnector> ConnectionManager<C> {
         }
     }
 
-    fn peer(&self, addr: &SocketAddr) -> &Connection {
+    fn peer(&self, addr: &SocketAddr) -> &PeerSession {
         self.peers.get(addr).expect("invalid peer")
     }
 }
