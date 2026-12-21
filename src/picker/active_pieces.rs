@@ -3,14 +3,12 @@ use std::{
     net::SocketAddr,
 };
 
-use smallvec::SmallVec;
-
 use crate::message::Block;
 use crate::picker::available_pieces::AvailablePiece;
 use crate::picker::block_iter::BlockIter;
 
 /// The peers a block is requested from: one, or a few in end game.
-pub type Requesters = SmallVec<[SocketAddr; 2]>;
+pub type Requesters = Vec<SocketAddr>;
 
 /// Tracks pieces that are currently being downloaded.
 ///
