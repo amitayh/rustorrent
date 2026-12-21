@@ -38,6 +38,10 @@ impl AvailablePieces {
         self.pieces.contains_key(&piece)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
     pub fn peer_has_piece(&mut self, index: usize, addr: SocketAddr) {
         let piece = self.pieces.get_mut(&index).expect("invalid piece");
         assert!(

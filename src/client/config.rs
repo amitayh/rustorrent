@@ -20,6 +20,8 @@ pub struct Config {
     pub max_concurrent_requests_per_peer: usize,
     /// Size of data blocks for piece transfers
     pub block_size: Size,
+    /// In end game, the most peers one block is requested from at once
+    pub end_game_max_requesters: usize,
 
     // Choker Settings
     /// Interval between choking algorithm runs
@@ -80,6 +82,11 @@ impl Config {
         self.max_concurrent_requests_per_peer = n;
         self
     }
+
+    pub fn with_end_game_max_requesters(mut self, n: usize) -> Self {
+        self.end_game_max_requesters = n;
+        self
+    }
 }
 
 impl Config {
@@ -106,6 +113,9 @@ impl Config {
             channel_buffer: 128,
             // 64 x 16 KiB = 1 MiB in flight per peer (~10 MB/s at 100 ms RTT)
             max_concurrent_requests_per_peer: 64,
+            // One extra copy of each last block: enough to route around a
+            // slow peer, at most one wasted block of download per block left
+            end_game_max_requesters: 2,
         }
     }
 }

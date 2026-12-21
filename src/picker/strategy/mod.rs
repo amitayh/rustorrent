@@ -1,3 +1,4 @@
+mod end_game;
 mod rarest_first;
 
 use std::net::SocketAddr;
@@ -5,6 +6,7 @@ use std::net::SocketAddr;
 use crate::message::Block;
 use crate::picker::pieces::Pieces;
 
+pub use end_game::EndGame;
 pub use rarest_first::RarestFirst;
 
 /// Chooses which blocks to request from a peer.
@@ -21,12 +23,14 @@ pub trait PickStrategy {
 #[derive(Debug)]
 pub enum Strategy {
     RarestFirst(RarestFirst),
+    EndGame(EndGame),
 }
 
 impl PickStrategy for Strategy {
     fn pick(&self, pieces: &mut Pieces, addr: &SocketAddr, n: usize, picked: &mut Vec<Block>) {
         match self {
             Strategy::RarestFirst(strategy) => strategy.pick(pieces, addr, n, picked),
+            Strategy::EndGame(strategy) => strategy.pick(pieces, addr, n, picked),
         }
     }
 }

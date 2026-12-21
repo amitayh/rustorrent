@@ -5,11 +5,12 @@ use std::{
 };
 
 use bit_set::BitSet;
+use log::info;
 
 use crate::{client::TorrentContext, message::Block};
 use active_pieces::Requesters;
 use pieces::Pieces;
-use strategy::{PickStrategy, RarestFirst, Strategy};
+use strategy::{EndGame, PickStrategy, RarestFirst, Strategy};
 
 mod active_pieces;
 mod availability;
@@ -30,6 +31,10 @@ mod strategy;
 /// Which blocks to request is up to its `Strategy`. It starts out rarest first,
 /// prioritizing pieces that are less available in the swarm. This helps ensure
 /// rare pieces get downloaded and improves overall piece availability.
+///
+/// Once every block we still need is requested, it switches to end game for the
+/// rest of the download: blocks in flight are also requested from other peers,
+/// so a slow peer cannot hold up the last pieces.
 pub struct PiecePicker {
     /// The torrent and the settings
     context: Arc<TorrentContext>,
@@ -191,8 +196,36 @@ impl PiecePicker {
         self.check_invariants();
     }
 
-    /// Fill the free request slots of `addr`, if it is not choking us.
+    /// Fill the free request slots of `addr`, and switch to end game once
+    /// there is no block left that nobody is asked for.
     fn assign(&mut self, addr: &SocketAddr, requests: &mut Requests) {
+        self.fill(addr, requests);
+        if matches!(self.strategy, Strategy::RarestFirst(_)) && self.pieces.all_requested() {
+            self.enter_end_game(requests);
+        }
+    }
+
+    /// From now on, also request blocks in flight from other peers. Every
+    /// peer with free slots gets them now, rather than at its next event.
+    fn enter_end_game(&mut self, requests: &mut Requests) {
+        info!("entering end game: every missing block is requested");
+        let max_requesters = self.context.config.end_game_max_requesters;
+        self.strategy = Strategy::EndGame(EndGame::new(max_requesters));
+        let mut unchoked: Vec<SocketAddr> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| !peer.choking)
+            .map(|(addr, _)| *addr)
+            .collect();
+        // In a fixed order, so the same events always make the same requests
+        unchoked.sort_unstable();
+        for addr in &unchoked {
+            self.fill(addr, requests);
+        }
+    }
+
+    /// Fill the free request slots of `addr`, if it is not choking us.
+    fn fill(&mut self, addr: &SocketAddr, requests: &mut Requests) {
         let peer = self.peers.get(addr).expect("invalid peer");
         if peer.choking {
             return;
@@ -245,6 +278,11 @@ impl PiecePicker {
                 .active(block.piece)
                 .remove_requester(block, addr);
         }
+    }
+
+    #[cfg(test)]
+    fn in_end_game(&self) -> bool {
+        matches!(self.strategy, Strategy::EndGame(_))
     }
 
     /// A block is assigned to a peer exactly when the peer is one of its requesters.
@@ -667,6 +705,164 @@ mod tests {
         assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
         assert!(!picker.pieces.is_available(0));
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block2]);
+    }
+
+    const BLOCK: usize = 16384;
+
+    fn peer(i: u8) -> SocketAddr {
+        format!("127.0.0.{}:6881", i).parse().unwrap()
+    }
+
+    /// 16 KiB blocks: the test torrent has 6 pieces of 2, 2, 2, 2, 2 and 1 blocks (6757 bytes)
+    fn end_game_picker(max_requests_per_peer: usize, max_requesters: usize) -> PiecePicker {
+        let config = test_config("/tmp")
+            .with_block_size(Size::from_kib(16))
+            .with_max_concurrent_requests_per_peer(max_requests_per_peer)
+            .with_end_game_max_requesters(max_requesters);
+        test_picker_with_config(config, &[])
+    }
+
+    /// The peer announces every piece, then unchokes us
+    fn seeder_unchokes(picker: &mut PiecePicker, addr: SocketAddr) -> Requests {
+        for piece in 0..picker.context.metainfo.info.total_pieces() {
+            picker.peer_has_piece(addr, piece);
+        }
+        picker.peer_unchoked(addr)
+    }
+
+    fn blocks_of(picker: &PiecePicker, pieces: std::ops::Range<usize>) -> HashSet<Block> {
+        pieces
+            .flat_map(|piece| block_iter::BlockIter::for_piece(&picker.context, piece))
+            .collect()
+    }
+
+    fn all_blocks(picker: &PiecePicker) -> HashSet<Block> {
+        blocks_of(picker, 0..picker.context.metainfo.info.total_pieces())
+    }
+
+    #[test]
+    fn end_game_starts_once_every_missing_block_is_requested() {
+        let mut picker = end_game_picker(64, 2);
+
+        let blocks = sent(seeder_unchokes(&mut picker, peer(1)));
+
+        // Every block exactly once: the switch gives the peer no copies of its own blocks
+        assert_eq!(blocks.len(), 11);
+        assert_eq!(
+            blocks.into_iter().collect::<HashSet<_>>(),
+            all_blocks(&picker)
+        );
+        assert!(picker.in_end_game());
+    }
+
+    #[test]
+    fn no_end_game_while_a_missing_piece_has_no_peer() {
+        let mut picker = end_game_picker(64, 2);
+        for piece in 0..5 {
+            picker.peer_has_piece(peer(1), piece);
+        }
+
+        assert_eq!(sent(picker.peer_unchoked(peer(1))).len(), 10);
+        assert!(!picker.in_end_game());
+
+        assert_eq!(
+            picker.peer_has_piece(peer(1), 5),
+            PickResult::RequestBlocks(requests(peer(1), &[Block::new(5, 0, 6757)]))
+        );
+        assert!(picker.in_end_game());
+    }
+
+    #[test]
+    fn end_game_requests_blocks_in_flight_from_other_peers_that_have_them() {
+        let mut picker = end_game_picker(64, 2);
+        seeder_unchokes(&mut picker, peer(1));
+
+        picker.peer_has_piece(peer(2), 0);
+        assert_eq!(
+            picker.peer_unchoked(peer(2)),
+            requests(
+                peer(2),
+                &[Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
+            )
+        );
+    }
+
+    #[test]
+    fn end_game_caps_the_requesters_of_a_block() {
+        let mut picker = end_game_picker(64, 2);
+        seeder_unchokes(&mut picker, peer(1));
+        assert_eq!(sent(seeder_unchokes(&mut picker, peer(2))).len(), 11);
+
+        assert_eq!(seeder_unchokes(&mut picker, peer(3)), Requests::default());
+    }
+
+    #[test]
+    fn end_game_prefers_blocks_with_fewest_requesters() {
+        let mut picker = end_game_picker(4, 3);
+        assert_eq!(sent(seeder_unchokes(&mut picker, peer(1))).len(), 4);
+        assert_eq!(sent(seeder_unchokes(&mut picker, peer(2))).len(), 4);
+
+        // The last three fresh blocks start end game, and the free slot gets a copy
+        assert_eq!(
+            sent(seeder_unchokes(&mut picker, peer(3))),
+            vec![
+                Block::new(4, 0, BLOCK),
+                Block::new(4, BLOCK, BLOCK),
+                Block::new(5, 0, 6757),
+                Block::new(0, 0, BLOCK),
+            ]
+        );
+
+        // Block (0, 0) has two requesters now, every other block one
+        assert_eq!(
+            sent(seeder_unchokes(&mut picker, peer(4))),
+            vec![
+                Block::new(0, BLOCK, BLOCK),
+                Block::new(1, 0, BLOCK),
+                Block::new(1, BLOCK, BLOCK),
+                Block::new(2, 0, BLOCK),
+            ]
+        );
+    }
+
+    #[test]
+    fn downloaded_block_is_cancelled_at_its_other_requesters() {
+        let mut picker = end_game_picker(64, 2);
+        let block = Block::new(0, 0, BLOCK);
+        seeder_unchokes(&mut picker, peer(1));
+        picker.peer_has_piece(peer(2), 0);
+        picker.peer_unchoked(peer(2));
+
+        assert_eq!(
+            picker.block_downloaded(&peer(2), &block),
+            Requests {
+                send: Vec::new(),
+                cancel: vec![(peer(1), block)],
+            }
+        );
+        assert!(!picker.block_in_flight(&peer(1), &block));
+        assert!(!picker.block_in_flight(&peer(2), &block));
+    }
+
+    #[test]
+    fn end_game_still_hands_out_blocks_nobody_is_asked_for_first() {
+        let mut picker = end_game_picker(64, 2);
+        seeder_unchokes(&mut picker, peer(1));
+        for block in blocks_of(&picker, 0..1) {
+            picker.block_downloaded(&peer(1), &block);
+        }
+        picker.piece_failed(0);
+
+        let blocks = sent(seeder_unchokes(&mut picker, peer(2)));
+
+        assert_eq!(
+            blocks[..2],
+            [Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
+        );
+        assert_eq!(
+            blocks[2..].iter().copied().collect::<HashSet<_>>(),
+            blocks_of(&picker, 1..6)
+        );
     }
 
     /// The blocks to request, in order, whichever peer they go to

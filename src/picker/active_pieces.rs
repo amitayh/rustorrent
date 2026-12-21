@@ -68,6 +68,22 @@ impl ActivePieces {
         assigned
     }
 
+    /// The pieces being downloaded that `addr` has.
+    pub fn pieces_of(&self, addr: &SocketAddr) -> impl Iterator<Item = &ActivePiece> {
+        self.0
+            .values()
+            .filter(|piece| piece.peers_with_piece.contains(addr))
+    }
+
+    /// Whether every block of every piece being downloaded has been requested.
+    pub fn all_requested(&self) -> bool {
+        self.0.values().all(|piece| !piece.has_pending())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn peer_pieces(&mut self, addr: &SocketAddr) -> impl Iterator<Item = &mut ActivePiece> {
         self.0
             .values_mut()
@@ -109,7 +125,6 @@ impl ActivePiece {
     }
 
     /// The blocks in flight, and the peers each is requested from.
-    #[cfg(test)]
     pub fn in_flight(&self) -> impl Iterator<Item = (&Block, &Requesters)> {
         self.in_flight.iter()
     }
@@ -144,6 +159,11 @@ impl ActivePiece {
     /// requested from.
     pub fn block_arrived(&mut self, block: &Block) -> Requesters {
         self.in_flight.remove(block).expect("block not in flight")
+    }
+
+    /// Whether some block is not requested from any peer.
+    pub fn has_pending(&self) -> bool {
+        !self.released_blocks.is_empty() || self.unassigned_blocks.len() > 0
     }
 
     pub fn take_pending(&mut self, n: usize, dest: &mut Vec<Block>) -> usize {

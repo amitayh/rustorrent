@@ -76,6 +76,21 @@ impl Pieces {
         self.active.take_pending(addr, n, picked)
     }
 
+    /// The pieces being downloaded that `addr` has.
+    pub fn active_pieces_of(&self, addr: &SocketAddr) -> impl Iterator<Item = &ActivePiece> {
+        self.active.pieces_of(addr)
+    }
+
+    /// Whether every block we still need is requested from some peer: each
+    /// missing piece has a peer, is being downloaded, and has no block left
+    /// to hand out. False once nothing is missing.
+    pub fn all_requested(&self) -> bool {
+        self.orphan.is_empty()
+            && self.available.is_empty()
+            && !self.active.is_empty()
+            && self.active.all_requested()
+    }
+
     /// Start downloading the rarest available piece that `addr` has.
     pub fn activate_rarest(&mut self, addr: &SocketAddr) -> Option<&mut ActivePiece> {
         let piece = self.available.take_next(addr)?;

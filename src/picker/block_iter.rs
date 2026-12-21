@@ -44,8 +44,9 @@ impl Iterator for BlockIter {
 }
 
 impl ExactSizeIterator for BlockIter {
+    /// The blocks not yet returned
     fn len(&self) -> usize {
-        ((self.end as f64) / (self.block_size as f64)).ceil() as usize
+        (self.end - self.offset).div_ceil(self.block_size)
     }
 }
 
@@ -108,6 +109,16 @@ mod tests {
         assert_eq!(Some(Block::new(2, 0, 1024)), blocks.next());
         assert_eq!(Some(Block::new(2, 1024, 1024)), blocks.next());
         assert_eq!(None, blocks.next());
+    }
+
+    #[test]
+    fn len_counts_the_blocks_left() {
+        let mut blocks = BlockIter::new(0, 1066, 1024);
+
+        blocks.next();
+        assert_eq!(blocks.len(), 1);
+        blocks.next();
+        assert_eq!(blocks.len(), 0);
     }
 
     #[test]
