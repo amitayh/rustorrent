@@ -59,46 +59,47 @@ cargo check --all
 
 The client follows an **event-driven architecture** where all operations flow through a central event loop. The core workflow is:
 
-1. **Torrent Parsing** → **Tracker Communication** → **Peer Discovery** → **Block Downloading** → **File Assembly**
+1. **Metainfo Parsing** → **Announcing to the Tracker** → **Peer Discovery** → **Block Downloading** → **Piece Assembly**
 
 ### Key Components
 
-#### 1. **Client** (`src/client/mod.rs`)
-- Central orchestrator that spawns the main async task
+#### 1. **Client** (`src/client/`)
+- Central orchestrator that spawns the main async task (`client/mod.rs`)
 - Manages the event loop using `tokio::select!`
 - Coordinates between `EventHandler`, `CommandExecutor`, and `Timers`
-- Sends notifications (download progress, completion) to the application
+- Sends notifications (`Stats`, `DownloadComplete`, `ShuttingDown`) to the application
+- **TorrentContext** (`client/context.rs`): The fixed `Metainfo` and `Config` for the run, shared by every component through `Arc`
 
 #### 2. **Event System** (`src/event/`)
-- **EventHandler** (`event/handler.rs`): Processes events from peers, timers, and connections
-  - Integrates three key decision systems: Choker, Scheduler, and Sweeper
-  - Maintains global download statistics
-  - Converts events into commands
-- **Event Types**: Keep-alive ticks, choke ticks, stats updates, sweep ticks, message received, connection accepted, connection requested, shutdown
-- **Sweeper** (`event/sweeper.rs`): Detects idle peers and stalled block requests
+- **EventHandler** (`event/handler.rs`): A pure state machine that turns events into commands
+  - Owns three decision makers: `Choker`, `PiecePicker`, and `Watchdog`
+  - Keeps the table of peers (connected, or closing until they report `Disconnected`) and gates peer events on it
+  - Maintains `TorrentStats`
+- **Event Types**: Keep-alive, choke, stats and watchdog ticks; message received; peer traffic updated; piece completed or failed verification; storage failed; connection requested or accepted; disconnected; shutdown
+- **Watchdog** (`event/watchdog.rs`): Reports idle peers and block requests that have been in flight too long
 
-#### 3. **Scheduler** (`src/scheduler/`)
-- **Purpose**: Manages piece selection and block assignment
+#### 3. **PiecePicker** (`src/picker/`)
+- **Purpose**: Picks which pieces to download and hands out their blocks to peers
 - **Strategy**: Rarest-first piece selection (prioritizes pieces less available in swarm)
 - **Components**:
-  - **AvailablePieces**: Tracks which pieces are available from which peers
-  - **ActivePieces**: Manages pieces currently being downloaded
-  - **BlockManager**: Handles individual 16KB block assignments
-  - **PieceState**: Tracks state of each piece (pending, in-progress, completed)
-- **Key Methods**: `peer_unchoked()` assigns blocks, `receive_block()` updates progress, `release()` handles timeouts
+  - **AvailablePieces**: Pieces that some peer has, by how many peers have them
+  - **ActivePieces**: Pieces currently being downloaded, with their unassigned and released blocks
+  - **BlockIter**: Iterates over the blocks of one piece
+  - **Availability**: Whether any peer has announced a piece (`Orphan` or `Available`)
+- **Key Methods** (named after what happened): `peer_unchoked()` and `block_downloaded()` assign blocks, `block_timed_out()` hands a block out again, `piece_completed()`, `piece_failed()`, `peer_choked()`, `peer_disconnected()`
 
 #### 4. **Peer Management** (`src/peer/`)
-- **ConnectionManager** (`peer/connection_manager.rs`): Manages all peer connections
-  - Spawns and terminates peer connection tasks
-  - Routes messages to/from peers
-- **Connection** (`peer/connection.rs`): Individual peer connection handler
-  - Handles handshake, message I/O with peer
-  - Manages lifecycle (connect, ready, active, shutdown)
+- **PeerSessions** (`peer/sessions.rs`): The sessions of all connected peers, by address
+  - Starts sessions, closes them, and routes messages to them
+- **PeerSession** (`peer/session.rs`): Handle to the task that owns one peer
+  - Connects, does the handshake, then reads and writes messages and reports traffic
+  - Closing cancels its token; the task always reports `Disconnected` as its last event, even after a panic
+- **Transport** (`peer/transport.rs`): `PeerStream`, `PeerConnector` and `PeerListener` abstract TCP for tests
 - **Choker** (`peer/choke.rs`): Implements BitTorrent choking/unchoking algorithm
-  - Unchokes best 4 peers every 10 seconds
-  - Optimistic unchoking of random peer
-  - Tracks upload rates for peer selection
-- **GlobalStats** (`peer/stats.rs`): Aggregates download/upload statistics
+  - Unchokes the 3 fastest interested peers every 10 seconds
+  - Plus one optimistic unchoke of a random peer, rotated every few rounds
+  - Tracks peer download rates for peer selection
+- **TorrentStats / PeerTraffic** (`peer/stats.rs`): Torrent-wide progress and rates, and one peer's traffic over one stats interval
 
 #### 5. **Message Protocol** (`src/message/`)
 - **Codec**: Encodes/decodes BitTorrent protocol messages
@@ -108,37 +109,44 @@ The client follows an **event-driven architecture** where all operations flow th
 #### 6. **Bencoding** (`src/bencoding/`)
 - Encodes/decodes bencoded data (used in .torrent files and tracker responses)
 - **Value Types**: Integer, Byte string, List, Dictionary
-- Used by torrent parser and tracker communication
+- Used by the metainfo parser and the announcer
 
-#### 7. **Storage** (`src/storage/`)
-- **Reader/Writer**: Async file I/O for reading and writing piece data
-- **Joiner**: Validates downloaded pieces against SHA-1 hashes from torrent metadata
-- Sparse file handling (pre-allocates download file)
+#### 7. **Metainfo** (`src/metainfo/`)
+- **Metainfo**: The parsed `.torrent` file: announce URL and `Info`
+- **Info**: The info dictionary: info hash, piece size, piece hashes and `FileLayout`
+- **FileLayout**: `SingleFile` or `MultiFile` (a directory of `FileEntry`)
 
-#### 8. **Tracker** (`src/tracker/`)
-- **Purpose**: Communicates with BitTorrent tracker to discover peers
-- **Workflow**: Sends announce requests with download progress
-- **Response Handling**: Parses peer list from tracker
-- **Events**: Sends "started", periodic updates, and "stopped" (on shutdown)
-- **Progress Tracking**: Uses watch channel to sync download state with tracker requests
+#### 8. **Storage** (`src/storage/`)
+- **PieceWriter** (`storage/writer.rs`): Handle to the storage task, which assembles blocks and writes verified pieces to disk
+- **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces and checks each against its SHA-1
+- **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers
+- The download file is pre-allocated (sparse) at start
 
-#### 9. **Core Utilities** (`src/core/`)
+#### 9. **Announcer** (`src/announcer/`)
+- **Purpose**: Announces to the torrent's tracker to discover peers
+- **Workflow**: Sends `AnnounceRequest`s with download progress, parses `AnnounceResponse`s for peers
+- **Events**: Sends "started", periodic announces on the tracker's interval, and "stopped" (on shutdown)
+- **Progress Tracking**: Uses watch channel to sync download state with announces
+
+#### 10. **Core Utilities** (`src/core/`)
 - **Codec**: Low-level encoding/decoding for protocol messages
 - **Crypto**: MD5 and SHA-1 hashing
 - **PeerId**: Random peer identifier generation
-- **TransferRate**: Calculates download/upload speeds
+- **TransferRate / RollingRate**: Transfer speeds, and rates averaged over a sliding window
 - **AsyncDecoder**: Async file reading for bencoding
 
-#### 10. **Command Execution** (`src/command/`)
-- **CommandExecutor**: Executes commands from EventHandler
+#### 11. **Command Execution** (`src/command/`)
+- **CommandExecutor**: Executes commands from EventHandler; returns `ControlFlow::Break` on shutdown
 - **Command Types**:
-  - `StartConnection`: Connect to a peer
-  - `Send`: Send message to peer
-  - `Broadcast`: Send to all peers
-  - `UpdateStats`: Update and publish statistics
-  - `RequestBlock`: Request data block from peer
-  - `Disconnect`: Close peer connection
-  - `Stop`: Shutdown client
+  - `EstablishConnection`: Start a session with a peer
+  - `Send` / `Broadcast`: Send a message to one peer or all peers
+  - `Upload`: Read a block from disk and send it to a peer
+  - `IntegrateBlock`: Hand a downloaded block to the piece writer
+  - `Disconnect`: Ask a peer's session to close
+  - `RemovePeer`: Forget a session that has reported `Disconnected`
+  - `UpdateStats`: Publish statistics
+  - `DownloadComplete`: Notify the application once
+  - `Shutdown`: Stop the client
 
 ### Event Flow Diagram
 
@@ -149,25 +157,25 @@ Timer Events          Network Events
          ↓
     EventHandler (processes event)
          ↓
-    Choker | Scheduler | Sweeper (make decisions)
+    Choker | PiecePicker | Watchdog (make decisions)
          ↓
     Commands (what to do)
          ↓
     CommandExecutor (executes)
          ↓
-    ConnectionManager (manages peer connections)
+    PeerSessions | PieceWriter | Announcer
          ↓
     Peers (network I/O)
 ```
 
 ### Important Design Patterns
 
-1. **Arc-wrapped shared state**: Download metadata and config are Arc'd for sharing across tasks
+1. **Arc-wrapped shared state**: `TorrentContext` (metainfo and config) is Arc'd for sharing across tasks
 2. **Channel-based communication**: Events flow through mpsc channels between components
 3. **Async/await with Tokio**: All I/O is non-blocking
-4. **Task spawning**: Each peer connection runs as a separate spawned task
-5. **Watch channels**: Tracker uses watch channel to sync download progress
-6. **CancellationToken**: Graceful shutdown coordination
+4. **Task spawning**: Each peer session runs as a separate spawned task
+5. **Watch channels**: The announcer uses a watch channel to sync download progress
+6. **CancellationToken**: Graceful shutdown coordination, and closing a single peer session
 
 ## Testing Strategy
 
@@ -182,31 +190,33 @@ Timer Events          Network Events
 1. Define message in `message/mod.rs`
 2. Update `Codec` in `message/codec.rs` for encoding/decoding
 3. Handle in `EventHandler::handle()` if it triggers state changes
-4. Update peer connection if it affects peer state
+4. Update the peer session if it affects peer state
 
 ### Debugging Peer Communications
 - Set `RUST_LOG=trace` to see all message exchanges
-- Check `peer/connection.rs` for handshake and message I/O
+- Check `peer/session.rs` for handshake and message I/O
 - Use `message/codec.rs` to trace protocol compliance
 
 ### Adding Tracker Features
-- Modify `tracker/request.rs` for new announce parameters
-- Update `tracker/response.rs` for parsing additional fields
-- Watch channel in `Tracker::spawn()` manages state syncing
+- Modify `announcer/request.rs` for new announce parameters
+- Update `announcer/response.rs` for parsing additional fields
+- Watch channel in `Announcer::spawn()` manages state syncing
 
 ### Performance Profiling
 - Monitor upload/download rates via `Stats` notifications
 - Adjust config constants in `client/config.rs` (intervals, timeouts, buffer sizes)
-- `transfer_rate.rs` calculates instantaneous rates for optimization analysis
+- `transfer_rate.rs` calculates rolling rates for optimization analysis
 
 ## Configuration
 
 Edit `client/config.rs` to adjust:
 - `port`: Server listening port (default: 6881)
 - `download_path`: Where to save downloaded files
-- `channel_buffer`: Event channel buffer size
+- `events_buffer` / `channel_buffer`: Event channel and per-peer message channel sizes
 - `keep_alive_interval`: How often to send keep-alives
-- `unchoking_interval`: How often to re-evaluate choking
+- `choking_interval`: How often to re-evaluate choking
+- `watchdog_interval`: How often to check for idle peers and stalled blocks
 - `idle_peer_timeout`: Disconnect peers after inactivity
 - `block_timeout`: Consider block request stalled after timeout
+- `connect_timeout`: Time allowed to connect and complete the handshake
 - `optimistic_choking_cycle`: How often to optimistically unchoke a random peer
