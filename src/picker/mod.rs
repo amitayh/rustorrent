@@ -4,18 +4,18 @@ use std::{
     sync::Arc,
 };
 
+use availability::Availability;
 use bit_set::BitSet;
-use piece_state::PieceState;
 
 use crate::{client::Download, message::Block};
 use active_pieces::*;
 use available_pieces::*;
-use blocks::*;
+use block_iter::*;
 
 mod active_pieces;
+mod availability;
 mod available_pieces;
-mod blocks;
-mod piece_state;
+mod block_iter;
 
 /// Manages piece selection and block assignment for downloading pieces from peers.
 ///
@@ -177,7 +177,8 @@ impl PiecePicker {
             // Remove peer association form its pieces
             for piece in &peer.has_pieces {
                 if self.available_pieces.contains(piece) {
-                    if self.available_pieces.peer_disconnected(piece, addr) == PieceState::Orphan {
+                    if self.available_pieces.peer_disconnected(piece, addr) == Availability::Orphan
+                    {
                         self.orphan_pieces.insert(piece);
                     }
                 } else if self.active_pieces.contains(piece) {
@@ -210,7 +211,7 @@ impl PiecePicker {
         // Assign remaining blocks from available pieces the peer has
         while blocks_to_request > 0 {
             if let Some(available_piece) = self.available_pieces.take_next(addr) {
-                let piece_blocks = Blocks::for_piece(&self.download, available_piece.index);
+                let piece_blocks = BlockIter::for_piece(&self.download, available_piece.index);
                 let mut active_piece = ActivePiece::new(available_piece, piece_blocks);
                 blocks_to_request -= active_piece.try_assign_n(blocks_to_request, &mut blocks);
                 self.active_pieces.insert(active_piece.index, active_piece);

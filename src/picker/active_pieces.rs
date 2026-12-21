@@ -5,7 +5,7 @@ use std::{
 
 use crate::message::Block;
 use crate::picker::available_pieces::AvailablePiece;
-use crate::picker::blocks::Blocks;
+use crate::picker::block_iter::BlockIter;
 
 /// Tracks pieces that are currently being downloaded.
 ///
@@ -75,12 +75,12 @@ impl ActivePieces {
 pub struct ActivePiece {
     pub index: usize,
     pub peers_with_piece: HashSet<SocketAddr>,
-    unassigned_blocks: Blocks,
+    unassigned_blocks: BlockIter,
     released_blocks: Vec<Block>,
 }
 
 impl ActivePiece {
-    pub fn new(piece: AvailablePiece, blocks: Blocks) -> Self {
+    pub fn new(piece: AvailablePiece, blocks: BlockIter) -> Self {
         Self {
             index: piece.index,
             unassigned_blocks: blocks,
@@ -143,7 +143,7 @@ mod tests {
         let mut blocks = Vec::new();
 
         let piece = AvailablePiece::new(0, addr);
-        let piece_blocks = Blocks::new(0, 8, 8);
+        let piece_blocks = BlockIter::new(0, 8, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
         let assigned = pieces.try_assign_n(&addr, 1, &mut blocks);
@@ -159,7 +159,7 @@ mod tests {
         let mut blocks = Vec::new();
 
         let piece = AvailablePiece::new(0, addr);
-        let piece_blocks = Blocks::new(0, 16, 8);
+        let piece_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
         let assigned = pieces.try_assign_n(&addr, 2, &mut blocks);
@@ -175,7 +175,7 @@ mod tests {
         let mut blocks = Vec::new();
 
         let piece = AvailablePiece::new(0, addr);
-        let piece_blocks = Blocks::new(0, 16, 8);
+        let piece_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
         let assigned = pieces.try_assign_n(&addr, 3, &mut blocks);
@@ -191,11 +191,11 @@ mod tests {
         let mut blocks = Vec::new();
 
         let piece0 = AvailablePiece::new(0, addr);
-        let piece0_blocks = Blocks::new(0, 16, 8);
+        let piece0_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece0, piece0_blocks));
 
         let piece1 = AvailablePiece::new(1, addr);
-        let piece1_blocks = Blocks::new(1, 16, 8);
+        let piece1_blocks = BlockIter::new(1, 16, 8);
         pieces.insert(1, ActivePiece::new(piece1, piece1_blocks));
 
         let assigned = pieces.try_assign_n(&addr, 3, &mut blocks);
@@ -208,7 +208,7 @@ mod tests {
         let addr = "127.0.0.1:6881".parse().unwrap();
 
         let available_piece = AvailablePiece::new(0, addr);
-        let piece_blocks = Blocks::new(0, 16, 8);
+        let piece_blocks = BlockIter::new(0, 16, 8);
         let mut piece = ActivePiece::new(available_piece, piece_blocks);
 
         let mut blocks = Vec::new();
@@ -234,7 +234,7 @@ mod tests {
         let mut blocks = Vec::new();
 
         let piece = AvailablePiece::new(0, addr1);
-        let piece_blocks = Blocks::new(0, 16, 8);
+        let piece_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
         let assigned = pieces.try_assign_n(&addr2, 1, &mut blocks);

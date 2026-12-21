@@ -1,14 +1,15 @@
 use crate::{client::Download, message::Block};
 
+/// The blocks of one piece, in order.
 #[derive(Debug)]
-pub struct Blocks {
+pub struct BlockIter {
     block_size: usize,
     piece: usize,
     offset: usize,
     end: usize,
 }
 
-impl Blocks {
+impl BlockIter {
     pub fn new(piece: usize, piece_size: usize, block_size: usize) -> Self {
         Self {
             block_size,
@@ -18,8 +19,8 @@ impl Blocks {
         }
     }
 
-    pub fn for_piece(download: &Download, piece: usize) -> Blocks {
-        Blocks::new(
+    pub fn for_piece(download: &Download, piece: usize) -> BlockIter {
+        BlockIter::new(
             piece,
             download.torrent.info.piece_size(piece),
             download.config.block_size.bytes() as usize,
@@ -27,7 +28,7 @@ impl Blocks {
     }
 }
 
-impl Iterator for Blocks {
+impl Iterator for BlockIter {
     type Item = Block;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -42,7 +43,7 @@ impl Iterator for Blocks {
     }
 }
 
-impl ExactSizeIterator for Blocks {
+impl ExactSizeIterator for BlockIter {
     fn len(&self) -> usize {
         ((self.end as f64) / (self.block_size as f64)).ceil() as usize
     }
@@ -54,7 +55,7 @@ mod tests {
 
     #[test]
     fn one_piece_one_block() {
-        let mut blocks = Blocks::new(0, 1024, 1024);
+        let mut blocks = BlockIter::new(0, 1024, 1024);
 
         assert_eq!(blocks.len(), 1);
         assert_eq!(Some(Block::new(0, 0, 1024)), blocks.next());
@@ -63,7 +64,7 @@ mod tests {
 
     #[test]
     fn one_piece_multiple_blocks() {
-        let mut blocks = Blocks::new(0, 2048, 1024);
+        let mut blocks = BlockIter::new(0, 2048, 1024);
 
         assert_eq!(blocks.len(), 2);
         assert_eq!(Some(Block::new(0, 0, 1024)), blocks.next());
@@ -73,7 +74,7 @@ mod tests {
 
     #[test]
     fn uneven_block_sizes() {
-        let mut blocks = Blocks::new(0, 1066, 1024);
+        let mut blocks = BlockIter::new(0, 1066, 1024);
 
         assert_eq!(blocks.len(), 2);
         assert_eq!(Some(Block::new(0, 0, 1024)), blocks.next());
@@ -83,7 +84,7 @@ mod tests {
 
     #[test]
     fn uneven_block_sizes_in_non_first_piece() {
-        let mut blocks = Blocks::new(1, 1066, 1024);
+        let mut blocks = BlockIter::new(1, 1066, 1024);
 
         assert_eq!(blocks.len(), 2);
         assert_eq!(Some(Block::new(1, 0, 1024)), blocks.next());
@@ -93,7 +94,7 @@ mod tests {
 
     #[test]
     fn uneven_block_sizes_in_last_piece() {
-        let mut blocks = Blocks::new(1, 1024 * 3, 1024);
+        let mut blocks = BlockIter::new(1, 1024 * 3, 1024);
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(Some(Block::new(1, 0, 1024)), blocks.next());
@@ -101,7 +102,7 @@ mod tests {
         assert_eq!(Some(Block::new(1, 2048, 1024)), blocks.next());
         assert_eq!(None, blocks.next());
 
-        let mut blocks = Blocks::new(2, 1024 * 2, 1024);
+        let mut blocks = BlockIter::new(2, 1024 * 2, 1024);
 
         assert_eq!(blocks.len(), 2);
         assert_eq!(Some(Block::new(2, 0, 1024)), blocks.next());
@@ -111,7 +112,7 @@ mod tests {
 
     #[test]
     fn real_world_example() {
-        let mut blocks = Blocks::new(5, 6760, 16384);
+        let mut blocks = BlockIter::new(5, 6760, 16384);
 
         assert_eq!(blocks.len(), 1);
         assert_eq!(Some(Block::new(5, 0, 6760)), blocks.next());

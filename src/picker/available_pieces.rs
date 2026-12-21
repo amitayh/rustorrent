@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::picker::active_pieces::ActivePiece;
-use crate::picker::piece_state::PieceState;
+use crate::picker::availability::Availability;
 
 /// Tracks pieces that are available from peers but not yet selected for download.
 ///
@@ -48,7 +48,7 @@ impl AvailablePieces {
         self.priorities.insert(piece.priority());
     }
 
-    pub fn peer_disconnected(&mut self, index: usize, addr: &SocketAddr) -> PieceState {
+    pub fn peer_disconnected(&mut self, index: usize, addr: &SocketAddr) -> Availability {
         let piece = self.pieces.get_mut(&index).expect("invalid piece");
         assert!(
             self.priorities.remove(&piece.priority()),
@@ -61,11 +61,11 @@ impl AvailablePieces {
         if piece.peers_with_piece.is_empty() {
             // No more peers have this piece, it should no longer be considered "available"
             self.pieces.remove(&index).expect("piece should be present");
-            PieceState::Orphan
+            Availability::Orphan
         } else {
             // Update priority after peer-set change
             self.priorities.insert(piece.priority());
-            PieceState::Available
+            Availability::Available
         }
     }
 
@@ -240,11 +240,11 @@ mod tests {
 
         assert_eq!(
             available_pieces.peer_disconnected(0, &addr1),
-            PieceState::Available
+            Availability::Available
         );
         assert_eq!(
             available_pieces.peer_disconnected(0, &addr2),
-            PieceState::Orphan
+            Availability::Orphan
         );
         assert!(!available_pieces.contains(0));
     }
