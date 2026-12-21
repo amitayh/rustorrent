@@ -123,12 +123,10 @@ impl Decoder for MessageCodec {
 
         if length > self.max_length {
             src.advance(LENGTH_SIZE);
-            return Err(Error::other(
-                format!(
-                    "message length {} exceeds maximum of {}",
-                    length, self.max_length
-                ),
-            ));
+            return Err(Error::other(format!(
+                "message length {} exceeds maximum of {}",
+                length, self.max_length
+            )));
         }
 
         if src.len() < LENGTH_SIZE + length {

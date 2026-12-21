@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::peer::transport::BoxedStream;
 use bit_set::BitSet;
 use log::{debug, error, info, warn};
-use crate::peer::transport::BoxedStream;
 use tokio::time::Instant;
 
 use crate::client::Download;
 use crate::command::Command;
 use crate::core::{RollingRate, TransferRate};
 use crate::event::Event;
-use crate::event::sweeper::Sweeper;
+use crate::event::watchdog::Watchdog;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
 use crate::peer::stats::{GlobalStats, PeerStats};
@@ -23,7 +23,7 @@ use crate::scheduler::Scheduler;
 /// The `EventHandler` is responsible for:
 /// - Managing peer choking/unchoking decisions through the `Choker`
 /// - Scheduling piece downloads and tracking piece availability via the `Scheduler`
-/// - Handling timeouts for idle peers and stalled block requests with the `Sweeper`
+/// - Handling timeouts for idle peers and stalled block requests with the `Watchdog`
 /// - Tracking global download statistics
 /// - Maintaining the set of pieces this peer has
 pub struct EventHandler {
@@ -34,14 +34,14 @@ pub struct EventHandler {
     scheduler: Scheduler,
 
     /// Handles timeouts for idle peers and stalled block requests
-    sweeper: Sweeper,
+    watchdog: Watchdog,
 
     /// Tracks global download statistics
     stats: GlobalStats,
 
     /// Every peer connection that has not yet reported `Event::Disconnected`.
     /// Peer events are checked against it before the choker, scheduler or
-    /// sweeper see them, so they only ever hear about live peers.
+    /// watchdog see them, so they only ever hear about live peers.
     peers: HashMap<SocketAddr, Peer>,
 
     /// Set of pieces that this peer has
@@ -57,11 +57,11 @@ impl EventHandler {
         let stats = GlobalStats::new(download.torrent.info.pieces.len(), has_pieces.len());
         let choker = Choker::new(config.optimistic_choking_cycle);
         let scheduler = Scheduler::new(Arc::clone(&download), &has_pieces);
-        let sweeper = Sweeper::new(config.idle_peer_timeout, config.block_timeout);
+        let watchdog = Watchdog::new(config.idle_peer_timeout, config.block_timeout);
         Self {
             choker,
             scheduler,
-            sweeper,
+            watchdog,
             stats,
             peers: HashMap::new(),
             has_pieces,
@@ -92,14 +92,14 @@ impl EventHandler {
                 choke.chain(unchoke).collect()
             }
 
-            Event::SweepTicked(instant) => {
-                let result = self.sweeper.sweep(instant);
-                let mut commands = Vec::with_capacity(result.peers.len());
-                for addr in result.peers {
+            Event::WatchdogTicked(instant) => {
+                let expired = self.watchdog.expired(instant);
+                let mut commands = Vec::with_capacity(expired.peers.len());
+                for addr in expired.peers {
                     warn!("peer {} has been idle for too long", &addr);
                     commands.extend(self.close(addr));
                 }
-                for (addr, block) in result.blocks {
+                for (addr, block) in expired.blocks {
                     warn!("block requet timed out: {} - {:?}", &addr, &block);
                     for next_block in self.scheduler.release(&addr, block) {
                         commands.push(self.request(addr, next_block, now));
@@ -110,10 +110,13 @@ impl EventHandler {
 
             Event::MessageReceived(addr, message) => {
                 if self.connected_peer(&addr).is_none() {
-                    debug!("ignoring {:?} from {}, which is not connected", message, addr);
+                    debug!(
+                        "ignoring {:?} from {}, which is not connected",
+                        message, addr
+                    );
                     return Vec::new();
                 }
-                self.sweeper.update_peer_activity(addr, now);
+                self.watchdog.update_peer_activity(addr, now);
                 self.handle_message(addr, message, now)
             }
 
@@ -185,17 +188,20 @@ impl EventHandler {
 
     /// Peers transfer in parallel, so the global rate is the sum of their rates.
     fn update_global_rates(&mut self) {
-        let (upload, download) = self
-            .connected_peers()
-            .fold((0.0, 0.0), |(upload, download), rates| {
-                (upload + rates.upload.rate().bps(), download + rates.download.rate().bps())
-            });
+        let (upload, download) =
+            self.connected_peers()
+                .fold((0.0, 0.0), |(upload, download), rates| {
+                    (
+                        upload + rates.upload.rate().bps(),
+                        download + rates.download.rate().bps(),
+                    )
+                });
         self.stats.upload_rate = TransferRate::from_bps(upload);
         self.stats.download_rate = TransferRate::from_bps(download);
     }
 
     fn request(&mut self, addr: SocketAddr, block: Block, now: Instant) -> Command {
-        self.sweeper.block_requested(addr, block, now);
+        self.watchdog.block_requested(addr, block, now);
         Command::Send(addr, Message::Request(block))
     }
 
@@ -240,7 +246,7 @@ impl EventHandler {
     fn release(&mut self, addr: &SocketAddr) {
         self.choker.peer_disconnected(addr);
         self.scheduler.peer_disconnected(addr);
-        self.sweeper.peer_disconnected(addr);
+        self.watchdog.peer_disconnected(addr);
     }
 
     fn have(&mut self, addr: SocketAddr, piece: usize, now: Instant) -> Vec<Command> {
@@ -314,7 +320,7 @@ impl EventHandler {
                     warn!("{} sent block {:?} which was not requested", &addr, &block);
                     return Vec::new();
                 }
-                self.sweeper.block_downloaded(addr, block);
+                self.watchdog.block_downloaded(addr, block);
                 let mut commands = vec![Command::IntegrateBlock(block_data)];
                 for next_block in self.scheduler.block_downloaded(&addr, &block) {
                     commands.push(self.request(addr, next_block, now));
@@ -478,7 +484,10 @@ mod tests {
 
         handler.handle(Event::Disconnected(peer2));
 
-        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(10));
+        assert_eq!(
+            reported_stats(&mut handler).download_rate,
+            TransferRate::kbps(10)
+        );
     }
 
     #[test]
@@ -495,13 +504,19 @@ mod tests {
         for _ in 0..window {
             handler.handle(Event::StatsUpdated(peer, peer_stats(10, 0)));
         }
-        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(10));
+        assert_eq!(
+            reported_stats(&mut handler).download_rate,
+            TransferRate::kbps(10)
+        );
 
         // The peer goes idle
         for _ in 0..window {
             handler.handle(Event::StatsUpdated(peer, peer_stats(0, 0)));
         }
-        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(0));
+        assert_eq!(
+            reported_stats(&mut handler).download_rate,
+            TransferRate::kbps(0)
+        );
     }
 
     #[test]
@@ -512,17 +527,27 @@ mod tests {
         let seeder = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(seeder));
         let all_pieces = BitSet::from_iter(0..total_pieces);
-        handler.handle(Event::MessageReceived(seeder, Message::Bitfield(all_pieces)));
+        handler.handle(Event::MessageReceived(
+            seeder,
+            Message::Bitfield(all_pieces),
+        ));
         handler.handle(Event::MessageReceived(seeder, Message::Unchoke));
 
         for piece in 0..total_pieces - 1 {
             let commands = handler.handle(Event::PieceCompleted(piece));
-            assert!(!commands.contains(&Command::DownloadComplete), "piece {}", piece);
+            assert!(
+                !commands.contains(&Command::DownloadComplete),
+                "piece {}",
+                piece
+            );
         }
 
         let commands = handler.handle(Event::PieceCompleted(total_pieces - 1));
         assert_eq!(
-            commands.iter().filter(|c| **c == Command::DownloadComplete).count(),
+            commands
+                .iter()
+                .filter(|c| **c == Command::DownloadComplete)
+                .count(),
             1
         );
 
@@ -531,12 +556,12 @@ mod tests {
         assert!(stats.download_complete());
     }
 
-    /// Let the peer go quiet past the idle timeout, then sweep
-    fn sweep_idle(handler: &mut EventHandler, addr: SocketAddr) -> Vec<Command> {
+    /// Let the peer go quiet past the idle timeout, then let the watchdog check
+    fn expire_idle(handler: &mut EventHandler, addr: SocketAddr) -> Vec<Command> {
         handler.handle(Event::MessageReceived(addr, Message::KeepAlive));
         let timeout = handler.download.config.idle_peer_timeout;
         let later = Instant::now() + timeout + std::time::Duration::from_secs(1);
-        handler.handle(Event::SweepTicked(later))
+        handler.handle(Event::WatchdogTicked(later))
     }
 
     fn block_data(piece: usize) -> BlockData {
@@ -553,7 +578,10 @@ mod tests {
         let peer = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(peer));
 
-        assert_eq!(sweep_idle(&mut handler, peer), vec![Command::Disconnect(peer)]);
+        assert_eq!(
+            expire_idle(&mut handler, peer),
+            vec![Command::Disconnect(peer)]
+        );
         assert_eq!(reported_stats(&mut handler).connected_peers, 0);
 
         assert_eq!(
@@ -570,7 +598,7 @@ mod tests {
         let peer = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(peer));
         handler.handle(Event::StatsUpdated(peer, peer_stats(10, 10)));
-        sweep_idle(&mut handler, peer);
+        expire_idle(&mut handler, peer);
 
         // Events the peer had queued before its connection closed
         let total_pieces = handler.download.torrent.info.total_pieces();
@@ -599,10 +627,19 @@ mod tests {
         let mut handler = create_event_handler();
         let stranger = "127.0.0.9:6881".parse().unwrap();
 
-        assert_eq!(handler.handle(Event::MessageReceived(stranger, Message::Have(0))), vec![]);
-        assert_eq!(handler.handle(Event::StatsUpdated(stranger, peer_stats(10, 0))), vec![]);
+        assert_eq!(
+            handler.handle(Event::MessageReceived(stranger, Message::Have(0))),
+            vec![]
+        );
+        assert_eq!(
+            handler.handle(Event::StatsUpdated(stranger, peer_stats(10, 0))),
+            vec![]
+        );
         assert_eq!(handler.handle(Event::Disconnected(stranger)), vec![]);
-        assert_eq!(reported_stats(&mut handler).download_rate, TransferRate::kbps(0));
+        assert_eq!(
+            reported_stats(&mut handler).download_rate,
+            TransferRate::kbps(0)
+        );
     }
 
     #[test]
@@ -628,7 +665,10 @@ mod tests {
         );
         assert_eq!(handler.handle(Event::ConnectionRequested(peer)), vec![]);
         let (socket, _) = tokio::io::duplex(64);
-        assert_eq!(handler.handle(Event::ConnectionAccepted(peer, Box::new(socket))), vec![]);
+        assert_eq!(
+            handler.handle(Event::ConnectionAccepted(peer, Box::new(socket))),
+            vec![]
+        );
         assert_eq!(reported_stats(&mut handler).connected_peers, 1);
     }
 
@@ -637,7 +677,7 @@ mod tests {
         let mut handler = create_event_handler();
         let peer = "127.0.0.1:6881".parse().unwrap();
         handler.handle(Event::ConnectionRequested(peer));
-        sweep_idle(&mut handler, peer);
+        expire_idle(&mut handler, peer);
 
         assert_eq!(handler.handle(Event::ConnectionRequested(peer)), vec![]);
         handler.handle(Event::Disconnected(peer));

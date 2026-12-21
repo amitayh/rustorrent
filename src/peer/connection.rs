@@ -1,12 +1,12 @@
-use std::panic::AssertUnwindSafe;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use crate::peer::transport::{BoxedStream, PeerConnector};
 use anyhow::anyhow;
 use futures::{FutureExt, SinkExt};
 use log::{debug, info, warn};
 use size::Size;
-use crate::peer::transport::{BoxedStream, PeerConnector};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -43,7 +43,14 @@ impl Connection {
             // Cancelling drops the connection wherever it is: connecting, in the
             // handshake, or blocked on a read, a write or a full event queue.
             // A panic is caught too, so even a bug can't skip the report below.
-            let run = AssertUnwindSafe(run(addr, socket, connector, events_tx.clone(), rx, &download));
+            let run = AssertUnwindSafe(run(
+                addr,
+                socket,
+                connector,
+                events_tx.clone(),
+                rx,
+                &download,
+            ));
             let result = tokio::select! {
                 result = run.catch_unwind() => result.unwrap_or_else(|_| Err(anyhow!("peer task panicked"))),
                 _ = token.cancelled() => Ok(()),
@@ -113,7 +120,7 @@ async fn run<C: PeerConnector>(
     let config = &download.config;
     let max_size = (config.block_size.bytes() as usize) + 9;
     // A peer gets one deadline to connect and complete the handshake: until it
-    // sends a message, the sweeper doesn't know it is idle.
+    // sends a message, the watchdog doesn't know it is idle.
     let socket = timeout(
         config.connect_timeout,
         establish_connection(addr, socket, connector.as_ref(), handshake),
@@ -223,8 +230,16 @@ mod tests {
 
     const ADDR: &str = "127.0.0.1:6881";
 
-    fn spawn(socket: DuplexStream, token: CancellationToken) -> (Connection, Receiver<Event>, Arc<Download>) {
-        spawn_with(create_download(), Some(Box::new(socket)), TcpConnector, token)
+    fn spawn(
+        socket: DuplexStream,
+        token: CancellationToken,
+    ) -> (Connection, Receiver<Event>, Arc<Download>) {
+        spawn_with(
+            create_download(),
+            Some(Box::new(socket)),
+            TcpConnector,
+            token,
+        )
     }
 
     fn spawn_with<C: PeerConnector>(
@@ -261,8 +276,12 @@ mod tests {
         let mut download = create_download();
         download.config.connect_timeout = Duration::from_millis(100);
         let (ours, _theirs) = tokio::io::duplex(1024);
-        let (_connection, mut events, _) =
-            spawn_with(download, Some(Box::new(ours)), TcpConnector, CancellationToken::new());
+        let (_connection, mut events, _) = spawn_with(
+            download,
+            Some(Box::new(ours)),
+            TcpConnector,
+            CancellationToken::new(),
+        );
 
         disconnected(&mut events).await;
     }
@@ -281,8 +300,12 @@ mod tests {
 
     #[tokio::test]
     async fn panicking_connection_still_reports_disconnected() {
-        let (_connection, mut events, _) =
-            spawn_with(create_download(), None, PanickingConnector, CancellationToken::new());
+        let (_connection, mut events, _) = spawn_with(
+            create_download(),
+            None,
+            PanickingConnector,
+            CancellationToken::new(),
+        );
 
         disconnected(&mut events).await;
     }
@@ -294,7 +317,10 @@ mod tests {
         handshake(&mut theirs, &download).await;
 
         // A message far larger than any block: the stream can't be resynced
-        theirs.write_all(&[0xff, 0xff, 0xff, 0xff, 7]).await.unwrap();
+        theirs
+            .write_all(&[0xff, 0xff, 0xff, 0xff, 7])
+            .await
+            .unwrap();
 
         disconnected(&mut events).await;
     }
@@ -357,7 +383,11 @@ mod tests {
         Handshake::decode(&mut theirs).await.unwrap();
 
         // The peer stops reading, so writing a 16 KiB block blocks
-        let block = BlockData { piece: 0, offset: 0, data: vec![0; 16384] };
+        let block = BlockData {
+            piece: 0,
+            offset: 0,
+            data: vec![0; 16384],
+        };
         connection.tx.send(Message::Piece(block)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         token.cancel();

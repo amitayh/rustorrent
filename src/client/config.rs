@@ -27,9 +27,9 @@ pub struct Config {
     /// Number of choking cycles between optimistic unchoking attempts
     pub optimistic_choking_cycle: usize,
 
-    // Sweeper Settings
-    /// Interval between sweeps for idle peers and abandoned blocks
-    pub sweep_interval: Duration,
+    // Watchdog Settings
+    /// Interval between watchdog checks for idle peers and stalled blocks
+    pub watchdog_interval: Duration,
     /// Time after which an idle peer is disconnected
     pub idle_peer_timeout: Duration,
     /// Time after which a block request is considered abandoned
@@ -89,7 +89,7 @@ impl Config {
             client_id: PeerId::random(),
             port: 6881,
             download_path,
-            sweep_interval: Duration::from_secs(5),
+            watchdog_interval: Duration::from_secs(5),
             keep_alive_interval,
             choking_interval: Duration::from_secs(10),
             update_stats_interval: Duration::from_secs(1),

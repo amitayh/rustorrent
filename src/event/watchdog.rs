@@ -5,12 +5,10 @@ use tokio::time::Instant;
 
 use crate::message::Block;
 
-/// The Sweeper tracks and manages peer activity and block download timeouts.
-///
-/// The Sweeper serves two main purposes:
-/// 1. Detecting and removing idle peers that haven't shown activity within a configured timeout
-/// 2. Tracking block download requests and identifying abandoned/stuck downloads
-pub struct Sweeper {
+/// Watches two kinds of deadline and reports what has expired:
+/// 1. Peers that haven't shown activity within the idle timeout
+/// 2. Block requests that have been in flight longer than the block timeout
+pub struct Watchdog {
     /// Duration after which a peer with no activity is considered idle
     idle_peer_timeout: Duration,
     /// Duration after which a block download request is considered abandoned
@@ -21,7 +19,7 @@ pub struct Sweeper {
     blocks_in_flight: PriorityQueue<(SocketAddr, Block), Reverse<Instant>>,
 }
 
-impl Sweeper {
+impl Watchdog {
     pub fn new(idle_peer_timeout: Duration, block_timeout: Duration) -> Self {
         Self {
             idle_peer_timeout,
@@ -45,7 +43,7 @@ impl Sweeper {
             .expect("block not found");
     }
 
-    pub fn sweep(&mut self, now: Instant) -> SweepResult {
+    pub fn expired(&mut self, now: Instant) -> Expired {
         let mut peers = Vec::new();
         while let Some(addr) = self.pop_idle_peer(now) {
             peers.push(addr);
@@ -54,7 +52,7 @@ impl Sweeper {
         while let Some(block) = self.pop_abandoned_block(now) {
             blocks.push(block);
         }
-        SweepResult { peers, blocks }
+        Expired { peers, blocks }
     }
 
     pub fn peer_disconnected(&mut self, addr: &SocketAddr) {
@@ -78,7 +76,8 @@ impl Sweeper {
     }
 }
 
-pub struct SweepResult {
+/// What the watchdog found past its deadline.
+pub struct Expired {
     pub peers: Vec<SocketAddr>,
     pub blocks: Vec<(SocketAddr, Block)>,
 }
@@ -90,81 +89,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_peer_to_sweep() {
-        let mut sweeper = Sweeper::new(Duration::from_secs(2), Duration::ZERO);
+    fn no_idle_peer() {
+        let mut watchdog = Watchdog::new(Duration::from_secs(2), Duration::ZERO);
         let now = Instant::now();
 
         let addr = "127.0.0.1:6881".parse().unwrap();
-        sweeper.update_peer_activity(addr, now);
+        watchdog.update_peer_activity(addr, now);
 
-        assert!(sweeper.sweep(now).peers.is_empty());
+        assert!(watchdog.expired(now).peers.is_empty());
     }
 
     #[test]
-    fn sweep_idle_peer() {
-        let mut sweeper = Sweeper::new(Duration::from_secs(2), Duration::ZERO);
+    fn idle_peer_expires() {
+        let mut watchdog = Watchdog::new(Duration::from_secs(2), Duration::ZERO);
         let now = Instant::now();
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        sweeper.update_peer_activity(addr1, now);
+        watchdog.update_peer_activity(addr1, now);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        sweeper.update_peer_activity(addr2, now);
+        watchdog.update_peer_activity(addr2, now);
 
         // Peer #1 was active more recently, keep him
-        sweeper.update_peer_activity(addr1, now + Duration::from_secs(1));
+        watchdog.update_peer_activity(addr1, now + Duration::from_secs(1));
 
         assert_eq!(
-            sweeper.sweep(now + Duration::from_secs(2)).peers,
+            watchdog.expired(now + Duration::from_secs(2)).peers,
             vec![addr2]
         );
     }
 
     #[test]
-    fn no_block_to_sweep() {
-        let mut sweeper = Sweeper::new(Duration::ZERO, Duration::from_secs(2));
+    fn no_stalled_block() {
+        let mut watchdog = Watchdog::new(Duration::ZERO, Duration::from_secs(2));
         let now = Instant::now();
 
         let addr = "127.0.0.1:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
-        sweeper.block_requested(addr, block, now);
+        watchdog.block_requested(addr, block, now);
 
-        assert!(sweeper.sweep(now).blocks.is_empty());
+        assert!(watchdog.expired(now).blocks.is_empty());
     }
 
     #[test]
-    fn sweep_blocks_that_are_in_flight_for_too_long() {
-        let mut sweeper = Sweeper::new(Duration::ZERO, Duration::from_secs(2));
+    fn blocks_in_flight_for_too_long_expire() {
+        let mut watchdog = Watchdog::new(Duration::ZERO, Duration::from_secs(2));
         let now = Instant::now();
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let block1 = Block::new(0, 0, 8);
-        sweeper.block_requested(addr1, block1, now);
+        watchdog.block_requested(addr1, block1, now);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let block2 = Block::new(0, 8, 8);
-        sweeper.block_requested(addr2, block2, now + Duration::from_secs(1));
+        watchdog.block_requested(addr2, block2, now + Duration::from_secs(1));
 
         assert_eq!(
-            sweeper.sweep(now + Duration::from_secs(2)).blocks,
+            watchdog.expired(now + Duration::from_secs(2)).blocks,
             vec![(addr1, block1)]
         );
     }
 
     #[test]
     fn mark_downloaded_blocks() {
-        let mut sweeper = Sweeper::new(Duration::ZERO, Duration::from_secs(2));
+        let mut watchdog = Watchdog::new(Duration::ZERO, Duration::from_secs(2));
         let now = Instant::now();
 
         let addr = "127.0.0.1:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
-        sweeper.block_requested(addr, block, now);
+        watchdog.block_requested(addr, block, now);
 
-        sweeper.block_downloaded(addr, block);
+        watchdog.block_downloaded(addr, block);
 
         assert!(
-            sweeper
-                .sweep(now + Duration::from_secs(2))
+            watchdog
+                .expired(now + Duration::from_secs(2))
                 .blocks
                 .is_empty()
         );

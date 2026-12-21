@@ -467,7 +467,9 @@ mod tests {
 
     /// Peer 1 gets blocks, loses them through `lose_blocks`, and then one of them
     /// times out. Every block must still be handed out exactly once.
-    fn assert_timed_out_block_is_not_handed_out_twice(lose_blocks: impl Fn(&mut Scheduler, SocketAddr)) {
+    fn assert_timed_out_block_is_not_handed_out_twice(
+        lose_blocks: impl Fn(&mut Scheduler, SocketAddr),
+    ) {
         let config = test_config("/tmp")
             .with_block_size(Size::from_bytes(8))
             .with_max_concurrent_requests_per_peer(4);
@@ -482,14 +484,19 @@ mod tests {
         assert_eq!(first.len(), 4);
 
         lose_blocks(&mut scheduler, peers[0]);
-        // The sweeper still had the first block in flight, and it times out
+        // The watchdog still had the first block in flight, and it times out
         assert!(scheduler.release(&peers[0], first[0]).is_empty());
 
         let mut handed_out = scheduler.peer_unchoked(peers[1]);
         handed_out.extend(scheduler.peer_unchoked(peers[2]));
         assert_eq!(handed_out.len(), 8);
         let unique: std::collections::HashSet<_> = handed_out.iter().collect();
-        assert_eq!(unique.len(), handed_out.len(), "duplicates in {:?}", handed_out);
+        assert_eq!(
+            unique.len(),
+            handed_out.len(),
+            "duplicates in {:?}",
+            handed_out
+        );
     }
 
     #[test]

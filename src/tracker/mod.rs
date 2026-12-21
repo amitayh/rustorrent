@@ -274,11 +274,16 @@ mod lifecycle_tests {
 
         let requests = server.received_requests().await.unwrap();
         assert!(
+            requests.iter().any(|request| request
+                .url
+                .query()
+                .unwrap_or("")
+                .contains("event=stopped")),
+            "no stopped announce in {:?}",
             requests
                 .iter()
-                .any(|request| request.url.query().unwrap_or("").contains("event=stopped")),
-            "no stopped announce in {:?}",
-            requests.iter().map(|request| request.url.to_string()).collect::<Vec<_>>()
+                .map(|request| request.url.to_string())
+                .collect::<Vec<_>>()
         );
     }
 }

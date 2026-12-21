@@ -29,7 +29,11 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::EstablishConnection(addr, socket) => {
-                let socket_str = if socket.is_some() { "Some(<stream>)" } else { "None" };
+                let socket_str = if socket.is_some() {
+                    "Some(<stream>)"
+                } else {
+                    "None"
+                };
                 write!(f, "EstablishConnection({:?}, {})", addr, socket_str)
             }
             Self::Send(addr, message) => write!(f, "Send({:?}, {:?})", addr, message),

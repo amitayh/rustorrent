@@ -6,7 +6,7 @@ use crate::event::Event;
 pub struct Timers {
     keep_alive: Interval,
     choke: Interval,
-    sweep: Interval,
+    watchdog: Interval,
     stats: Interval,
 }
 
@@ -15,7 +15,7 @@ impl Timers {
         Self {
             keep_alive: interval(config.keep_alive_interval),
             choke: interval(config.choking_interval),
-            sweep: interval(config.sweep_interval),
+            watchdog: interval(config.watchdog_interval),
             stats: interval(config.update_stats_interval),
         }
     }
@@ -25,7 +25,7 @@ impl Timers {
             _ = self.keep_alive.tick() => Event::KeepAliveTicked,
             _ = self.choke.tick() => Event::ChokeTicked,
             _ = self.stats.tick() => Event::StatsTicked,
-            now = self.sweep.tick() => Event::SweepTicked(now),
+            now = self.watchdog.tick() => Event::WatchdogTicked(now),
         }
     }
 }

@@ -49,7 +49,16 @@ impl Client {
 
         let (tx, rx) = mpsc::channel(download.config.channel_buffer);
         let join_handle = tokio::spawn(async move {
-            run(listener, connector, download, file, has_pieces, tx, cancellation_token).await
+            run(
+                listener,
+                connector,
+                download,
+                file,
+                has_pieces,
+                tx,
+                cancellation_token,
+            )
+            .await
         });
 
         Self {
@@ -139,10 +148,10 @@ fn open_storage(download: &Download, seeding: bool) -> anyhow::Result<File> {
 
 #[cfg(test)]
 pub mod tests {
+    use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
     use std::{net::SocketAddr, time::Duration};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
-    use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
 
     use url::Url;
     use wiremock::{

@@ -64,8 +64,12 @@ impl<C: PeerConnector> CommandExecutor<C> {
             events.clone(),
             cancellation_token.clone(),
         );
-        let connection_manager =
-            ConnectionManager::new(download, events, Arc::new(connector), cancellation_token.clone());
+        let connection_manager = ConnectionManager::new(
+            download,
+            events,
+            Arc::new(connector),
+            cancellation_token.clone(),
+        );
         Self {
             connection_manager,
             reader,
