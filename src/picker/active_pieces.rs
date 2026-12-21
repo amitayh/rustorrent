@@ -57,10 +57,10 @@ impl ActivePieces {
         piece
     }
 
-    pub fn try_assign_n(&mut self, addr: &SocketAddr, n: usize, blocks: &mut Vec<Block>) -> usize {
+    pub fn take_pending(&mut self, addr: &SocketAddr, n: usize, blocks: &mut Vec<Block>) -> usize {
         let mut assigned = 0;
         for piece in self.peer_pieces(addr) {
-            assigned += piece.try_assign_n(n - assigned, blocks);
+            assigned += piece.take_pending(n - assigned, blocks);
             if assigned == n {
                 break;
             }
@@ -146,7 +146,7 @@ impl ActivePiece {
         self.in_flight.remove(block).expect("block not in flight")
     }
 
-    pub fn try_assign_n(&mut self, n: usize, dest: &mut Vec<Block>) -> usize {
+    pub fn take_pending(&mut self, n: usize, dest: &mut Vec<Block>) -> usize {
         let mut assigned = 0;
 
         // Use released blocks first
@@ -178,7 +178,7 @@ mod tests {
         let addr = "127.0.0.1:6881".parse().unwrap();
         let mut blocks = Vec::new();
 
-        let assigned = pieces.try_assign_n(&addr, 1, &mut blocks);
+        let assigned = pieces.take_pending(&addr, 1, &mut blocks);
 
         assert_eq!(assigned, 0);
         assert!(blocks.is_empty());
@@ -194,7 +194,7 @@ mod tests {
         let piece_blocks = BlockIter::new(0, 8, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
-        let assigned = pieces.try_assign_n(&addr, 1, &mut blocks);
+        let assigned = pieces.take_pending(&addr, 1, &mut blocks);
 
         assert_eq!(assigned, 1);
         assert_eq!(blocks, vec![Block::new(0, 0, 8)]);
@@ -210,7 +210,7 @@ mod tests {
         let piece_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
-        let assigned = pieces.try_assign_n(&addr, 2, &mut blocks);
+        let assigned = pieces.take_pending(&addr, 2, &mut blocks);
 
         assert_eq!(assigned, 2);
         assert_eq!(blocks, vec![Block::new(0, 0, 8), Block::new(0, 8, 8)]);
@@ -226,7 +226,7 @@ mod tests {
         let piece_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
-        let assigned = pieces.try_assign_n(&addr, 3, &mut blocks);
+        let assigned = pieces.take_pending(&addr, 3, &mut blocks);
 
         assert_eq!(assigned, 2);
         assert_eq!(blocks, vec![Block::new(0, 0, 8), Block::new(0, 8, 8)]);
@@ -246,7 +246,7 @@ mod tests {
         let piece1_blocks = BlockIter::new(1, 16, 8);
         pieces.insert(1, ActivePiece::new(piece1, piece1_blocks));
 
-        let assigned = pieces.try_assign_n(&addr, 3, &mut blocks);
+        let assigned = pieces.take_pending(&addr, 3, &mut blocks);
 
         assert_eq!(assigned, 3);
     }
@@ -260,18 +260,18 @@ mod tests {
         let mut piece = ActivePiece::new(available_piece, piece_blocks);
 
         let mut blocks = Vec::new();
-        assert_eq!(piece.try_assign_n(1, &mut blocks), 1);
+        assert_eq!(piece.take_pending(1, &mut blocks), 1);
         assert_eq!(blocks, vec![Block::new(0, 0, 8)]);
 
         piece.add_requester(Block::new(0, 0, 8), addr);
         piece.remove_requester(Block::new(0, 0, 8), &addr);
 
         let mut blocks = Vec::new();
-        assert_eq!(piece.try_assign_n(1, &mut blocks), 1);
+        assert_eq!(piece.take_pending(1, &mut blocks), 1);
         assert_eq!(blocks, vec![Block::new(0, 0, 8)]);
 
         let mut blocks = Vec::new();
-        assert_eq!(piece.try_assign_n(1, &mut blocks), 1);
+        assert_eq!(piece.take_pending(1, &mut blocks), 1);
         assert_eq!(blocks, vec![Block::new(0, 8, 8)]);
     }
 
@@ -281,16 +281,16 @@ mod tests {
         let addr2 = "127.0.0.2:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
         let mut piece = ActivePiece::new(AvailablePiece::new(0, addr1), BlockIter::new(0, 8, 8));
-        assert_eq!(piece.try_assign_n(1, &mut Vec::new()), 1);
+        assert_eq!(piece.take_pending(1, &mut Vec::new()), 1);
         piece.add_requester(block, addr1);
         piece.add_requester(block, addr2);
 
         piece.remove_requester(block, &addr1);
-        assert_eq!(piece.try_assign_n(1, &mut Vec::new()), 0);
+        assert_eq!(piece.take_pending(1, &mut Vec::new()), 0);
 
         piece.remove_requester(block, &addr2);
         let mut blocks = Vec::new();
-        assert_eq!(piece.try_assign_n(1, &mut blocks), 1);
+        assert_eq!(piece.take_pending(1, &mut blocks), 1);
         assert_eq!(blocks, vec![block]);
     }
 
@@ -318,7 +318,7 @@ mod tests {
         let piece_blocks = BlockIter::new(0, 16, 8);
         pieces.insert(0, ActivePiece::new(piece, piece_blocks));
 
-        let assigned = pieces.try_assign_n(&addr2, 1, &mut blocks);
+        let assigned = pieces.take_pending(&addr2, 1, &mut blocks);
 
         assert_eq!(assigned, 0);
         assert!(blocks.is_empty());

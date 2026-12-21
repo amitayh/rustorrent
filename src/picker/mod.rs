@@ -4,18 +4,19 @@ use std::{
     sync::Arc,
 };
 
-use availability::Availability;
 use bit_set::BitSet;
 
 use crate::{client::TorrentContext, message::Block};
-use active_pieces::*;
-use available_pieces::*;
-use block_iter::*;
+use active_pieces::Requesters;
+use pieces::Pieces;
+use strategy::{PickStrategy, RarestFirst, Strategy};
 
 mod active_pieces;
 mod availability;
 mod available_pieces;
 mod block_iter;
+mod pieces;
+mod strategy;
 
 /// Manages piece selection and block assignment for downloading pieces from peers.
 ///
@@ -26,9 +27,9 @@ mod block_iter;
 /// - Handling peer choke/unchoke events and connection state
 /// - Maintaining the state of active piece downloads
 ///
-/// It uses a rarest-first piece selection strategy to prioritize downloading pieces
-/// that are less available in the swarm. This helps ensure rare pieces get downloaded
-/// and improves overall piece availability.
+/// Which blocks to request is up to its `Strategy`. It starts out rarest first,
+/// prioritizing pieces that are less available in the swarm. This helps ensure
+/// rare pieces get downloaded and improves overall piece availability.
 pub struct PiecePicker {
     /// The torrent and the settings
     context: Arc<TorrentContext>,
@@ -36,27 +37,21 @@ pub struct PiecePicker {
     /// Maintains state for connected peers
     peers: HashMap<SocketAddr, Peer>,
 
-    /// Pieces that no peer has announced to have yet (with a Have / Bitfield messages)
-    orphan_pieces: BitSet,
+    /// The pieces we still need
+    pieces: Pieces,
 
-    /// Pieces that are known to be available by at least one peer
-    available_pieces: AvailablePieces,
-
-    /// Pieces that are currently selected for download
-    active_pieces: ActivePieces,
+    /// Chooses the blocks to request
+    strategy: Strategy,
 }
 
 impl PiecePicker {
     pub fn new(context: Arc<TorrentContext>, has_pieces: &BitSet) -> Self {
-        let total_pieces = context.metainfo.info.total_pieces();
-        let missing_pieces = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
-        let orphan_pieces = BitSet::from_iter(missing_pieces);
+        let pieces = Pieces::new(Arc::clone(&context), has_pieces);
         Self {
             context,
             peers: HashMap::new(),
-            orphan_pieces,
-            available_pieces: AvailablePieces::new(),
-            active_pieces: ActivePieces::new(),
+            pieces,
+            strategy: Strategy::RarestFirst(RarestFirst),
         }
     }
 
@@ -87,7 +82,7 @@ impl PiecePicker {
             peer.assigned_blocks.remove(block),
             "peer should have the block assigned"
         );
-        let requesters = self.active_pieces.get_mut(block.piece).block_arrived(block);
+        let requesters = self.pieces.active(block.piece).block_arrived(block);
         let others: Requesters = requesters
             .into_iter()
             .filter(|requester| requester != addr)
@@ -128,14 +123,7 @@ impl PiecePicker {
     }
 
     pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> PickResult {
-        if self.orphan_pieces.remove(piece) {
-            self.available_pieces
-                .insert(AvailablePiece::new(piece, addr));
-        } else if self.available_pieces.contains(piece) {
-            self.available_pieces.peer_has_piece(piece, addr);
-        } else if self.active_pieces.contains(piece) {
-            self.active_pieces.peer_has_piece(piece, addr);
-        } else {
+        if !self.pieces.peer_has_piece(piece, addr) {
             // Ignore if client already has piece
             return PickResult::NoAction;
         }
@@ -163,7 +151,7 @@ impl PiecePicker {
     pub fn piece_completed(&mut self, piece: usize) -> HashSet<SocketAddr> {
         let mut not_interested = HashSet::new();
         // If a piece is completed it means it was active
-        let piece = self.active_pieces.remove(piece);
+        let piece = self.pieces.complete(piece);
         for addr in piece.peers() {
             let peer = self.peers.get_mut(addr).expect("invalid peer");
             assert!(
@@ -180,9 +168,7 @@ impl PiecePicker {
     }
 
     pub fn piece_failed(&mut self, piece: usize) {
-        let active_piece = self.active_pieces.remove(piece);
-        let available_piece = AvailablePiece::from(active_piece);
-        self.available_pieces.insert(available_piece);
+        self.pieces.fail(piece);
         self.check_invariants();
     }
 
@@ -199,18 +185,7 @@ impl PiecePicker {
         if let Some(peer) = self.peers.remove(addr) {
             // Remove peer association form its pieces
             for piece in &peer.has_pieces {
-                if self.available_pieces.contains(piece) {
-                    if self.available_pieces.peer_disconnected(piece, addr) == Availability::Orphan
-                    {
-                        self.orphan_pieces.insert(piece);
-                    }
-                } else if self.active_pieces.contains(piece) {
-                    // Active pieces stay active even with no peers left, so download
-                    // progress is kept and a peer announcing the piece later resumes it.
-                    self.active_pieces.peer_disconnected(piece, addr);
-                } else {
-                    panic!("peer piece must be either active or available");
-                }
+                self.pieces.peer_disconnected(piece, addr);
             }
         }
         self.check_invariants();
@@ -224,26 +199,10 @@ impl PiecePicker {
         }
 
         let max_blocks = self.context.config.max_concurrent_requests_per_peer;
-        let mut blocks_to_request = max_blocks.saturating_sub(peer.assigned_blocks.len());
-        let mut blocks = Vec::with_capacity(blocks_to_request);
-
-        // Try to assign from active pieces first.
-        // This is meant to reduce fragmentation.
-        blocks_to_request -= self
-            .active_pieces
-            .try_assign_n(addr, blocks_to_request, &mut blocks);
-
-        // Assign remaining blocks from available pieces the peer has
-        while blocks_to_request > 0 {
-            if let Some(available_piece) = self.available_pieces.take_next(addr) {
-                let piece_blocks = BlockIter::for_piece(&self.context, available_piece.index);
-                let mut active_piece = ActivePiece::new(available_piece, piece_blocks);
-                blocks_to_request -= active_piece.try_assign_n(blocks_to_request, &mut blocks);
-                self.active_pieces.insert(active_piece.index, active_piece);
-            } else {
-                break;
-            }
-        }
+        let free_slots = max_blocks.saturating_sub(peer.assigned_blocks.len());
+        let mut blocks = Vec::with_capacity(free_slots);
+        self.strategy
+            .pick(&mut self.pieces, addr, free_slots, &mut blocks);
 
         for block in blocks {
             self.record_request(*addr, block);
@@ -259,9 +218,7 @@ impl PiecePicker {
             peer.assigned_blocks.insert(block),
             "block already assigned to peer"
         );
-        self.active_pieces
-            .get_mut(block.piece)
-            .add_requester(block, addr);
+        self.pieces.active(block.piece).add_requester(block, addr);
     }
 
     /// `addr` will not deliver `block`. Returns false if it was not requested from `addr`.
@@ -271,8 +228,8 @@ impl PiecePicker {
             .get_mut(addr)
             .is_some_and(|peer| peer.assigned_blocks.remove(&block));
         if requested {
-            self.active_pieces
-                .get_mut(block.piece)
+            self.pieces
+                .active(block.piece)
                 .remove_requester(block, addr);
         }
         requested
@@ -284,8 +241,8 @@ impl PiecePicker {
             return;
         };
         for block in peer.assigned_blocks.drain() {
-            self.active_pieces
-                .get_mut(block.piece)
+            self.pieces
+                .active(block.piece)
                 .remove_requester(block, addr);
         }
     }
@@ -297,7 +254,7 @@ impl PiecePicker {
     #[cfg(test)]
     fn check_invariants(&self) {
         let mut assigned = 0;
-        for piece in self.active_pieces.iter() {
+        for piece in self.pieces.active_pieces() {
             for (block, requesters) in piece.in_flight() {
                 assert!(!requesters.is_empty(), "{:?} has no requesters", block);
                 for requester in requesters {
@@ -708,7 +665,7 @@ mod tests {
         // A new peer announces piece #0. It should continue the active piece
         // rather than restart it from scratch.
         assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
-        assert!(!picker.available_pieces.contains(0));
+        assert!(!picker.pieces.is_available(0));
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block2]);
     }
 
