@@ -14,7 +14,7 @@ use crate::event::Event;
 use crate::peer::sessions::PeerSessions;
 use crate::peer::transport::PeerConnector;
 use crate::storage::FileReader;
-use crate::storage::FileWriter;
+use crate::storage::PieceWriter;
 
 /// Executes commands for managing peer connections, file I/O, and tracker communication
 /// in a BitTorrent download.
@@ -24,7 +24,7 @@ pub struct CommandExecutor<C> {
     /// Reader for accessing downloaded file data
     reader: Arc<FileReader>,
     /// Writer for saving downloaded pieces to disk
-    writer: FileWriter,
+    writer: PieceWriter,
     /// Announces to the tracker for peer discovery and progress reporting
     announcer: Announcer,
     /// DHT node for decentralized peer discovery
@@ -48,7 +48,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             Arc::clone(&file),
             context.metainfo.info.piece_size,
         ));
-        let writer = FileWriter::spawn(
+        let writer = PieceWriter::spawn(
             Arc::clone(&context),
             file,
             events.clone(),

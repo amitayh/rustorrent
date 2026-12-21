@@ -19,12 +19,12 @@ use crate::storage::{Assembly, PieceAssembler};
 /// Blocks are queued through an unbounded channel so the event loop never
 /// waits on disk I/O. The queue is effectively bounded by the picker, which
 /// only receives blocks it explicitly requested.
-pub struct FileWriter {
+pub struct PieceWriter {
     tx: UnboundedSender<BlockData>,
     join_handle: JoinHandle<()>,
 }
 
-impl FileWriter {
+impl PieceWriter {
     pub fn spawn(
         context: Arc<TorrentContext>,
         file: Arc<File>,
@@ -166,7 +166,7 @@ mod tests {
         let (temp, file) = TempFile::new("writer-ok", info.total_size());
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let token = CancellationToken::new();
-        let writer = FileWriter::spawn(Arc::clone(&context), file, events_tx, token);
+        let writer = PieceWriter::spawn(Arc::clone(&context), file, events_tx, token);
 
         let piece = 1;
         let start = info.piece_offset(piece);
@@ -193,7 +193,7 @@ mod tests {
         let (temp, file) = TempFile::new("writer-invalid", info.total_size());
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let token = CancellationToken::new();
-        let writer = FileWriter::spawn(Arc::clone(&context), file, events_tx, token);
+        let writer = PieceWriter::spawn(Arc::clone(&context), file, events_tx, token);
 
         let garbage = vec![0xab; block_size];
         writer.write(block(0, 0, &garbage));
@@ -217,7 +217,7 @@ mod tests {
         let (events_tx, _events_rx) = mpsc::channel(1);
         events_tx.try_send(Event::ShutdownRequested).unwrap(); // fill the channel
         let token = CancellationToken::new();
-        let writer = FileWriter::spawn(Arc::clone(&context), file, events_tx, token.clone());
+        let writer = PieceWriter::spawn(Arc::clone(&context), file, events_tx, token.clone());
 
         // An invalid piece makes the task try to send an event into the full channel
         let garbage = vec![0xab; block_size];
