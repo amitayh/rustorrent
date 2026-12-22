@@ -30,7 +30,8 @@ pub struct CommandExecutor<C> {
     dht: Dht,
     /// Channel for sending notifications about download progress
     notifications: Sender<Notification>,
-    /// Stops every task the executor started
+    /// Stops the announcer, DHT and peer sessions. Pieces already being written
+    /// are finished.
     cancellation_token: CancellationToken,
 }
 
@@ -44,12 +45,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
         cancellation_token: CancellationToken,
     ) -> Self {
         let reader = FileReader::new(Arc::clone(&file), context.metainfo.info.piece_size);
-        let writer = PieceWriter::spawn(
-            Arc::clone(&context),
-            file,
-            events.clone(),
-            cancellation_token.clone(),
-        );
+        let writer = PieceWriter::new(Arc::clone(&context), file, events.clone());
         let announcer = Announcer::spawn(
             Arc::clone(&context),
             events.clone(),

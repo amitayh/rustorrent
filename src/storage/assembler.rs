@@ -8,8 +8,7 @@ use crate::client::TorrentContext;
 use crate::core::Sha1;
 use crate::message::BlockData;
 
-/// Collects downloaded blocks into whole pieces and checks each finished
-/// piece against its SHA-1 from the metainfo. Keeps state only for the
+/// Collects downloaded blocks into whole pieces. Keeps state only for the
 /// pieces in progress.
 pub struct PieceAssembler {
     context: Arc<TorrentContext>,
@@ -24,7 +23,9 @@ impl PieceAssembler {
         }
     }
 
-    pub fn add(&mut self, block_data: BlockData) -> Assembly {
+    /// Add a block to its piece. Returns the piece once it has all its blocks,
+    /// not yet verified.
+    pub fn add(&mut self, block_data: BlockData) -> Option<AssembledPiece> {
         let info = &self.context.metainfo.info;
         let block_size = self.context.config.block_size.bytes() as usize;
         let BlockData {
@@ -45,27 +46,37 @@ impl PieceAssembler {
         piece.received.insert(block);
         piece.data[offset..offset + data.len()].copy_from_slice(&data);
         if piece.received.len() < blocks {
-            return Assembly::Incomplete;
+            return None;
         }
 
         // Whether it verifies or not, a re-download starts from scratch
         let data = self.pieces.remove(&index).expect("piece in progress").data;
-        if Sha1(sha1::Sha1::digest(&data).into()) == *sha1 {
-            Assembly::Complete {
-                offset: info.piece_offset(index) as u64,
-                data,
-            }
-        } else {
-            Assembly::HashMismatch
-        }
+        Some(AssembledPiece {
+            index,
+            offset: info.piece_offset(index) as u64,
+            data,
+            sha1: sha1.clone(),
+        })
     }
 }
 
+/// A piece with all its blocks, to be verified before it is written.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Assembly {
-    Incomplete,
-    HashMismatch,
-    Complete { offset: u64, data: Vec<u8> },
+pub struct AssembledPiece {
+    pub index: usize,
+    /// Where the piece starts in the download file
+    pub offset: u64,
+    pub data: Vec<u8>,
+    /// Expected hash, from the metainfo
+    sha1: Sha1,
+}
+
+impl AssembledPiece {
+    /// Whether the data matches the expected SHA-1. Hashes the whole piece, so
+    /// call it off the async workers.
+    pub fn verify(&self) -> bool {
+        Sha1(sha1::Sha1::digest(&self.data).into()) == self.sha1
+    }
 }
 
 /// A piece in progress: its data so far, and which of its blocks arrived.
@@ -92,7 +103,7 @@ mod tests {
     fn piece_incomplete() {
         let mut assembler = PieceAssembler::new(Arc::new(create_context()));
 
-        assert_eq!(assembler.add(block(0, 0, &[0; 4])), Assembly::Incomplete);
+        assert_eq!(assembler.add(block(0, 0, &[0; 4])), None);
     }
 
     #[test]
@@ -105,23 +116,22 @@ mod tests {
         let mut assembler = PieceAssembler::new(context);
 
         let garbage = vec![0xab; block_size];
-        assert_eq!(assembler.add(block(0, 0, &garbage)), Assembly::Incomplete);
-        assert_eq!(
-            assembler.add(block(0, block_size, &garbage)),
-            Assembly::HashMismatch
-        );
+        assert_eq!(assembler.add(block(0, 0, &garbage)), None);
+        let invalid = assembler
+            .add(block(0, block_size, &garbage))
+            .expect("piece should have all its blocks");
+        assert!(!invalid.verify());
 
         // Only the second block again: the first is not kept from before
         assert_eq!(
             assembler.add(block(0, block_size, &piece[block_size..])),
-            Assembly::Incomplete
+            None
         );
-        assert_eq!(
-            assembler.add(block(0, 0, &piece[..block_size])),
-            Assembly::Complete {
-                offset: 0,
-                data: piece.to_vec()
-            }
-        );
+        let valid = assembler
+            .add(block(0, 0, &piece[..block_size]))
+            .expect("piece should have all its blocks");
+        assert!(valid.verify());
+        assert_eq!((valid.index, valid.offset), (0, 0));
+        assert_eq!(valid.data, piece);
     }
 }

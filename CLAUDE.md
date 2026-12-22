@@ -124,8 +124,8 @@ The client follows an **event-driven architecture** where all operations flow th
 - **FileLayout**: `SingleFile` or `MultiFile` (a directory of `FileEntry`)
 
 #### 8. **Storage** (`src/storage/`)
-- **PieceWriter** (`storage/writer.rs`): Handle to the storage task, which assembles blocks and writes verified pieces to disk
-- **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces and checks each against its SHA-1
+- **PieceWriter** (`storage/writer.rs`): Assembles blocks into pieces; each finished piece is verified and written to disk on its own blocking task, at most `max_concurrent_piece_writes` at once
+- **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces; a finished `AssembledPiece` checks itself against its SHA-1
 - **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers
 - The download file is pre-allocated (sparse) at start
 
@@ -228,3 +228,4 @@ Edit `client/config.rs` to adjust:
 - `connect_timeout`: Time allowed to connect and complete the handshake
 - `optimistic_choking_cycle`: How often to optimistically unchoke a random peer
 - `end_game_max_requesters`: In end game, the most peers one block is requested from at once (default: 2)
+- `max_concurrent_piece_writes`: The most pieces hashed and written to disk at once (default: one per core)
