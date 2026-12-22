@@ -57,8 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         context,
         false,
         cancellation_token.clone(),
-    )
-    .await;
+    )?;
 
     loop {
         tokio::select! {

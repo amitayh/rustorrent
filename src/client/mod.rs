@@ -13,6 +13,7 @@ use timers::Timers;
 use std::fs::{File, OpenOptions};
 use std::sync::Arc;
 
+use anyhow::Context;
 use bit_set::BitSet;
 use log::trace;
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -28,13 +29,13 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn spawn<L, C>(
+    pub fn spawn<L, C>(
         listener: L,
         connector: C,
         context: Arc<TorrentContext>,
         seeding: bool,
         cancellation_token: CancellationToken,
-    ) -> Self
+    ) -> anyhow::Result<Self>
     where
         L: PeerListener,
         C: PeerConnector,
@@ -47,7 +48,10 @@ impl Client {
                 BitSet::with_capacity(total_pieces)
             }
         };
-        let file = Arc::new(open_storage(&context, seeding).unwrap());
+        let file = open_storage(&context, seeding).with_context(|| {
+            format!("failed to open {}", context.config.download_path.display())
+        })?;
+        let file = Arc::new(file);
 
         let (tx, rx) = mpsc::channel(context.config.channel_buffer);
         let join_handle = tokio::spawn(async move {
@@ -63,10 +67,10 @@ impl Client {
             .await
         });
 
-        Self {
+        Ok(Self {
             notifications: rx,
             join_handle,
-        }
+        })
     }
 
     pub async fn join(self) -> anyhow::Result<()> {
@@ -264,7 +268,7 @@ pub mod tests {
             true,
             cancellation_token.clone(),
         )
-        .await;
+        .expect("seeder should start");
 
         let download_path = "/tmp/download.txt";
         let mut leecher_handle = Client::spawn(
@@ -277,7 +281,7 @@ pub mod tests {
             false,
             cancellation_token.clone(),
         )
-        .await;
+        .expect("leecher should start");
 
         loop {
             // Wait for leecher to finish downloading
