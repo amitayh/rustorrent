@@ -38,6 +38,8 @@ RUST_LOG=info cargo run -- path/to/file.torrent
 RUST_LOG=debug cargo run -- path/to/file.torrent
 ```
 
+On a terminal, progress is a table redrawn in place and logs go to `rustorrent.log` in the working directory. When stdout is piped or redirected, progress is one line per update and logs go to stderr.
+
 ### Code Quality
 ```bash
 # Check code without building
@@ -54,6 +56,11 @@ cargo check --all
 ```
 
 ## Architecture Overview
+
+### Crate Layout
+
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config`, `TorrentContext`, `Notification`, `TorrentStats`, `TransferRate`, `Metainfo` and the TCP transport adapters.
+- **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
 
@@ -154,6 +161,12 @@ The client follows an **event-driven architecture** where all operations flow th
   - `UpdateStats`: Publish statistics
   - `DownloadComplete`: Notify the application once
   - `Shutdown`: Stop the client
+
+#### 12. **Terminal UI** (`src/ui/`, binary only)
+- **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `TorrentStats`, and whether it is shutting down
+- **render / render_line**: pure functions from `UiState` to the progress table (comfy-table) or a plain line; unit-tested without a terminal
+- **Screen** (`ui/terminal.rs`): redraws the table in place with crossterm (cursor up, clear down), hiding the cursor until dropped; falls back to plain lines when stdout is not a terminal
+- comfy-table is pinned to 7.2.1, the last release that builds with rustc 1.87
 
 ### Event Flow Diagram
 
