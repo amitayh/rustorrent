@@ -9,6 +9,8 @@ use rustorrent::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+mod ui;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
