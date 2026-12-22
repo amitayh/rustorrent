@@ -124,30 +124,27 @@ impl PiecePicker {
         requests
     }
 
-    pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> PickResult {
+    pub fn peer_has_piece(&mut self, addr: SocketAddr, piece: usize) -> HavePiece {
         if self.active.contains(piece) {
             self.active.peer_has_piece(piece, addr);
         } else if !self.strategy.peer_has_piece(piece, addr) {
             // Ignore if client already has piece
-            return PickResult::NoAction;
+            return HavePiece::default();
         }
 
         let peer = self.peers.entry(addr).or_default();
         // Send "Interested" the first time the peer has piece we want
-        let interested = peer.has_pieces.is_empty();
+        let express_interest = peer.has_pieces.is_empty();
         peer.has_pieces.insert(piece);
-        let choking = peer.choking;
 
         let mut requests = Requests::default();
-        if !choking {
+        if !peer.choking {
             self.assign(&addr, &mut requests);
         }
         self.check_invariants();
-        match (choking, interested) {
-            (true, false) => PickResult::NoAction,
-            (true, true) => PickResult::ExpressInterest,
-            (false, false) => PickResult::RequestBlocks(requests),
-            (false, true) => PickResult::ExpressInterestAndRequest(requests),
+        HavePiece {
+            express_interest,
+            requests,
         }
     }
 
@@ -335,16 +332,13 @@ pub struct Requests {
     pub cancel: Vec<(SocketAddr, Block)>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum PickResult {
-    /// No action needed (either we already have the piece or peer is choking)
-    NoAction,
-    /// Need to express interest in the peer's pieces
-    ExpressInterest,
-    /// Need to express interest and request blocks from the peer
-    ExpressInterestAndRequest(Requests),
-    /// Only need to request blocks from the peer (already interested)
-    RequestBlocks(Requests),
+/// What to do after a peer announced a piece.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HavePiece {
+    /// Send `Interested`: this is the first piece we want from the peer
+    pub express_interest: bool,
+    /// Blocks to request, if the peer is not choking us
+    pub requests: Requests,
 }
 
 #[derive(Debug)]
@@ -389,7 +383,7 @@ mod tests {
         let mut picker = test_picker(&[0]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::NoAction);
+        assert_eq!(picker.peer_has_piece(addr, 0), NO_ACTION);
         assert!(sent(picker.peer_unchoked(addr)).is_empty());
     }
 
@@ -398,7 +392,7 @@ mod tests {
         let mut picker = test_picker(&[]);
         let addr = "127.0.0.1:6881".parse().unwrap();
 
-        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr)), vec![Block::new(0, 0, 8)]);
     }
 
@@ -410,7 +404,7 @@ mod tests {
         assert!(sent(picker.peer_unchoked(addr)).is_empty());
         assert_eq!(
             picker.peer_has_piece(addr, 0),
-            PickResult::ExpressInterestAndRequest(requests(addr, &[Block::new(0, 0, 8)]))
+            interest_and_requests(requests(addr, &[Block::new(0, 0, 8)]))
         );
     }
 
@@ -425,14 +419,14 @@ mod tests {
         assert!(sent(picker.peer_unchoked(addr)).is_empty());
         assert_eq!(
             picker.peer_has_piece(addr, 0),
-            PickResult::ExpressInterestAndRequest(requests(
+            interest_and_requests(requests(
                 addr,
                 &[Block::new(0, 0, 16384), Block::new(0, 16384, 16384)]
             ))
         );
         assert_eq!(
             picker.peer_has_piece(addr, 1),
-            PickResult::RequestBlocks(requests(addr, &[Block::new(1, 0, 16384)]))
+            only_requests(requests(addr, &[Block::new(1, 0, 16384)]))
         );
     }
 
@@ -441,10 +435,10 @@ mod tests {
         let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
 
         // Both peers have piece #0. Distribute its blocks among them.
         assert_eq!(sent(picker.peer_unchoked(addr1)), vec![Block::new(0, 0, 8)]);
@@ -456,11 +450,11 @@ mod tests {
         let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
-        assert_eq!(picker.peer_has_piece(addr2, 1), PickResult::NoAction);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
+        assert_eq!(picker.peer_has_piece(addr2, 1), NO_ACTION);
 
         // Peer 2 has both piece #0 and #1. Since piece #1 is rarer, select it first.
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![Block::new(1, 0, 8)]);
@@ -474,11 +468,11 @@ mod tests {
         let mut picker = test_picker(&[]);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
-        assert_eq!(picker.peer_has_piece(addr2, 1), PickResult::NoAction);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
+        assert_eq!(picker.peer_has_piece(addr2, 1), NO_ACTION);
 
         // Peer 1 only has piece #0, select it.
         assert_eq!(sent(picker.peer_unchoked(addr1)), vec![Block::new(0, 0, 8)]);
@@ -496,7 +490,7 @@ mod tests {
         let block1 = Block::new(0, 0, 8);
         let block2 = Block::new(0, 8, 8);
 
-        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr)), vec![block1]);
 
         // Continue with next block once previous one completes
@@ -509,7 +503,7 @@ mod tests {
         let addr = "127.0.0.1:6881".parse().unwrap();
         let block = Block::new(0, 0, 8);
 
-        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr)), vec![block]);
 
         // Block abandoned, mark it as unassigned and re-assigns the same abandoned block
@@ -522,14 +516,14 @@ mod tests {
         let block = Block::new(0, 0, 8);
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr1)), vec![block]);
 
         picker.peer_disconnected(&addr1);
         assert!(sent(picker.block_timed_out(&addr1, block)).is_empty());
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block]);
     }
 
@@ -587,13 +581,13 @@ mod tests {
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
 
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr1)), vec![block]);
 
         // Peer 1 choked before completing the block, assign to peer 2
         picker.peer_choked(addr1);
 
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block]);
     }
 
@@ -606,14 +600,14 @@ mod tests {
         let block1 = Block::new(0, 0, 8);
         let block2 = Block::new(0, 8, 8);
 
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr1)), vec![block1]);
 
         // Peer 1 completed downloading block #1 and choked. Assign next block to peer 2
         assert_eq!(sent(picker.block_downloaded(&addr1, &block1)), vec![block2]);
         picker.peer_choked(addr1);
 
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block2]);
     }
 
@@ -624,12 +618,12 @@ mod tests {
 
         // Peer 1 has pieces #0 and #1
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
-        assert_eq!(picker.peer_has_piece(addr1, 1), PickResult::NoAction);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
+        assert_eq!(picker.peer_has_piece(addr1, 1), NO_ACTION);
 
         // Peer 2 has only piece #0
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
 
         // Peer #1 downloads all blocks
         for block in sent(picker.peer_unchoked(addr1)) {
@@ -655,7 +649,7 @@ mod tests {
         let addr = "127.0.0.1:6881".parse().unwrap();
 
         // Peer gets a block assigned
-        assert_eq!(picker.peer_has_piece(addr, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr, 0), EXPRESS_INTEREST);
         let blocks = sent(picker.peer_unchoked(addr));
         assert_eq!(blocks.len(), 1);
 
@@ -664,7 +658,7 @@ mod tests {
 
         // New peer should get the same block
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr2)), blocks);
     }
 
@@ -678,11 +672,11 @@ mod tests {
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
 
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
         let blocks1 = sent(picker.peer_unchoked(addr1));
         assert_eq!(blocks1.len(), 2);
 
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
         let blocks2 = sent(picker.peer_unchoked(addr2));
         assert_eq!(blocks2.len(), 2);
 
@@ -701,7 +695,7 @@ mod tests {
         let block2 = Block::new(0, 8, 8);
 
         // Peer 1 downloads the first block of piece #0, making it active
-        assert_eq!(picker.peer_has_piece(addr1, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
         assert_eq!(sent(picker.peer_unchoked(addr1)), vec![block1]);
         assert_eq!(sent(picker.block_downloaded(&addr1, &block1)), vec![block2]);
 
@@ -710,7 +704,7 @@ mod tests {
 
         // A new peer announces piece #0. It should continue the active piece
         // rather than restart it from scratch.
-        assert_eq!(picker.peer_has_piece(addr2, 0), PickResult::ExpressInterest);
+        assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
         assert!(!picker.strategy.is_available(0));
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block2]);
     }
@@ -775,7 +769,7 @@ mod tests {
 
         assert_eq!(
             picker.peer_has_piece(peer(1), 5),
-            PickResult::RequestBlocks(requests(peer(1), &[Block::new(5, 0, 6757)]))
+            only_requests(requests(peer(1), &[Block::new(5, 0, 6757)]))
         );
         assert!(picker.in_end_game());
     }
@@ -884,10 +878,7 @@ mod tests {
         picker.piece_failed(0);
         assert!(picker.in_end_game());
 
-        assert_eq!(
-            picker.peer_has_piece(peer(2), 0),
-            PickResult::ExpressInterest
-        );
+        assert_eq!(picker.peer_has_piece(peer(2), 0), EXPRESS_INTEREST);
         assert_eq!(
             sent(picker.peer_unchoked(peer(2))),
             vec![Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
@@ -954,6 +945,40 @@ mod tests {
     /// The blocks to request, in order, whichever peer they go to
     fn sent(requests: Requests) -> Vec<Block> {
         requests.send.into_iter().map(|(_, block)| block).collect()
+    }
+
+    /// A peer announced a piece we have, or a later one while it is choking us
+    const NO_ACTION: HavePiece = HavePiece {
+        express_interest: false,
+        requests: Requests {
+            send: Vec::new(),
+            cancel: Vec::new(),
+        },
+    };
+
+    /// A peer that is choking us announced the first piece we want from it
+    const EXPRESS_INTEREST: HavePiece = HavePiece {
+        express_interest: true,
+        requests: Requests {
+            send: Vec::new(),
+            cancel: Vec::new(),
+        },
+    };
+
+    /// An unchoked peer announced the first piece we want from it
+    fn interest_and_requests(requests: Requests) -> HavePiece {
+        HavePiece {
+            express_interest: true,
+            requests,
+        }
+    }
+
+    /// An unchoked peer we are already interested in announced a piece we want
+    fn only_requests(requests: Requests) -> HavePiece {
+        HavePiece {
+            express_interest: false,
+            requests,
+        }
     }
 
     /// Requests for `blocks`, all from `addr`

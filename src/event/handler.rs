@@ -15,7 +15,7 @@ use crate::event::watchdog::Watchdog;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
 use crate::peer::stats::{PeerTraffic, TorrentStats};
-use crate::picker::{PickResult, PiecePicker, Requests};
+use crate::picker::{PiecePicker, Requests};
 
 /// Handles events from peers and maintains the state of the download.
 ///
@@ -262,16 +262,13 @@ impl EventHandler {
     }
 
     fn have(&mut self, addr: SocketAddr, piece: usize, now: Instant) -> Vec<Command> {
-        match self.picker.peer_has_piece(addr, piece) {
-            PickResult::NoAction => Vec::new(),
-            PickResult::ExpressInterest => vec![Command::Send(addr, Message::Interested)],
-            PickResult::ExpressInterestAndRequest(requests) => {
-                let mut commands = vec![Command::Send(addr, Message::Interested)];
-                self.apply(requests, now, &mut commands);
-                commands
-            }
-            PickResult::RequestBlocks(requests) => self.requested(requests, now),
+        let have = self.picker.peer_has_piece(addr, piece);
+        let mut commands = Vec::new();
+        if have.express_interest {
+            commands.push(Command::Send(addr, Message::Interested));
         }
+        self.apply(have.requests, now, &mut commands);
+        commands
     }
 
     fn handle_message(&mut self, addr: SocketAddr, message: Message, now: Instant) -> Vec<Command> {
