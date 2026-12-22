@@ -200,7 +200,7 @@ mod tests {
             let mut buf = [0; 4096];
             while offset < piece_end {
                 let len = file.read(&mut buf).await?;
-                piece_hasher.write_all(&buf[0..len])?;
+                piece_hasher.update(&buf[0..len]);
                 file_hasher.write_all(&buf[0..len])?;
                 offset += len;
             }

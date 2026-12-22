@@ -48,9 +48,10 @@ impl std::fmt::Debug for Sha1 {
 
 impl From<&Value> for Sha1 {
     fn from(value: &Value) -> Self {
-        let mut hasher = sha1::Sha1::new();
-        value.encode(&mut hasher).expect("hashing shouldn't fail");
-        let sha1 = hasher.finalize();
-        Sha1(sha1.into())
+        let mut encoded = Vec::new();
+        value
+            .encode(&mut encoded)
+            .expect("encoding to memory can't fail");
+        Sha1(sha1::Sha1::digest(&encoded).into())
     }
 }

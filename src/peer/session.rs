@@ -23,6 +23,10 @@ use crate::message::{Block, Handshake, Message, MessageCodec};
 use crate::peer::stats::PeerTraffic;
 use crate::storage::FileReader;
 
+/// Room for several blocks, so one read from the socket takes many at once
+/// rather than a block in several reads
+const READ_BUFFER_SIZE: usize = 256 * 1024;
+
 /// Handle to the task that owns one peer, from connecting and the handshake
 /// until it reports `Event::Disconnected`.
 pub struct PeerSession {
@@ -194,7 +198,7 @@ async fn run<C: PeerConnector>(
     )
     .await
     .map_err(|_| anyhow!("no handshake within {:?}", config.connect_timeout))??;
-    let mut messages = Framed::new(socket, MessageCodec::new(max_size));
+    let mut messages = Framed::with_capacity(socket, MessageCodec::new(max_size), READ_BUFFER_SIZE);
     let mut update_stats = tokio::time::interval(config.update_stats_interval);
     // Bytes transferred since the last stats report
     let mut uploaded = 0;
