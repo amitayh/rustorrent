@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use log::warn;
 use tokio::sync::mpsc::Sender;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::TorrentContext;
@@ -81,12 +80,8 @@ impl<C: PeerConnector> PeerSessions<C> {
     }
 
     pub async fn join(mut self) {
-        let mut join_set = JoinSet::new();
         for (_, peer) in self.peers.drain() {
-            join_set.spawn(async move { peer.join().await });
-        }
-        while let Some(result) = join_set.join_next().await {
-            if let Err(err) = result {
+            if let Err(err) = peer.join().await {
                 warn!("error encountered while shutting down: {:?}", err);
             }
         }
