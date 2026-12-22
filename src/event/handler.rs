@@ -311,6 +311,11 @@ impl EventHandler {
                     warn!("{} requested block which is not available", addr);
                     return Vec::new();
                 }
+                let piece_size = self.context.metainfo.info.piece_size(block.piece);
+                if !is_valid_request(&block, piece_size) {
+                    warn!("{} sent an invalid request: {:?}", addr, block);
+                    return Vec::new();
+                }
                 self.stats.uploaded += block.length;
                 vec![Command::Upload(addr, block)]
             }
@@ -342,6 +347,19 @@ impl EventHandler {
             }
         }
     }
+}
+
+/// The longest block a peer may request. Clients normally ask for 16 KiB.
+const MAX_REQUEST_LENGTH: usize = 128 * 1024;
+
+/// Whether a requested block is of a sensible length and within its piece. The
+/// numbers come from the peer, and we allocate `length` bytes to serve it.
+fn is_valid_request(block: &Block, piece_size: usize) -> bool {
+    (1..=MAX_REQUEST_LENGTH).contains(&block.length)
+        && block
+            .offset
+            .checked_add(block.length)
+            .is_some_and(|end| end <= piece_size)
 }
 
 /// A peer connection, as the handler sees it.
@@ -598,6 +616,48 @@ mod tests {
         let commands = handler.handle(Event::PieceVerificationFailed(last));
 
         assert_eq!(requested_blocks(commands), requested);
+    }
+
+    #[test]
+    fn only_requests_within_a_piece_and_of_sensible_length_are_valid() {
+        let piece_size = 2 * MAX_REQUEST_LENGTH;
+        let valid = |offset, length| is_valid_request(&Block::new(0, offset, length), piece_size);
+
+        assert!(valid(0, 16384));
+        assert!(valid(piece_size - 16384, 16384));
+        assert!(valid(0, MAX_REQUEST_LENGTH));
+
+        assert!(!valid(0, 0));
+        assert!(!valid(0, MAX_REQUEST_LENGTH + 1));
+        assert!(!valid(piece_size - 16384, 16385));
+        assert!(!valid(usize::MAX, 1));
+    }
+
+    #[test]
+    fn invalid_request_from_an_unchoked_peer_is_not_uploaded() {
+        let context = Arc::new(create_context());
+        let mut handler = EventHandler::new(context, BitSet::from_iter([0]));
+        let peer = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(peer));
+        handler.handle(Event::MessageReceived(peer, Message::Interested));
+        assert!(
+            handler
+                .handle(Event::ChokeTicked)
+                .contains(&Command::Send(peer, Message::Unchoke))
+        );
+
+        let oversized = Block::new(0, 0, u32::MAX as usize);
+        assert_eq!(
+            handler.handle(Event::MessageReceived(peer, Message::Request(oversized))),
+            vec![]
+        );
+        assert_eq!(reported_stats(&mut handler).uploaded, 0);
+
+        let block = Block::new(0, 0, 16384);
+        assert_eq!(
+            handler.handle(Event::MessageReceived(peer, Message::Request(block))),
+            vec![Command::Upload(peer, block)]
+        );
     }
 
     fn requested_blocks(commands: Vec<Command>) -> Vec<Block> {
