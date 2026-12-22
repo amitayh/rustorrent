@@ -2,35 +2,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bencoding::Value;
-use client::{Client, Config, Notification, TorrentContext};
 use log::{info, warn};
-use tokio::{fs::File, net::TcpListener};
+use rustorrent::{
+    Client, Config, Metainfo, Notification, TcpConnector, TcpListenerAdapter, TorrentContext,
+};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-
-use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
-
-use crate::core::AsyncDecoder;
-use crate::metainfo::Metainfo;
-
-mod announcer;
-mod bencoding;
-mod client;
-mod command;
-mod core;
-mod dht;
-mod event;
-mod message;
-mod metainfo;
-mod peer;
-mod picker;
-mod storage;
-
-async fn load_metainfo(path: &str) -> anyhow::Result<Metainfo> {
-    let mut file = File::open(path).await?;
-    let value = Value::decode(&mut file).await?;
-    Metainfo::try_from(value)
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).expect("file must be provided");
 
     // Parse .torrent file
-    let metainfo = load_metainfo(&path).await?;
+    let metainfo = Metainfo::from_file(&path).await?;
     let context = Arc::new(TorrentContext {
         metainfo,
         config: Config::new("/tmp/foo".into()),

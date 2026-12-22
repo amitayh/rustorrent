@@ -28,6 +28,14 @@ impl Info {
         self.piece_size * piece
     }
 
+    /// The torrent's name: the file name, or the directory name for many files.
+    pub fn name(&self) -> &str {
+        match &self.file_layout {
+            FileLayout::SingleFile { name, .. } => name,
+            FileLayout::MultiFile { directory_name, .. } => directory_name,
+        }
+    }
+
     pub fn total_size(&self) -> usize {
         match &self.file_layout {
             FileLayout::SingleFile { size, .. } => *size,

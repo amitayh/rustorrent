@@ -8,6 +8,7 @@ pub use file_layout::*;
 pub use info::*;
 
 use crate::bencoding::Value;
+use crate::core::AsyncDecoder;
 
 /// A parsed `.torrent` file (BEP 3 calls it the metainfo file).
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +25,15 @@ impl TryFrom<Value> for Metainfo {
         let announce = Url::parse(&announce)?;
         let info = value.remove_entry("info")?.try_into()?;
         Ok(Metainfo { announce, info })
+    }
+}
+
+impl Metainfo {
+    /// Reads and parses a `.torrent` file.
+    pub async fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let mut file = tokio::fs::File::open(path).await?;
+        let value = Value::decode(&mut file).await?;
+        Metainfo::try_from(value)
     }
 }
 
