@@ -83,7 +83,7 @@ The client follows an **event-driven architecture** where all operations flow th
 - **Purpose**: Picks which pieces to download and hands out their blocks to peers
 - **Ownership**: The picker owns what is in flight (`ActivePieces`, and each peer's assigned blocks); the strategy owns the pieces not started yet
 - **Strategy** (`picker/strategy/`): A `PickStrategy` tracks the pieces not started yet (announced, lost, failed) and chooses which to start and which blocks to request; the picker records them as requests. `Strategy` is an enum of the two:
-  - **RarestFirst**: Owns the orphan set and the rarity queue (`AvailablePieces`). Hands out blocks nobody is asked for, from active pieces first, then from the rarest piece the peer has
+  - **RarestFirst**: Owns the orphan set and the pieces some peer has (`AvailablePieces`). Hands out blocks nobody is asked for, from active pieces first, then from the rarest piece the peer has
   - **EndGame**: Every missing piece is active, so it owns no pieces: a failed piece is started again at once. Hands out blocks nobody is asked for, then copies of blocks in flight at other peers (fewest requesters first, capped by `end_game_max_requesters`)
   - The picker switches to end game, one way, once every missing piece is started and every active piece has all its blocks requested
 - **Components**:

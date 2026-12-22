@@ -68,7 +68,7 @@ impl Strategy {
     }
 
     /// Switch to end game, for the rest of the download. Every piece we still
-    /// need is started by now, so the rarest-first queue is empty and dropped.
+    /// need is started by now, so rarest first owns none and is dropped.
     pub fn enter_end_game(&mut self, max_requesters: usize) {
         let Strategy::RarestFirst(rarest_first) = self else {
             panic!("already in end game");

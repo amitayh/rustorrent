@@ -48,13 +48,10 @@ impl RarestFirst {
 
 impl PickStrategy for RarestFirst {
     fn peer_has_piece(&mut self, piece: usize, addr: SocketAddr) -> bool {
-        if self.orphan.remove(piece) {
-            self.available.insert(AvailablePiece::new(piece, addr));
-        } else if self.available.contains(piece) {
-            self.available.peer_has_piece(piece, addr);
-        } else {
-            return false;
+        if !self.orphan.remove(piece) && !self.available.contains(piece) {
+            return false; // We don't need it: already started or downloaded
         }
+        self.available.peer_has_piece(piece, addr);
         true
     }
 

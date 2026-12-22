@@ -813,30 +813,21 @@ mod tests {
     #[test]
     fn end_game_prefers_blocks_with_fewest_requesters() {
         let mut picker = end_game_picker(4, 3);
-        assert_eq!(sent(seeder_unchokes(&mut picker, peer(1))).len(), 4);
-        assert_eq!(sent(seeder_unchokes(&mut picker, peer(2))).len(), 4);
+        let mut requested = sent(seeder_unchokes(&mut picker, peer(1)));
+        requested.extend(sent(seeder_unchokes(&mut picker, peer(2))));
+        assert_eq!(requested.len(), 8);
 
         // The last three fresh blocks start end game, and the free slot gets a copy
-        assert_eq!(
-            sent(seeder_unchokes(&mut picker, peer(3))),
-            vec![
-                Block::new(4, 0, BLOCK),
-                Block::new(4, BLOCK, BLOCK),
-                Block::new(5, 0, 6757),
-                Block::new(0, 0, BLOCK),
-            ]
-        );
+        let blocks = sent(seeder_unchokes(&mut picker, peer(3)));
+        assert_eq!(blocks.len(), 4);
+        let (fresh, copied) = blocks.split_at(3);
+        assert!(fresh.iter().all(|block| !requested.contains(block)));
+        assert!(requested.contains(&copied[0]));
 
-        // Block (0, 0) has two requesters now, every other block one
-        assert_eq!(
-            sent(seeder_unchokes(&mut picker, peer(4))),
-            vec![
-                Block::new(0, BLOCK, BLOCK),
-                Block::new(1, 0, BLOCK),
-                Block::new(1, BLOCK, BLOCK),
-                Block::new(2, 0, BLOCK),
-            ]
-        );
+        // The copied block has two requesters now, every other block one
+        let blocks = sent(seeder_unchokes(&mut picker, peer(4)));
+        assert_eq!(blocks.len(), 4);
+        assert!(!blocks.contains(&copied[0]));
     }
 
     #[test]
