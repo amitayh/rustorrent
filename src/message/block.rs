@@ -15,11 +15,21 @@ impl Block {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 pub struct BlockData {
     pub piece: usize,
     pub offset: usize,
     pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for BlockData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockData")
+            .field("piece", &self.piece)
+            .field("offset", &self.offset)
+            .field("data", &format_args!("<{} bytes>", self.data.len()))
+            .finish()
+    }
 }
 
 impl From<&BlockData> for Block {

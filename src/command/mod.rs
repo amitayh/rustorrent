@@ -1,6 +1,5 @@
 mod executor;
 
-use std::fmt::Formatter;
 use std::net::SocketAddr;
 
 use crate::message::{Block, BlockData, Message};
@@ -9,6 +8,7 @@ use crate::peer::transport::BoxedStream;
 
 pub use executor::*;
 
+#[derive(Debug)]
 pub enum Command {
     EstablishConnection(SocketAddr, Option<BoxedStream>),
     Send(SocketAddr, Message),
@@ -25,36 +25,7 @@ pub enum Command {
     Shutdown,
 }
 
-impl std::fmt::Debug for Command {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EstablishConnection(addr, socket) => {
-                let socket_str = if socket.is_some() {
-                    "Some(<stream>)"
-                } else {
-                    "None"
-                };
-                write!(f, "EstablishConnection({:?}, {})", addr, socket_str)
-            }
-            Self::Send(addr, message) => write!(f, "Send({:?}, {:?})", addr, message),
-            Self::Broadcast(message) => write!(f, "Broadcast({:?})", message),
-            Self::Upload(addr, block) => write!(f, "Upload({:?}, {:?})", addr, block),
-            Self::IntegrateBlock(block) => write!(
-                f,
-                "IntegrateBlock {{ piece: {}, offset: {}, data: <{} bytes> }}",
-                block.piece,
-                block.offset,
-                block.data.len()
-            ),
-            Self::Disconnect(addr) => write!(f, "Disconnect({:?})", addr),
-            Self::RemovePeer(addr) => write!(f, "RemovePeer({:?})", addr),
-            Self::UpdateStats(stats) => write!(f, "UpdateStats({:?})", stats),
-            Self::DownloadComplete => write!(f, "DownloadComplete"),
-            Self::Shutdown => write!(f, "Shutdown"),
-        }
-    }
-}
-
+#[cfg(test)]
 impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -79,4 +50,5 @@ impl PartialEq for Command {
     }
 }
 
+#[cfg(test)]
 impl Eq for Command {}

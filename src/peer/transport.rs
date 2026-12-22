@@ -4,8 +4,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 /// A bidirectional byte stream to a peer. Blanket impl: any AsyncRead+AsyncWrite
 /// stream (TcpStream, DuplexStream, ...) is a PeerStream automatically.
-pub trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> PeerStream for T {}
+pub trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug> PeerStream for T {}
 
 pub type BoxedStream = Box<dyn PeerStream>;
 

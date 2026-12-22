@@ -201,15 +201,7 @@ impl std::fmt::Debug for Message {
             Message::Have(piece) => write!(f, "Have {{ piece: {} }}", piece),
             Message::Bitfield(bitset) => write!(f, "Bitfield(<{} pieces>)", bitset.len()),
             Message::Request(block) => write!(f, "Request({:?})", block),
-            Message::Piece(block) => {
-                write!(
-                    f,
-                    "Piece {{ piece: {}, offset: {}, data: <{} bytes> }}",
-                    block.piece,
-                    block.offset,
-                    block.data.len()
-                )
-            }
+            Message::Piece(block) => write!(f, "Piece({:?})", block),
             Message::Cancel(block) => write!(f, "Cancel({:?})", block),
             Message::Port(port) => write!(f, "Port({})", port),
         }
