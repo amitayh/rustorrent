@@ -336,13 +336,11 @@ impl EventHandler {
                 commands
             }
 
+            // The peer's session drops the upload itself, if it is not sent yet
+            Message::Cancel(_) => Vec::new(),
+
             Message::Port(port) => {
                 info!("peer {} advertised DHT port {}", addr, port);
-                Vec::new()
-            }
-
-            _ => {
-                warn!("unhandled message: {:?}", message);
                 Vec::new()
             }
         }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -18,13 +19,14 @@ use tokio_util::sync::CancellationToken;
 use crate::client::TorrentContext;
 use crate::core::{AsyncDecoder, AsyncEncoder, TransferRate, TransportMessage};
 use crate::event::Event;
-use crate::message::{Handshake, Message, MessageCodec};
+use crate::message::{Block, Handshake, Message, MessageCodec};
 use crate::peer::stats::PeerTraffic;
+use crate::storage::FileReader;
 
 /// Handle to the task that owns one peer, from connecting and the handshake
 /// until it reports `Event::Disconnected`.
 pub struct PeerSession {
-    pub tx: Sender<Message>,
+    tx: Sender<Message>,
     cancellation_token: CancellationToken,
     join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
     addr: SocketAddr,
@@ -93,6 +95,23 @@ impl PeerSession {
         }
     }
 
+    /// Upload `block`, which the peer requested, unless the peer cancels the
+    /// request or we choke it before the block is read from disk and sent.
+    pub fn upload(&self, block: Block, reader: Arc<FileReader>) {
+        if self.cancellation_token.is_cancelled() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let addr = self.addr;
+        tokio::spawn(async move {
+            match reader.read(block).await {
+                // A closed channel means the session is gone: nobody to upload to
+                Ok(data) => _ = tx.send(Message::Piece(data)).await,
+                Err(err) => warn!("[{}] failed uploading {:?}: {}", addr, block, err),
+            }
+        });
+    }
+
     /// Ask the session to close. The task stops whatever it is doing and
     /// sends `Event::Disconnected` as its last event.
     pub fn close(&self) {
@@ -102,6 +121,54 @@ impl PeerSession {
     pub async fn join(self) -> anyhow::Result<()> {
         self.join_handle.await??;
         Ok(())
+    }
+}
+
+/// The blocks the peer asked us for and still waits for. A request opens with
+/// the peer's `Request`, if we are not choking it, and closes with its
+/// `Cancel`, with our `Choke` (which discards every request) or when the block
+/// goes out. The session sees all of these in the order they cross the wire,
+/// so a `Piece` is sent only if its request is still open.
+struct OpenRequests {
+    /// Whether we are choking the peer. Every connection starts out choked.
+    choking: bool,
+    blocks: HashSet<Block>,
+}
+
+impl OpenRequests {
+    fn new() -> Self {
+        Self {
+            choking: true,
+            blocks: HashSet::new(),
+        }
+    }
+
+    /// The peer sent `message`.
+    fn received(&mut self, message: &Message) {
+        match message {
+            Message::Request(block) if !self.choking => {
+                self.blocks.insert(*block);
+            }
+            Message::Cancel(block) => {
+                self.blocks.remove(block);
+            }
+            _ => (),
+        }
+    }
+
+    /// We are about to send `message`. Returns false if it is not to be sent:
+    /// a `Piece` whose request is no longer open.
+    fn sending(&mut self, message: &Message) -> bool {
+        match message {
+            Message::Choke => {
+                self.choking = true;
+                self.blocks.clear();
+            }
+            Message::Unchoke => self.choking = false,
+            Message::Piece(data) => return self.blocks.remove(&Block::from(data)),
+            _ => (),
+        }
+        true
     }
 }
 
@@ -135,10 +202,15 @@ async fn run<C: PeerConnector>(
     let mut uploaded = 0;
     let mut downloaded = 0;
     let mut last_report = Instant::now();
+    let mut requests = OpenRequests::new();
 
     loop {
         tokio::select! {
             Some(message) = rx.recv() => {
+                if !requests.sending(&message) {
+                    debug!("[{}] not sending {:?}: no longer requested", &addr, &message);
+                    continue;
+                }
                 debug!("[{}] > sending {:?}", &addr, &message);
                 uploaded += message.transport_bytes();
                 messages.send(message).await?;
@@ -151,6 +223,7 @@ async fn run<C: PeerConnector>(
                 Some(Ok(message)) => {
                     debug!("[{}] < got {:?}", &addr, message);
                     downloaded += message.transport_bytes();
+                    requests.received(&message);
                     let event = Event::MessageReceived(addr, message);
                     events_tx.send(event).await?;
                 }
@@ -327,6 +400,126 @@ mod tests {
         disconnected(&mut events).await;
     }
 
+    type Peer = Framed<DuplexStream, MessageCodec>;
+
+    /// A session past the handshake, and the peer's end of the connection
+    async fn connected() -> (PeerSession, Receiver<Event>, Peer) {
+        connected_with_buffer(64 * 1024).await
+    }
+
+    async fn connected_with_buffer(buffer: usize) -> (PeerSession, Receiver<Event>, Peer) {
+        let (ours, mut theirs) = tokio::io::duplex(buffer);
+        let (session, events, context) = spawn(ours, CancellationToken::new());
+        handshake(&mut theirs, &context).await;
+        (
+            session,
+            events,
+            Framed::new(theirs, MessageCodec::new(64 * 1024)),
+        )
+    }
+
+    /// The next message the peer gets from us
+    async fn next_message(peer: &mut Peer) -> Message {
+        timeout(Duration::from_secs(2), peer.next())
+            .await
+            .expect("no message from the session")
+            .expect("connection closed")
+            .unwrap()
+    }
+
+    /// The peer sends `message`; returns once the session has handled it
+    async fn peer_sends(peer: &mut Peer, events: &mut Receiver<Event>, message: Message) {
+        peer.send(message.clone()).await.unwrap();
+        let wait = async {
+            loop {
+                match events.recv().await {
+                    Some(Event::MessageReceived(_, got)) if got == message => return,
+                    Some(_) => continue,
+                    None => panic!("session ended"),
+                }
+            }
+        };
+        timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("session did not receive the message");
+    }
+
+    /// The peer is unchoked and has requested `block`
+    async fn requested(block: Block) -> (PeerSession, Receiver<Event>, Peer) {
+        requested_with_buffer(64 * 1024, block).await
+    }
+
+    async fn requested_with_buffer(
+        buffer: usize,
+        block: Block,
+    ) -> (PeerSession, Receiver<Event>, Peer) {
+        let (session, mut events, mut peer) = connected_with_buffer(buffer).await;
+        session.send(Message::Unchoke);
+        assert_eq!(next_message(&mut peer).await, Message::Unchoke);
+        peer_sends(&mut peer, &mut events, Message::Request(block)).await;
+        (session, events, peer)
+    }
+
+    /// What the reader would produce for `block`
+    fn read(block: Block) -> Message {
+        Message::Piece(BlockData {
+            piece: block.piece,
+            offset: block.offset,
+            data: vec![7; block.length],
+        })
+    }
+
+    #[tokio::test]
+    async fn requested_block_is_uploaded() {
+        let block = Block::new(0, 0, 8);
+        let (session, _events, mut peer) = requested(block).await;
+
+        session.send(read(block));
+
+        let Message::Piece(data) = next_message(&mut peer).await else {
+            panic!("expected a piece");
+        };
+        assert_eq!(Block::from(&data), block);
+    }
+
+    #[tokio::test]
+    async fn block_cancelled_by_the_peer_is_not_uploaded() {
+        let block = Block::new(0, 0, 8);
+        let (session, mut events, mut peer) = requested(block).await;
+
+        peer_sends(&mut peer, &mut events, Message::Cancel(block)).await;
+        session.send(read(block));
+        session.send(Message::Have(0));
+
+        assert_eq!(next_message(&mut peer).await, Message::Have(0));
+    }
+
+    #[tokio::test]
+    async fn choking_the_peer_drops_its_requests() {
+        let block = Block::new(0, 0, 8);
+        let (session, _events, mut peer) = requested(block).await;
+
+        session.send(Message::Choke);
+        session.send(read(block));
+        session.send(Message::Have(0));
+
+        assert_eq!(next_message(&mut peer).await, Message::Choke);
+        assert_eq!(next_message(&mut peer).await, Message::Have(0));
+    }
+
+    #[tokio::test]
+    async fn request_while_choked_is_not_uploaded() {
+        let block = Block::new(0, 0, 8);
+        let (session, mut events, mut peer) = connected().await;
+
+        // A session starts out choking the peer
+        peer_sends(&mut peer, &mut events, Message::Request(block)).await;
+        session.send(read(block));
+        session.send(Message::Have(0));
+
+        assert_eq!(next_message(&mut peer).await, Message::Have(0));
+    }
+
     /// Wait for the session's `Disconnected`, skipping its stats reports
     async fn disconnected(events: &mut Receiver<Event>) {
         let wait = async {
@@ -374,25 +567,13 @@ mod tests {
 
     #[tokio::test]
     async fn closing_while_blocked_on_a_write_reports_disconnected() {
-        let (ours, mut theirs) = tokio::io::duplex(64);
-        let token = CancellationToken::new();
-        let (session, mut events, context) = spawn(ours, token.clone());
-        let handshake = Handshake::new(
-            context.metainfo.info.info_hash.clone(),
-            context.config.client_id.clone(),
-        );
-        handshake.encode(&mut theirs).await.unwrap();
-        Handshake::decode(&mut theirs).await.unwrap();
+        let block = Block::new(0, 0, 16384);
+        let (session, mut events, _peer) = requested_with_buffer(64, block).await;
 
         // The peer stops reading, so writing a 16 KiB block blocks
-        let block = BlockData {
-            piece: 0,
-            offset: 0,
-            data: vec![0; 16384],
-        };
-        session.tx.send(Message::Piece(block)).await.unwrap();
+        session.send(read(block));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        token.cancel();
+        session.close();
 
         disconnected(&mut events).await;
     }

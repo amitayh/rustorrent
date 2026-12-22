@@ -9,9 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::TorrentContext;
 use crate::event::Event;
-use crate::message::Message;
+use crate::message::{Block, Message};
 use crate::peer::session::PeerSession;
 use crate::peer::transport::{BoxedStream, PeerConnector};
+use crate::storage::FileReader;
 
 /// The sessions of all peers we are connected to, by address.
 pub struct PeerSessions<C> {
@@ -65,8 +66,8 @@ impl<C: PeerConnector> PeerSessions<C> {
         self.peers.remove(addr).expect("invalid peer");
     }
 
-    pub fn peer_tx(&self, addr: &SocketAddr) -> Sender<Message> {
-        self.peer(addr).tx.clone()
+    pub fn upload(&self, addr: &SocketAddr, block: Block, reader: Arc<FileReader>) {
+        self.peer(addr).upload(block, reader);
     }
 
     pub fn send(&self, addr: &SocketAddr, message: Message) {

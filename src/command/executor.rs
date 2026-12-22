@@ -95,13 +95,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
             Command::RemovePeer(addr) => self.sessions.remove(&addr),
 
             Command::Upload(addr, block) => {
-                let reader = Arc::clone(&self.reader);
-                let tx = self.sessions.peer_tx(&addr);
-                tokio::spawn(async move {
-                    if let Err(err) = reader.read(block, tx).await {
-                        warn!("[{}] failed uploading {:?}: {}", addr, block, err);
-                    }
-                });
+                self.sessions.upload(&addr, block, Arc::clone(&self.reader))
             }
 
             Command::IntegrateBlock(block_data) => self.writer.write(block_data),

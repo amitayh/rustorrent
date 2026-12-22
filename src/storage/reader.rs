@@ -3,9 +3,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use tokio::sync::mpsc::Sender;
-
-use crate::message::{Block, BlockData, Message};
+use crate::message::{Block, BlockData};
 
 /// Reads blocks from the shared download file to upload them to peers.
 pub struct FileReader {
@@ -18,7 +16,7 @@ impl FileReader {
         Self { file, piece_size }
     }
 
-    pub async fn read(&self, block: Block, tx: Sender<Message>) -> anyhow::Result<()> {
+    pub async fn read(&self, block: Block) -> anyhow::Result<BlockData> {
         let global_offset = ((block.piece * self.piece_size) + block.offset) as u64;
         let file = Arc::clone(&self.file);
         let data = tokio::task::spawn_blocking(move || {
@@ -26,21 +24,17 @@ impl FileReader {
             file.read_exact_at(&mut data, global_offset).map(|_| data)
         })
         .await??;
-        let message = Message::Piece(BlockData {
+        Ok(BlockData {
             piece: block.piece,
             offset: block.offset,
             data,
-        });
-        tx.send(message).await?;
-        Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-
-    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -54,19 +48,17 @@ mod tests {
             .unwrap();
         let file = Arc::new(File::open(&path).unwrap());
         let reader = FileReader::new(file, 16);
-        let (tx, mut rx) = mpsc::channel(1);
 
-        let result = reader.read(Block::new(2, 4, 8), tx).await;
+        let result = reader.read(Block::new(2, 4, 8)).await;
         let _ = std::fs::remove_file(&path);
 
-        result.unwrap();
         assert_eq!(
-            rx.recv().await,
-            Some(Message::Piece(BlockData {
+            result.unwrap(),
+            BlockData {
                 piece: 2,
                 offset: 4,
                 data: contents[36..44].to_vec(),
-            }))
+            }
         );
     }
 }

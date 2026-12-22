@@ -98,6 +98,7 @@ The client follows an **event-driven architecture** where all operations flow th
   - Starts sessions, closes them, and routes messages to them
 - **PeerSession** (`peer/session.rs`): Handle to the task that owns one peer
   - Connects, does the handshake, then reads and writes messages and reports traffic
+  - Keeps the peer's open requests (`OpenRequests`): a block read from disk is sent only if the peer has not cancelled it and we have not choked the peer since
   - Closing cancels its token; the task always reports `Disconnected` as its last event, even after a panic
 - **Transport** (`peer/transport.rs`): `PeerStream`, `PeerConnector` and `PeerListener` abstract TCP for tests
 - **Choker** (`peer/choke.rs`): Implements BitTorrent choking/unchoking algorithm
