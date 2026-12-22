@@ -168,12 +168,19 @@ impl PiecePicker {
         not_interested
     }
 
-    pub fn piece_failed(&mut self, piece: usize) {
+    /// A piece did not match its hash. Its blocks are handed out right away: if
+    /// it was the last one missing, no other event would get peers to work on it.
+    pub fn piece_failed(&mut self, piece: usize) -> Requests {
         // Downloaded again from scratch, as if it was never started
         let piece = self.active.remove(piece);
         self.strategy
             .piece_failed(&mut self.active, piece.index, piece.peers_with_piece);
+        let mut requests = Requests::default();
+        for addr in self.unchoked_peers() {
+            self.assign(&addr, &mut requests);
+        }
         self.check_invariants();
+        requests
     }
 
     /// Whether we asked this peer for this block. A peer we never assigned any
@@ -216,17 +223,22 @@ impl PiecePicker {
         info!("entering end game: every missing block is requested");
         self.strategy
             .enter_end_game(self.context.config.end_game_max_requesters);
+        for addr in self.unchoked_peers() {
+            self.fill(&addr, requests);
+        }
+    }
+
+    /// The peers that are not choking us, in a fixed order, so the same events
+    /// always make the same requests.
+    fn unchoked_peers(&self) -> Vec<SocketAddr> {
         let mut unchoked: Vec<SocketAddr> = self
             .peers
             .iter()
             .filter(|(_, peer)| !peer.choking)
             .map(|(addr, _)| *addr)
             .collect();
-        // In a fixed order, so the same events always make the same requests
         unchoked.sort_unstable();
-        for addr in &unchoked {
-            self.fill(addr, requests);
-        }
+        unchoked
     }
 
     /// Fill the free request slots of `addr`, if it is not choking us.
@@ -849,22 +861,29 @@ mod tests {
     #[test]
     fn end_game_still_hands_out_blocks_nobody_is_asked_for_first() {
         let mut picker = end_game_picker(64, 2);
-        seeder_unchokes(&mut picker, peer(1));
-        for block in blocks_of(&picker, 0..1) {
-            picker.block_downloaded(&peer(1), &block);
+        // Only peer 3 has piece #4. It delivers the piece, then chokes us
+        for piece in [0, 1, 2, 3, 5] {
+            picker.peer_has_piece(peer(1), piece);
         }
-        picker.piece_failed(0);
+        picker.peer_unchoked(peer(1));
+        picker.peer_has_piece(peer(3), 4);
+        picker.peer_unchoked(peer(3));
+        assert!(picker.in_end_game());
+        for block in blocks_of(&picker, 4..5) {
+            picker.block_downloaded(&peer(3), &block);
+        }
+        picker.peer_choked(peer(3));
+        assert_eq!(picker.piece_failed(4), Requests::default());
 
         let blocks = sent(seeder_unchokes(&mut picker, peer(2)));
 
         assert_eq!(
             blocks[..2],
-            [Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
+            [Block::new(4, 0, BLOCK), Block::new(4, BLOCK, BLOCK)]
         );
-        assert_eq!(
-            blocks[2..].iter().copied().collect::<HashSet<_>>(),
-            blocks_of(&picker, 1..6)
-        );
+        let mut others = blocks_of(&picker, 0..4);
+        others.extend(blocks_of(&picker, 5..6));
+        assert_eq!(blocks[2..].iter().copied().collect::<HashSet<_>>(), others);
     }
 
     #[test]

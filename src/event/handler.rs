@@ -144,8 +144,8 @@ impl EventHandler {
             }
 
             Event::PieceVerificationFailed(piece) => {
-                self.picker.piece_failed(piece);
-                Vec::new()
+                let requests = self.picker.piece_failed(piece);
+                self.requested(requests, now)
             }
 
             Event::StorageFailed(piece, err) => {
@@ -567,6 +567,37 @@ mod tests {
         // Stats keep flowing while seeding
         let stats = reported_stats(&mut handler);
         assert!(stats.download_complete());
+    }
+
+    #[test]
+    fn last_missing_piece_is_requested_again_when_it_fails_verification() {
+        let mut handler = create_event_handler();
+        let info = &handler.context.metainfo.info;
+        let last = info.total_pieces() - 1;
+        let piece_size = info.piece_size(last);
+        handler = EventHandler::new(Arc::clone(&handler.context), BitSet::from_iter(0..last));
+        let seeder = "127.0.0.1:6881".parse().unwrap();
+        handler.handle(Event::ConnectionRequested(seeder));
+        handler.handle(Event::MessageReceived(seeder, Message::Have(last)));
+        let requested =
+            requested_blocks(handler.handle(Event::MessageReceived(seeder, Message::Unchoke)));
+        assert_eq!(
+            requested.iter().map(|b| b.length).sum::<usize>(),
+            piece_size
+        );
+        for block in &requested {
+            let data = BlockData {
+                piece: block.piece,
+                offset: block.offset,
+                data: vec![0; block.length],
+            };
+            handler.handle(Event::MessageReceived(seeder, Message::Piece(data)));
+        }
+
+        // Nothing is in flight, so no later event would request it
+        let commands = handler.handle(Event::PieceVerificationFailed(last));
+
+        assert_eq!(requested_blocks(commands), requested);
     }
 
     fn requested_blocks(commands: Vec<Command>) -> Vec<Block> {
