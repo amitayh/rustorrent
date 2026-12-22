@@ -3,6 +3,10 @@
 //! It knows only the library's public API: what the `.torrent` file says and
 //! the `TorrentStats` the client publishes.
 
+mod terminal;
+
+pub use terminal::Screen;
+
 use comfy_table::{CellAlignment, ContentArrangement, Table, presets};
 use rustorrent::{Metainfo, TorrentStats};
 use size::Size;
