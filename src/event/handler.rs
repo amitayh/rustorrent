@@ -7,14 +7,14 @@ use bit_set::BitSet;
 use log::{debug, error, info, warn};
 use tokio::time::Instant;
 
-use crate::client::TorrentContext;
+use crate::client::{TorrentContext, TorrentStats};
 use crate::command::Command;
 use crate::core::{RollingRate, TransferRate};
 use crate::event::Event;
 use crate::event::watchdog::Watchdog;
 use crate::message::{Block, Message};
 use crate::peer::choke::Choker;
-use crate::peer::stats::{PeerTraffic, TorrentStats};
+use crate::peer::stats::PeerTraffic;
 use crate::picker::{PiecePicker, Requests};
 
 /// Handles events from peers and maintains the state of the download.

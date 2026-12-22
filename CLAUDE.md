@@ -69,6 +69,7 @@ The client follows an **event-driven architecture** where all operations flow th
 - Coordinates between `EventHandler`, `CommandExecutor`, and `Timers`
 - Sends notifications (`Stats`, `DownloadComplete`, `ShuttingDown`) to the application
 - **TorrentContext** (`client/context.rs`): The fixed `Metainfo` and `Config` for the run, shared by every component through `Arc`
+- **TorrentStats** (`client/stats.rs`): Torrent-wide progress and rates, the payload of the `Stats` notification
 
 #### 2. **Event System** (`src/event/`)
 - **EventHandler** (`event/handler.rs`): A pure state machine that turns events into commands
@@ -105,7 +106,7 @@ The client follows an **event-driven architecture** where all operations flow th
   - Unchokes the 3 fastest interested peers every 10 seconds
   - Plus one optimistic unchoke of a random peer, rotated every few rounds
   - Tracks peer download rates for peer selection
-- **TorrentStats / PeerTraffic** (`peer/stats.rs`): Torrent-wide progress and rates, and one peer's traffic over one stats interval
+- **PeerTraffic** (`peer/stats.rs`): One peer's traffic over one stats interval
 
 #### 5. **Message Protocol** (`src/message/`)
 - **Codec**: Encodes/decodes BitTorrent protocol messages

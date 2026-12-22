@@ -2,8 +2,8 @@ mod executor;
 
 use std::net::SocketAddr;
 
+use crate::client::TorrentStats;
 use crate::message::{Block, BlockData, Message};
-use crate::peer::stats::TorrentStats;
 use crate::peer::transport::BoxedStream;
 
 pub use executor::*;

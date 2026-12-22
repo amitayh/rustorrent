@@ -1,4 +1,4 @@
-use crate::peer::stats::TorrentStats;
+use crate::client::TorrentStats;
 
 #[derive(Debug)]
 pub enum Notification {

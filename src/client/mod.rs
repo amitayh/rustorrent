@@ -1,11 +1,13 @@
 mod config;
 mod context;
 mod notification;
+mod stats;
 mod timers;
 
 pub use config::*;
 pub use context::*;
 pub use notification::*;
+pub use stats::*;
 use timers::Timers;
 
 use std::fs::{File, OpenOptions};
