@@ -96,7 +96,7 @@ impl PeerSession {
 
     /// Upload `block`, which the peer requested, unless the peer cancels the
     /// request or we choke it before the block is read from disk and sent.
-    pub fn upload(&self, block: Block, reader: Arc<FileReader>) {
+    pub fn upload(&self, block: Block, reader: FileReader) {
         if self.cancellation_token.is_cancelled() {
             return;
         }

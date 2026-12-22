@@ -22,8 +22,6 @@ use crate::storage::PieceWriter;
 pub struct CommandExecutor<C> {
     /// One session per connected peer
     sessions: PeerSessions<C>,
-    /// Reader for accessing downloaded file data
-    reader: Arc<FileReader>,
     /// Writer for saving downloaded pieces to disk
     writer: PieceWriter,
     /// Announces to the tracker for peer discovery and progress reporting
@@ -45,10 +43,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
         file: Arc<File>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let reader = Arc::new(FileReader::new(
-            Arc::clone(&file),
-            context.metainfo.info.piece_size,
-        ));
+        let reader = FileReader::new(Arc::clone(&file), context.metainfo.info.piece_size);
         let writer = PieceWriter::spawn(
             Arc::clone(&context),
             file,
@@ -69,11 +64,11 @@ impl<C: PeerConnector> CommandExecutor<C> {
             context,
             events,
             Arc::new(connector),
+            reader,
             cancellation_token.clone(),
         );
         Self {
             sessions,
-            reader,
             writer,
             announcer,
             dht,
@@ -94,9 +89,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
 
             Command::RemovePeer(addr) => self.sessions.remove(&addr),
 
-            Command::Upload(addr, block) => {
-                self.sessions.upload(&addr, block, Arc::clone(&self.reader))
-            }
+            Command::Upload(addr, block) => self.sessions.upload(&addr, block),
 
             Command::IntegrateBlock(block_data) => self.writer.write(block_data),
 

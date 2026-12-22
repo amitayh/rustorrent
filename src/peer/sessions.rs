@@ -19,6 +19,8 @@ pub struct PeerSessions<C> {
     context: Arc<TorrentContext>,
     events: Sender<Event>,
     connector: Arc<C>,
+    /// Reads the blocks peers request, to upload them
+    reader: FileReader,
     cancellation_token: CancellationToken,
 }
 
@@ -27,6 +29,7 @@ impl<C: PeerConnector> PeerSessions<C> {
         context: Arc<TorrentContext>,
         events: Sender<Event>,
         connector: Arc<C>,
+        reader: FileReader,
         cancellation_token: CancellationToken,
     ) -> Self {
         Self {
@@ -34,6 +37,7 @@ impl<C: PeerConnector> PeerSessions<C> {
             context,
             events,
             connector,
+            reader,
             cancellation_token,
         }
     }
@@ -65,8 +69,8 @@ impl<C: PeerConnector> PeerSessions<C> {
         self.peers.remove(addr).expect("invalid peer");
     }
 
-    pub fn upload(&self, addr: &SocketAddr, block: Block, reader: Arc<FileReader>) {
-        self.peer(addr).upload(block, reader);
+    pub fn upload(&self, addr: &SocketAddr, block: Block) {
+        self.peer(addr).upload(block, self.reader.clone());
     }
 
     pub fn send(&self, addr: &SocketAddr, message: Message) {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::message::{Block, BlockData};
 
 /// Reads blocks from the shared download file to upload them to peers.
+#[derive(Clone)]
 pub struct FileReader {
     file: Arc<File>,
     piece_size: usize,
