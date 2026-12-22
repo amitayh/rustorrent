@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,11 +11,27 @@ use rustorrent::{
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use crate::ui::{Screen, UiState};
+
 mod ui;
+
+/// Where logs go while the progress table is on the terminal.
+const LOG_FILE: &str = "rustorrent.log";
+
+/// Logs go to stderr, unless they would break the progress table.
+fn init_logging() -> io::Result<()> {
+    let mut builder = env_logger::Builder::from_default_env();
+    if io::stdout().is_terminal() {
+        let file = File::create(LOG_FILE)?;
+        builder.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    builder.init();
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::init();
+    init_logging()?;
 
     let path = std::env::args().nth(1).expect("file must be provided");
 
@@ -29,6 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("starting server...");
     let listener = TcpListener::bind(&address).await?;
     info!("listening on {}", &address);
+    let mut ui = UiState::new(&context.metainfo);
+    let mut screen = Screen::stdout()?;
+    screen.draw(&ui)?;
+
     let cancellation_token = CancellationToken::new();
     let mut client = Client::spawn(
         TcpListenerAdapter(listener),
@@ -46,19 +68,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             notification = client.notifications.recv() => match notification {
+                // Shown by the status column once every piece is complete
                 Some(Notification::DownloadComplete) => {
-                    println!("Download complete, seeding (ctrl-c to stop)");
-                },
+                    info!("download complete, seeding");
+                }
                 Some(Notification::Stats(stats)) => {
-                    println!(
-                        "Downloaded {}/{} pieces ({:.2}%) | Down: {} | Up: {} | Peers: {}",
-                        stats.completed_pieces,
-                        stats.total_pieces,
-                        stats.completed_percentage(),
-                        stats.download_rate,
-                        stats.upload_rate,
-                        stats.connected_peers
-                    );
+                    ui.update(stats);
+                    screen.draw(&ui)?;
                 }
                 // The client stopped by itself, e.g. after a storage failure
                 Some(Notification::ShuttingDown) | None => {
@@ -68,6 +84,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    ui.shut_down();
+    screen.draw(&ui)?;
 
     let result = tokio::time::timeout(Duration::from_secs(10), client.join()).await;
     if result.is_err() {

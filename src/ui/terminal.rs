@@ -31,7 +31,11 @@ impl Screen {
     pub fn draw(&mut self, state: &UiState) -> io::Result<()> {
         match self {
             Self::Terminal(screen) => {
-                let width = terminal::size().ok().map(|(columns, _)| columns);
+                // Some pseudo-terminals report zero columns: treat that as unknown
+                let width = terminal::size()
+                    .ok()
+                    .map(|(columns, _)| columns)
+                    .filter(|&columns| columns > 0);
                 screen.draw(&render(state, width))
             }
             Self::Plain(stdout) => writeln!(stdout, "{}", render_line(state)),
