@@ -180,11 +180,17 @@ pub mod tests {
             .with_optimistic_unchoking_cycle(2)
     }
 
-    // TODO: remove duplication
+    /// The test torrent with the default config
     pub fn create_context() -> TorrentContext {
-        let metainfo = test_metainfo();
-        let config = Config::new("/tmp".into());
-        TorrentContext { metainfo, config }
+        context_with(Config::new("/tmp".into()))
+    }
+
+    /// The test torrent with the given config
+    pub fn context_with(config: Config) -> TorrentContext {
+        TorrentContext {
+            metainfo: test_metainfo(),
+            config,
+        }
     }
 
     pub fn test_metainfo() -> Metainfo {

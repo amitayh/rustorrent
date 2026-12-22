@@ -99,17 +99,12 @@ impl PickStrategy for RarestFirst {
 mod tests {
     use std::sync::Arc;
 
-    use crate::client::TorrentContext;
-    use crate::client::tests::{test_config, test_metainfo};
+    use crate::client::tests::create_context;
 
     use super::*;
 
     fn active_pieces() -> ActivePieces {
-        let context = TorrentContext {
-            metainfo: test_metainfo(),
-            config: test_config("/tmp"),
-        };
-        ActivePieces::new(Arc::new(context))
+        ActivePieces::new(Arc::new(create_context()))
     }
 
     fn peer(i: u8) -> SocketAddr {

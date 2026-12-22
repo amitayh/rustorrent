@@ -211,16 +211,12 @@ impl ActivePiece {
 
 #[cfg(test)]
 mod tests {
-    use crate::client::tests::{test_config, test_metainfo};
+    use crate::client::tests::create_context;
 
     use super::*;
 
     fn active_pieces() -> ActivePieces {
-        let context = TorrentContext {
-            metainfo: test_metainfo(),
-            config: test_config("/tmp"),
-        };
-        ActivePieces::new(Arc::new(context))
+        ActivePieces::new(Arc::new(create_context()))
     }
 
     fn piece(index: usize, addr: SocketAddr, blocks: BlockIter) -> ActivePiece {

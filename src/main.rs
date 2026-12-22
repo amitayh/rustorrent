@@ -68,7 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             notification = client.notifications.recv() => match notification {
                 Some(Notification::DownloadComplete) => {
-                    println!("TorrentContext complete, seeding (ctrl-c to stop)");
+                    println!("Download complete, seeding (ctrl-c to stop)");
                 },
                 Some(Notification::Stats(stats)) => {
                     println!(

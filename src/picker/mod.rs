@@ -378,7 +378,7 @@ mod tests {
     use size::Size;
 
     use crate::client::Config;
-    use crate::client::tests::{test_config, test_metainfo};
+    use crate::client::tests::{context_with, test_config};
 
     use super::*;
 
@@ -649,8 +649,7 @@ mod tests {
     }
 
     fn test_picker_with_config(config: Config, has_pieces: &[usize]) -> PiecePicker {
-        let metainfo = test_metainfo();
-        let context = Arc::new(TorrentContext { metainfo, config });
+        let context = Arc::new(context_with(config));
         let has_pieces = BitSet::from_iter(has_pieces.iter().copied());
         PiecePicker::new(context, &has_pieces)
     }

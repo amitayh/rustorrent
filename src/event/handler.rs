@@ -99,7 +99,7 @@ impl EventHandler {
                     commands.extend(self.close(addr));
                 }
                 for (addr, block) in expired.blocks {
-                    warn!("block requet timed out: {} - {:?}", &addr, &block);
+                    warn!("block request timed out: {} - {:?}", &addr, &block);
                     let requests = self.picker.block_timed_out(&addr, block);
                     self.apply(requests, now, &mut commands);
                 }
@@ -412,7 +412,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "not yet done"]
     fn sequence() {
         let _ = env_logger::try_init();
 
@@ -454,7 +453,7 @@ mod tests {
         #[rustfmt::skip]
         assert_eq!(
             handler.handle(Event::MessageReceived(addr, Message::Have(5))),
-            vec![Command::Send(addr, Message::Request(Block::new(5, 0, 10517)))]
+            vec![Command::Send(addr, Message::Request(Block::new(5, 0, 6757)))]
         );
 
         assert_eq!(
