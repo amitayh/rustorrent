@@ -28,7 +28,7 @@ use crate::storage::FileReader;
 pub struct PeerSession {
     tx: Sender<Message>,
     cancellation_token: CancellationToken,
-    join_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+    join_handle: tokio::task::JoinHandle<()>,
     addr: SocketAddr,
 }
 
@@ -68,7 +68,6 @@ impl PeerSession {
             if events_tx.send(Event::Disconnected(addr)).await.is_err() {
                 debug!("[{}] event loop is gone, not reporting disconnect", addr);
             }
-            Ok(())
         });
         Self {
             tx,
@@ -118,9 +117,8 @@ impl PeerSession {
         self.cancellation_token.cancel();
     }
 
-    pub async fn join(self) -> anyhow::Result<()> {
-        self.join_handle.await??;
-        Ok(())
+    pub async fn join(self) -> Result<(), tokio::task::JoinError> {
+        self.join_handle.await
     }
 }
 
