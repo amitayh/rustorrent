@@ -60,7 +60,7 @@ pub struct Config {
     pub connect_timeout: Duration,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl Config {
     pub fn with_keep_alive_interval(mut self, interval: Duration) -> Self {
         self.keep_alive_interval = interval;
