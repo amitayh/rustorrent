@@ -46,7 +46,7 @@ impl Announcer {
                     create_request(&context, &rx.borrow_and_update(), event, tracker_id.clone());
 
                 info!("refreshing list of peers...");
-                let mut response = send_request(request).await?;
+                let response = send_request(request).await?;
                 info!("got {} peers from tracker", response.peers.len());
                 for peer in response.peers {
                     let event = Event::ConnectionRequested(peer.address);
@@ -57,9 +57,7 @@ impl Announcer {
                 }
 
                 event = None;
-                if let Some(new_id) = response.tracker_id.take() {
-                    tracker_id = Some(new_id);
-                }
+                tracker_id = response.tracker_id.or(tracker_id);
 
                 tokio::select! {
                     _ = tokio::time::sleep(response.interval) => (),
@@ -153,74 +151,6 @@ async fn send_request(request: AnnounceRequest) -> Result<AnnounceResponse> {
     let result = AnnounceResponse::try_from(value)?;
     Ok(result)
 }
-
-/*
-#[cfg(test)]
-mod tests {
-    use crate::{
-        crypto::Sha1,
-        peer::PeerId,
-        metainfo::{FileLayout, Info},
-    };
-
-    use super::*;
-
-    use size::Size;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path, query_param},
-    };
-
-    const PEER_ID: [u8; 20] = [0x2d; 20];
-    const PORT: u16 = 6881;
-    const CONFIG: Config = Config {
-        client_id: PeerId(PEER_ID),
-        port: PORT,
-    };
-
-    #[tokio::test]
-    async fn http_api() {
-        let mock_tracker = MockServer::start().await;
-
-        Mock::given(method("GET"))
-            .and(path("/announce"))
-            //.and(query_param("peer_id", "%C4%7D%18pg%C6%CF%952E%F1%28%B5%FD%E6*%3B%8F%A3%B0"))
-            .and(query_param("peer_id", "--------------------"))
-            .and(query_param("port", "6881"))
-            .and(query_param("left", "1234"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                "d8:completei12e10:incompletei34e8:intervali1800e5:peersld2:ip11:12.34.56.78\
-                        7:peer id20:-TR3000-47qm0ov7eav44:porti51413eeee",
-                "application/octet-stream",
-            ))
-            .mount(&mock_tracker)
-            .await;
-
-        let announce_url = format!("{}/announce", mock_tracker.uri());
-        let info_hash = hex::decode("c47d187067c6cf953245f128b5fde62a3b8fa3b0").unwrap();
-        let info_hash = Sha1(info_hash.try_into().unwrap());
-        let metainfo = Metainfo {
-            announce: Url::parse(&announce_url).unwrap(),
-            info: Info {
-                info_hash,
-                piece_length: Size::from_bytes(1234),
-                pieces: Vec::new(),
-                file_layout: FileLayout::SingleFile {
-                    name: "foo".to_string(),
-                    length: Size::from_bytes(1234),
-                    md5sum: None,
-                },
-            },
-        };
-
-        let result = request(&metainfo, &CONFIG, None)
-            .await
-            .expect("failed to contact tracker");
-
-        assert_eq!(result.peers.len(), 1);
-    }
-}
-*/
 
 #[cfg(test)]
 mod lifecycle_tests {
