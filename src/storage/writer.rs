@@ -32,7 +32,7 @@ impl PieceWriter {
         cancellation_token: CancellationToken,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let assembler = PieceAssembler::new(&context);
+        let assembler = PieceAssembler::new(context);
         let join_handle = tokio::spawn(run(assembler, file, rx, events, cancellation_token));
         Self { tx, join_handle }
     }
