@@ -362,12 +362,8 @@ mod tests {
     struct PanickingConnector;
 
     impl PeerConnector for PanickingConnector {
-        #[allow(clippy::manual_async_fn)]
-        fn connect(
-            &self,
-            _addr: SocketAddr,
-        ) -> impl std::future::Future<Output = std::io::Result<BoxedStream>> + Send {
-            async { panic!("connector blew up") }
+        async fn connect(&self, _addr: SocketAddr) -> std::io::Result<BoxedStream> {
+            panic!("connector blew up")
         }
     }
 

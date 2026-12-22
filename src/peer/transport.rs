@@ -30,26 +30,17 @@ pub trait PeerListener: Send + 'static {
 pub struct TcpConnector;
 
 impl PeerConnector for TcpConnector {
-    fn connect(
-        &self,
-        addr: SocketAddr,
-    ) -> impl std::future::Future<Output = io::Result<BoxedStream>> + Send {
-        async move {
-            let stream = tokio::net::TcpStream::connect(addr).await?;
-            Ok(Box::new(stream) as BoxedStream)
-        }
+    async fn connect(&self, addr: SocketAddr) -> io::Result<BoxedStream> {
+        let stream = tokio::net::TcpStream::connect(addr).await?;
+        Ok(Box::new(stream) as BoxedStream)
     }
 }
 
 pub struct TcpListenerAdapter(pub tokio::net::TcpListener);
 
 impl PeerListener for TcpListenerAdapter {
-    fn accept(
-        &self,
-    ) -> impl std::future::Future<Output = io::Result<(BoxedStream, SocketAddr)>> + Send {
-        async move {
-            let (stream, addr) = self.0.accept().await?;
-            Ok((Box::new(stream) as BoxedStream, addr))
-        }
+    async fn accept(&self) -> io::Result<(BoxedStream, SocketAddr)> {
+        let (stream, addr) = self.0.accept().await?;
+        Ok((Box::new(stream) as BoxedStream, addr))
     }
 }
