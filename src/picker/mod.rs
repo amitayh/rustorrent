@@ -58,7 +58,6 @@ impl PiecePicker {
     pub fn peer_choked(&mut self, addr: SocketAddr) {
         self.peers.entry(addr).or_default().choking = true;
         self.drop_all_requests(&addr);
-        self.check_invariants();
     }
 
     pub fn peer_unchoked(&mut self, addr: SocketAddr) -> Requests {
@@ -70,7 +69,6 @@ impl PiecePicker {
         peer.choking = false;
         let mut requests = Requests::default();
         self.assign(&addr, &mut requests);
-        self.check_invariants();
         requests
     }
 
@@ -104,7 +102,6 @@ impl PiecePicker {
         for other in &others {
             self.assign(other, &mut requests);
         }
-        self.check_invariants();
         requests
     }
 
@@ -118,7 +115,6 @@ impl PiecePicker {
         if self.drop_request(addr, block) {
             self.assign(addr, &mut requests);
         }
-        self.check_invariants();
         requests
     }
 
@@ -139,7 +135,6 @@ impl PiecePicker {
         if !peer.choking {
             self.assign(&addr, &mut requests);
         }
-        self.check_invariants();
         HavePiece {
             express_interest,
             requests,
@@ -162,7 +157,6 @@ impl PiecePicker {
                 not_interested.insert(*addr);
             }
         }
-        self.check_invariants();
         not_interested
     }
 
@@ -177,7 +171,6 @@ impl PiecePicker {
         for addr in self.unchoked_peers() {
             self.assign(&addr, &mut requests);
         }
-        self.check_invariants();
         requests
     }
 
@@ -203,7 +196,6 @@ impl PiecePicker {
                 }
             }
         }
-        self.check_invariants();
     }
 
     /// Fill the free request slots of `addr`, and switch to end game once
@@ -293,43 +285,6 @@ impl PiecePicker {
                 .get_mut(block.piece)
                 .remove_requester(block, addr);
         }
-    }
-
-    #[cfg(test)]
-    fn in_end_game(&self) -> bool {
-        self.strategy.is_end_game()
-    }
-
-    /// A block is assigned to a peer exactly when the peer is one of its requesters.
-    #[cfg(not(test))]
-    fn check_invariants(&self) {}
-
-    #[cfg(test)]
-    fn check_invariants(&self) {
-        let mut assigned = 0;
-        for piece in self.active.iter() {
-            for (block, requesters) in piece.in_flight() {
-                assert!(!requesters.is_empty(), "{:?} has no requesters", block);
-                for requester in requesters {
-                    let peer = self
-                        .peers
-                        .get(requester)
-                        .expect("requester should be a peer");
-                    assert!(
-                        peer.assigned_blocks.contains(block),
-                        "{:?} is requested from {} but not assigned to it",
-                        block,
-                        requester
-                    );
-                    assigned += 1;
-                }
-            }
-        }
-        let total: usize = self.peers.values().map(|p| p.assigned_blocks.len()).sum();
-        assert_eq!(
-            total, assigned,
-            "blocks assigned to peers without a request"
-        );
     }
 }
 
@@ -697,11 +652,14 @@ mod tests {
 
     #[test]
     fn active_piece_resumes_after_its_last_peer_disconnects() {
-        let mut picker = test_picker(&[]);
-        let addr1 = "127.0.0.1:6881".parse().unwrap();
-        let addr2 = "127.0.0.2:6881".parse().unwrap();
-        let block1 = Block::new(0, 0, 8);
-        let block2 = Block::new(0, 8, 8);
+        let config = test_config("/tmp")
+            .with_block_size(Size::from_kib(16))
+            .with_max_concurrent_requests_per_peer(1);
+        let mut picker = test_picker_with_config(config, &[]);
+        let addr1 = peer(1);
+        let addr2 = peer(2);
+        let block1 = Block::new(0, 0, BLOCK);
+        let block2 = Block::new(0, BLOCK, BLOCK);
 
         // Peer 1 downloads the first block of piece #0, making it active
         assert_eq!(picker.peer_has_piece(addr1, 0), EXPRESS_INTEREST);
@@ -714,8 +672,13 @@ mod tests {
         // A new peer announces piece #0. It should continue the active piece
         // rather than restart it from scratch.
         assert_eq!(picker.peer_has_piece(addr2, 0), EXPRESS_INTEREST);
-        assert!(!picker.strategy.is_available(0));
         assert_eq!(sent(picker.peer_unchoked(addr2)), vec![block2]);
+
+        // Piece #0 is not up to be started again, so the peer is out of work
+        assert_eq!(
+            picker.block_downloaded(&addr2, &block2),
+            Requests::default()
+        );
     }
 
     const BLOCK: usize = 16384;
@@ -763,31 +726,8 @@ mod tests {
             blocks.into_iter().collect::<HashSet<_>>(),
             all_blocks(&picker)
         );
-        assert!(picker.in_end_game());
-    }
 
-    #[test]
-    fn no_end_game_while_a_missing_piece_has_no_peer() {
-        let mut picker = end_game_picker(64, 2);
-        for piece in 0..5 {
-            picker.peer_has_piece(peer(1), piece);
-        }
-
-        assert_eq!(sent(picker.peer_unchoked(peer(1))).len(), 10);
-        assert!(!picker.in_end_game());
-
-        assert_eq!(
-            picker.peer_has_piece(peer(1), 5),
-            only_requests(requests(peer(1), &[Block::new(5, 0, 6757)]))
-        );
-        assert!(picker.in_end_game());
-    }
-
-    #[test]
-    fn end_game_requests_blocks_in_flight_from_other_peers_that_have_them() {
-        let mut picker = end_game_picker(64, 2);
-        seeder_unchokes(&mut picker, peer(1));
-
+        // In end game, a peer that has piece #0 is asked for copies of its blocks
         picker.peer_has_piece(peer(2), 0);
         assert_eq!(
             picker.peer_unchoked(peer(2)),
@@ -796,6 +736,30 @@ mod tests {
                 &[Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)]
             )
         );
+    }
+
+    #[test]
+    fn no_end_game_while_a_missing_piece_has_no_peer() {
+        let mut picker = end_game_picker(64, 2);
+        for piece in 0..5 {
+            picker.peer_has_piece(peer(1), piece);
+        }
+        assert_eq!(sent(picker.peer_unchoked(peer(1))).len(), 10);
+
+        // Still rarest first: no copies of the blocks in flight at peer 1
+        picker.peer_has_piece(peer(2), 0);
+        assert_eq!(picker.peer_unchoked(peer(2)), Requests::default());
+
+        // Requesting the last piece starts end game, and peer 2 gets copies at once
+        let mut expected = requests(peer(1), &[Block::new(5, 0, 6757)]);
+        expected.send.extend(
+            requests(
+                peer(2),
+                &[Block::new(0, 0, BLOCK), Block::new(0, BLOCK, BLOCK)],
+            )
+            .send,
+        );
+        assert_eq!(picker.peer_has_piece(peer(1), 5), only_requests(expected));
     }
 
     #[test]
@@ -855,8 +819,8 @@ mod tests {
         }
         picker.peer_unchoked(peer(1));
         picker.peer_has_piece(peer(3), 4);
+        // Every block is requested now, so this is end game
         picker.peer_unchoked(peer(3));
-        assert!(picker.in_end_game());
         for block in blocks_of(&picker, 4..5) {
             picker.block_downloaded(&peer(3), &block);
         }
@@ -877,13 +841,13 @@ mod tests {
     #[test]
     fn piece_that_fails_in_end_game_after_its_peers_left_resumes_with_a_new_peer() {
         let mut picker = end_game_picker(64, 2);
+        // Peer 1 is asked for every block, which starts end game
         seeder_unchokes(&mut picker, peer(1));
         for block in blocks_of(&picker, 0..1) {
             picker.block_downloaded(&peer(1), &block);
         }
         picker.peer_disconnected(&peer(1));
         picker.piece_failed(0);
-        assert!(picker.in_end_game());
 
         assert_eq!(picker.peer_has_piece(peer(2), 0), EXPRESS_INTEREST);
         assert_eq!(

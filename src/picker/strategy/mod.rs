@@ -79,19 +79,6 @@ impl Strategy {
         assert!(rarest_first.all_started(), "pieces left to start");
         *self = Strategy::EndGame(EndGame::new(max_requesters));
     }
-
-    #[cfg(test)]
-    pub fn is_end_game(&self) -> bool {
-        matches!(self, Strategy::EndGame(_))
-    }
-
-    #[cfg(test)]
-    pub fn is_available(&self, piece: usize) -> bool {
-        match self {
-            Strategy::RarestFirst(strategy) => strategy.is_available(piece),
-            Strategy::EndGame(_) => false,
-        }
-    }
 }
 
 impl PickStrategy for Strategy {

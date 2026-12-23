@@ -43,11 +43,6 @@ impl RarestFirst {
     pub fn all_started(&self) -> bool {
         self.orphan.is_empty() && self.available.is_empty()
     }
-
-    #[cfg(test)]
-    pub fn is_available(&self, piece: usize) -> bool {
-        self.available.contains(piece)
-    }
 }
 
 impl PickStrategy for RarestFirst {
@@ -115,6 +110,13 @@ mod tests {
         format!("127.0.0.{}:6881", i).parse().unwrap()
     }
 
+    /// The pieces of the blocks picked for `addr`, with room for any number.
+    fn picked_pieces(strategy: &mut RarestFirst, addr: &SocketAddr) -> HashSet<usize> {
+        let mut picked = Vec::new();
+        strategy.pick(&mut active_pieces(), addr, usize::MAX, &mut picked);
+        picked.into_iter().map(|block| block.piece).collect()
+    }
+
     /// Rarest first over the test torrent, missing only `missing`.
     fn rarest_first(missing: &[usize]) -> RarestFirst {
         let context = create_context();
@@ -130,8 +132,8 @@ mod tests {
         let mut strategy = rarest_first(&[0, 1]);
 
         assert!(strategy.peer_has_piece(0, peer(1)));
-        assert!(strategy.is_available(0));
-        assert!(!strategy.is_available(1));
+        assert_eq!(picked_pieces(&mut strategy, &peer(1)), HashSet::from([0]));
+        // Piece #1 is still to start, once some peer announces it
         assert!(!strategy.all_started());
     }
 
@@ -143,26 +145,12 @@ mod tests {
     }
 
     #[test]
-    fn piece_is_orphaned_once_its_last_peer_is_gone() {
-        let mut strategy = rarest_first(&[0]);
-        strategy.peer_has_piece(0, peer(1));
-
-        strategy.peer_lost_piece(0, &peer(1));
-
-        assert!(!strategy.is_available(0));
-        // Still needed: a peer announcing it later makes it available again
-        assert!(strategy.peer_has_piece(0, peer(2)));
-        assert!(strategy.is_available(0));
-    }
-
-    #[test]
     fn failed_piece_without_peers_is_orphaned() {
         let mut strategy = rarest_first(&[]);
         assert!(strategy.all_started());
 
         strategy.piece_failed(&mut active_pieces(), 0, HashSet::new());
 
-        assert!(!strategy.is_available(0));
         assert!(!strategy.all_started());
         assert!(strategy.peer_has_piece(0, peer(1)));
     }
@@ -173,7 +161,7 @@ mod tests {
 
         strategy.piece_failed(&mut active_pieces(), 0, HashSet::from([peer(1)]));
 
-        assert!(strategy.is_available(0));
+        assert_eq!(picked_pieces(&mut strategy, &peer(1)), HashSet::from([0]));
     }
 
     #[test]

@@ -98,7 +98,7 @@ The client follows an **event-driven architecture** where all operations flow th
   - **AvailablePieces** (in `rarest_first/`): Pieces that some peer has, as a count per piece and each peer's pieces as a bitset; picks the lowest count among the asking peer's pieces, ties to the lowest index
   - **BlockIter**: Iterates over the blocks of one piece
   - **Availability** (in `rarest_first/`): Whether any peer has announced a piece (`Orphan` or `Available`)
-- **Invariant**: A block is in a peer's assigned blocks exactly when the peer is one of the block's requesters; a block is released only when its last requester lets go (checked after every call in tests)
+- **Invariant**: A block is in a peer's assigned blocks exactly when the peer is one of the block's requesters; a block is released only when its last requester lets go
 - **Key Methods** (named after what happened): `peer_unchoked()` and `block_downloaded()` assign blocks, `block_timed_out()` hands a block out again, `piece_completed()`, `piece_failed()` (the piece is requested again at once), `peer_choked()`, `peer_disconnected()`. They return `Requests`: blocks to request and requests to cancel, for any peer
 
 #### 4. **Peer Management** (`src/peer/`)

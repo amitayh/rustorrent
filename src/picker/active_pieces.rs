@@ -110,11 +110,6 @@ impl ActivePieces {
             .values_mut()
             .filter(|piece| piece.peers_with_piece.contains(addr))
     }
-
-    #[cfg(test)]
-    pub fn iter(&self) -> impl Iterator<Item = &ActivePiece> {
-        self.pieces.values()
-    }
 }
 
 #[derive(Debug)]
