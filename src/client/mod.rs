@@ -173,6 +173,29 @@ pub mod tests {
 
     use super::*;
 
+    /// An empty directory in the system temp dir, removed on drop.
+    pub struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        pub fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("rustorrent-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     pub fn test_config(download_path: &str) -> Config {
         Config::new(download_path.into())
             .with_keep_alive_interval(Duration::from_secs(5))
