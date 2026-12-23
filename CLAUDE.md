@@ -95,7 +95,7 @@ The client follows an **event-driven architecture** where all operations flow th
   - The picker switches to end game, one way, once every missing piece is started and every active piece has all its blocks requested
 - **Components**:
   - **ActivePieces**: Pieces currently being downloaded, with their unassigned and released blocks, and the requesters of each block in flight
-  - **AvailablePieces** (in `rarest_first/`): Pieces that some peer has, by how many peers have them
+  - **AvailablePieces** (in `rarest_first/`): Pieces that some peer has, as a count per piece and each peer's pieces as a bitset; picks the lowest count among the asking peer's pieces, ties to the lowest index
   - **BlockIter**: Iterates over the blocks of one piece
   - **Availability** (in `rarest_first/`): Whether any peer has announced a piece (`Orphan` or `Available`)
 - **Invariant**: A block is in a peer's assigned blocks exactly when the peer is one of the block's requesters; a block is released only when its last requester lets go (checked after every call in tests)

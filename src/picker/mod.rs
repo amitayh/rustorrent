@@ -47,13 +47,11 @@ pub struct PiecePicker {
 
 impl PiecePicker {
     pub fn new(context: Arc<TorrentContext>, has_pieces: &BitSet) -> Self {
-        let total_pieces = context.metainfo.info.total_pieces();
-        let missing = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
         Self {
             active: ActivePieces::new(Arc::clone(&context)),
+            strategy: Strategy::new(&context, has_pieces),
             context,
             peers: HashMap::new(),
-            strategy: Strategy::new(missing),
         }
     }
 

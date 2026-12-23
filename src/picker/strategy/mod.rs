@@ -3,6 +3,9 @@ mod rarest_first;
 
 use std::{collections::HashSet, net::SocketAddr};
 
+use bit_set::BitSet;
+
+use crate::client::TorrentContext;
 use crate::message::Block;
 use crate::picker::active_pieces::ActivePieces;
 
@@ -52,9 +55,9 @@ pub enum Strategy {
 }
 
 impl Strategy {
-    /// Rarest first, over the pieces we still need.
-    pub fn new(missing: impl IntoIterator<Item = usize>) -> Self {
-        Strategy::RarestFirst(RarestFirst::new(missing))
+    /// Rarest first, over the pieces of the torrent not in `has_pieces`.
+    pub fn new(context: &TorrentContext, has_pieces: &BitSet) -> Self {
+        Strategy::RarestFirst(RarestFirst::new(context, has_pieces))
     }
 
     /// Whether it is time to switch to end game: still rarest first, and every

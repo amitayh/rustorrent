@@ -5,6 +5,7 @@ use std::{collections::HashSet, net::SocketAddr};
 
 use bit_set::BitSet;
 
+use crate::client::TorrentContext;
 use crate::message::Block;
 use crate::picker::active_pieces::ActivePieces;
 use crate::picker::strategy::PickStrategy;
@@ -22,16 +23,19 @@ pub struct RarestFirst {
     /// Pieces that no connected peer has announced (with Have / Bitfield messages)
     orphan: BitSet,
 
-    /// Pieces that some connected peer has, rarest first
+    /// Pieces that some connected peer has, by how many peers have them
     available: AvailablePieces,
 }
 
 impl RarestFirst {
-    /// Start with the pieces we still need, none of them announced yet.
-    pub fn new(missing: impl IntoIterator<Item = usize>) -> Self {
+    /// Start with the pieces of the torrent not in `has_pieces`, none of them
+    /// announced yet.
+    pub fn new(context: &TorrentContext, has_pieces: &BitSet) -> Self {
+        let total_pieces = context.metainfo.info.total_pieces();
+        let orphan = (0..total_pieces).filter(|piece| !has_pieces.contains(*piece));
         Self {
-            orphan: BitSet::from_iter(missing),
-            available: AvailablePieces::new(),
+            orphan: BitSet::from_iter(orphan),
+            available: AvailablePieces::new(total_pieces),
         }
     }
 
@@ -111,9 +115,19 @@ mod tests {
         format!("127.0.0.{}:6881", i).parse().unwrap()
     }
 
+    /// Rarest first over the test torrent, missing only `missing`.
+    fn rarest_first(missing: &[usize]) -> RarestFirst {
+        let context = create_context();
+        let total_pieces = context.metainfo.info.total_pieces();
+        let has_pieces = (0..total_pieces)
+            .filter(|piece| !missing.contains(piece))
+            .collect();
+        RarestFirst::new(&context, &has_pieces)
+    }
+
     #[test]
     fn announced_piece_becomes_available() {
-        let mut strategy = RarestFirst::new([0, 1]);
+        let mut strategy = rarest_first(&[0, 1]);
 
         assert!(strategy.peer_has_piece(0, peer(1)));
         assert!(strategy.is_available(0));
@@ -123,14 +137,14 @@ mod tests {
 
     #[test]
     fn piece_we_do_not_need_is_ignored() {
-        let mut strategy = RarestFirst::new([0]);
+        let mut strategy = rarest_first(&[0]);
 
         assert!(!strategy.peer_has_piece(1, peer(1)));
     }
 
     #[test]
     fn piece_is_orphaned_once_its_last_peer_is_gone() {
-        let mut strategy = RarestFirst::new([0]);
+        let mut strategy = rarest_first(&[0]);
         strategy.peer_has_piece(0, peer(1));
 
         strategy.peer_lost_piece(0, &peer(1));
@@ -143,7 +157,7 @@ mod tests {
 
     #[test]
     fn failed_piece_without_peers_is_orphaned() {
-        let mut strategy = RarestFirst::new([]);
+        let mut strategy = rarest_first(&[]);
         assert!(strategy.all_started());
 
         strategy.piece_failed(&mut active_pieces(), 0, HashSet::new());
@@ -155,10 +169,30 @@ mod tests {
 
     #[test]
     fn failed_piece_with_peers_is_available() {
-        let mut strategy = RarestFirst::new([]);
+        let mut strategy = rarest_first(&[]);
 
         strategy.piece_failed(&mut active_pieces(), 0, HashSet::from([peer(1)]));
 
         assert!(strategy.is_available(0));
+    }
+
+    #[test]
+    fn orphaned_piece_is_not_picked_until_announced_again() {
+        let mut strategy = rarest_first(&[0]);
+        let mut active = active_pieces();
+        strategy.peer_has_piece(0, peer(1));
+        strategy.peer_lost_piece(0, &peer(1));
+
+        // Nobody has announced it, so no peer can be asked for it
+        let mut picked = Vec::new();
+        strategy.pick(&mut active, &peer(2), 1, &mut picked);
+        assert!(picked.is_empty());
+        assert!(!strategy.all_started());
+
+        assert!(strategy.peer_has_piece(0, peer(2)));
+        strategy.pick(&mut active, &peer(2), 1, &mut picked);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].piece, 0);
+        assert!(strategy.all_started());
     }
 }
