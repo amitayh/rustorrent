@@ -141,11 +141,11 @@ async fn run<L, C>(
 #[cfg(test)]
 pub mod tests {
     use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
+    use std::path::{Path, PathBuf};
     use std::{net::SocketAddr, time::Duration};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    use std::path::Path;
     use url::Url;
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
@@ -155,13 +155,13 @@ pub mod tests {
     use crate::{
         bencoding::Value,
         core::{Encoder, Md5, Sha1},
-        metainfo::{FileLayout, Info, Metainfo},
+        metainfo::{FileEntry, FileLayout, Info, Metainfo},
     };
 
     use super::*;
 
     /// An empty directory in the system temp dir, removed on drop.
-    pub struct TempDir(std::path::PathBuf);
+    pub struct TempDir(PathBuf);
 
     impl TempDir {
         pub fn new(name: &str) -> Self {
@@ -172,7 +172,7 @@ pub mod tests {
             Self(path)
         }
 
-        pub fn path(&self) -> &std::path::Path {
+        pub fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -183,7 +183,7 @@ pub mod tests {
         }
     }
 
-    pub fn test_config(download_path: impl Into<std::path::PathBuf>) -> Config {
+    pub fn test_config(download_path: impl Into<PathBuf>) -> Config {
         Config::new(download_path.into())
             .with_keep_alive_interval(Duration::from_secs(5))
             .with_unchoking_interval(Duration::from_secs(1))
@@ -262,8 +262,29 @@ pub mod tests {
             .with_entry("port", Value::Integer(addr.port().into()))
     }
 
-    #[tokio::test]
-    async fn one_seeder_one_leecher() {
+    /// Same pieces as the single-file torrent, split over three files so that
+    /// pieces 1 and 4 cross file boundaries.
+    fn multi_file_metainfo(announce_url: Url) -> Metainfo {
+        let mut metainfo = test_metainfo_with_announce_url(announce_url);
+        let entry = |path: &str, size| FileEntry {
+            path: path.into(),
+            size,
+            md5sum: None,
+        };
+        metainfo.info.file_layout = FileLayout::MultiFile {
+            directory_name: "alice".to_string(),
+            files: vec![
+                entry("part1.txt", 40000),
+                entry("chapters/part2.txt", 100000),
+                entry("part3.txt", 30597),
+            ],
+        };
+        metainfo
+    }
+
+    /// Runs a tracker, a seeder serving `seeder_folder` and a leecher downloading
+    /// into `leecher_folder`, until the leecher completes; then shuts both down.
+    async fn run_swarm(metainfo: fn(Url) -> Metainfo, seeder_folder: &Path, leecher_folder: &Path) {
         let _ = env_logger::try_init();
 
         let seeder_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,21 +298,20 @@ pub mod tests {
             TcpListenerAdapter(seeder_listener),
             TcpConnector,
             Arc::new(TorrentContext {
-                metainfo: test_metainfo_with_announce_url(announce_url.clone()),
-                config: test_config("assets").with_unchoking_interval(Duration::from_secs(2)),
+                metainfo: metainfo(announce_url.clone()),
+                config: test_config(seeder_folder).with_unchoking_interval(Duration::from_secs(2)),
             }),
             true,
             cancellation_token.clone(),
         )
         .expect("seeder should start");
 
-        let leecher_dir = TempDir::new("leecher-single");
         let mut leecher_handle = Client::spawn(
             TcpListenerAdapter(leecher_listener),
             TcpConnector,
             Arc::new(TorrentContext {
-                metainfo: test_metainfo_with_announce_url(announce_url),
-                config: test_config(leecher_dir.path()),
+                metainfo: metainfo(announce_url),
+                config: test_config(leecher_folder),
             }),
             false,
             cancellation_token.clone(),
@@ -310,12 +330,51 @@ pub mod tests {
         cancellation_token.cancel();
         seeder_handle.join().await.unwrap();
         leecher_handle.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_seeder_one_leecher() {
+        let leecher_dir = TempDir::new("leecher-single");
+        run_swarm(
+            test_metainfo_with_announce_url,
+            Path::new("assets"),
+            leecher_dir.path(),
+        )
+        .await;
 
         // Verify the leecher downloaded the file by comparing MD5 checksums
         let name = "alice_in_wonderland.txt";
         let source_md5 = md5sum(&Path::new("assets").join(name)).await;
         let downloaded_md5 = md5sum(&leecher_dir.path().join(name)).await;
         assert_eq!(source_md5, downloaded_md5);
+    }
+
+    #[tokio::test]
+    async fn multi_file_seeder_leecher() {
+        let source = std::fs::read("assets/alice_in_wonderland.txt").unwrap();
+        let parts = [
+            ("part1.txt", 0..40000),
+            ("chapters/part2.txt", 40000..140000),
+            ("part3.txt", 140000..170597),
+        ];
+        let seeder = TempDir::new("seeder-multi");
+        let leecher = TempDir::new("leecher-multi");
+        for (path, range) in &parts {
+            let file = seeder.path().join("alice").join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, &source[range.clone()]).unwrap();
+        }
+
+        run_swarm(multi_file_metainfo, seeder.path(), leecher.path()).await;
+
+        for (path, range) in parts {
+            let downloaded = std::fs::read(leecher.path().join("alice").join(path)).unwrap();
+            assert_eq!(
+                md5::compute(&downloaded),
+                md5::compute(&source[range]),
+                "{path} differs"
+            );
+        }
     }
 
     async fn md5sum(path: &Path) -> md5::Digest {
