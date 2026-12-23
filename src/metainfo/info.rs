@@ -1,9 +1,18 @@
+use std::path::PathBuf;
+
 use anyhow::{Error, Result, anyhow};
 
 use crate::metainfo::FileLayout;
 use crate::{bencoding::Value, core::Sha1};
 
 const SHA1_LEN: usize = 20;
+
+/// One file of the torrent: its path relative to the download folder, and its size.
+#[derive(Debug, PartialEq, Clone)]
+pub struct TorrentFile {
+    pub path: PathBuf,
+    pub size: usize,
+}
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct Info {
@@ -33,6 +42,26 @@ impl Info {
         match &self.file_layout {
             FileLayout::SingleFile { name, .. } => name,
             FileLayout::MultiFile { directory_name, .. } => directory_name,
+        }
+    }
+
+    /// The torrent's files in torrent order, with paths relative to the download folder.
+    pub fn files(&self) -> Vec<TorrentFile> {
+        match &self.file_layout {
+            FileLayout::SingleFile { name, size, .. } => vec![TorrentFile {
+                path: PathBuf::from(name),
+                size: *size,
+            }],
+            FileLayout::MultiFile {
+                directory_name,
+                files,
+            } => files
+                .iter()
+                .map(|file| TorrentFile {
+                    path: PathBuf::from(directory_name).join(&file.path),
+                    size: file.size,
+                })
+                .collect(),
         }
     }
 
@@ -76,4 +105,53 @@ fn build_pieces(pieces: &[u8]) -> Result<Vec<Sha1>> {
         all.push(Sha1(bytes));
     }
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metainfo::FileEntry;
+
+    #[test]
+    fn files_of_single_file_torrent() {
+        let info = crate::client::tests::test_metainfo().info;
+        assert_eq!(
+            info.files(),
+            vec![TorrentFile {
+                path: "alice_in_wonderland.txt".into(),
+                size: 170597
+            }]
+        );
+    }
+
+    #[test]
+    fn files_of_multi_file_torrent() {
+        let entry = |path: &str, size| FileEntry {
+            path: path.into(),
+            size,
+            md5sum: None,
+        };
+        let info = Info {
+            info_hash: Sha1([0; 20]),
+            piece_size: 16,
+            pieces: Vec::new(),
+            file_layout: FileLayout::MultiFile {
+                directory_name: "root".into(),
+                files: vec![entry("dir/file1", 12), entry("dir/file2", 34)],
+            },
+        };
+        assert_eq!(
+            info.files(),
+            vec![
+                TorrentFile {
+                    path: "root/dir/file1".into(),
+                    size: 12
+                },
+                TorrentFile {
+                    path: "root/dir/file2".into(),
+                    size: 34
+                },
+            ]
+        );
+    }
 }
