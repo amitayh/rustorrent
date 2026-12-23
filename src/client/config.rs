@@ -10,7 +10,7 @@ pub struct Config {
     // Identity and Network Settings
     /// Unique identifier for this peer in the swarm
     pub client_id: PeerId,
-    /// Path where downloaded files will be stored
+    /// Folder the torrent's files are saved in
     pub download_path: PathBuf,
     /// Port number to listen for incoming connections
     pub port: u16,

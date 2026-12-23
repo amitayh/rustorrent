@@ -34,12 +34,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_logging()?;
 
     let path = std::env::args().nth(1).expect("file must be provided");
+    let folder = std::env::args().nth(2).unwrap_or_else(|| ".".to_string());
 
     // Parse .torrent file
     let metainfo = Metainfo::from_file(&path).await?;
     let context = Arc::new(TorrentContext {
         metainfo,
-        config: Config::new("/tmp/foo".into()),
+        config: Config::new(folder.into()),
     });
 
     // Run server

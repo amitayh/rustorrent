@@ -31,7 +31,7 @@ cargo test --test integration_test_name
 ### Running the Client
 ```bash
 # Run the torrent client with a .torrent file
-cargo run -- path/to/file.torrent
+cargo run -- path/to/file.torrent [download/folder]
 
 # Run with logging enabled
 RUST_LOG=info cargo run -- path/to/file.torrent
@@ -133,8 +133,9 @@ The client follows an **event-driven architecture** where all operations flow th
 #### 8. **Storage** (`src/storage/`)
 - **PieceWriter** (`storage/writer.rs`): Assembles blocks into pieces; each finished piece is verified and written to disk on its own blocking task, at most `max_concurrent_piece_writes` at once
 - **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces; a finished `AssembledPiece` checks itself against its SHA-1
+- **Storage** (`storage/files.rs`): Keeps every file of the torrent open and splits reads and writes across file boundaries; used by `FileReader` and `PieceWriter`
 - **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers
-- The download file is pre-allocated (sparse) at start
+- The torrent's files are pre-allocated (sparse) at start
 
 #### 9. **Announcer** (`src/announcer/`)
 - **Purpose**: Announces to the torrent's tracker to discover peers
@@ -231,7 +232,7 @@ Timer Events          Network Events
 
 Edit `client/config.rs` to adjust:
 - `port`: Server listening port (default: 6881)
-- `download_path`: Where to save downloaded files
+- `download_path`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)
 - `events_buffer` / `channel_buffer`: Event channel and per-peer message channel sizes
 - `keep_alive_interval`: How often to send keep-alives
 - `choking_interval`: How often to re-evaluate choking

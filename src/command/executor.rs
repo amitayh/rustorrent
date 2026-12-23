@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -16,6 +15,7 @@ use crate::peer::sessions::PeerSessions;
 use crate::peer::transport::PeerConnector;
 use crate::storage::FileReader;
 use crate::storage::PieceWriter;
+use crate::storage::Storage;
 
 /// Executes commands for managing peer connections, file I/O, and tracker communication
 /// in a BitTorrent download.
@@ -41,11 +41,11 @@ impl<C: PeerConnector> CommandExecutor<C> {
         events: Sender<Event>,
         notifications: Sender<Notification>,
         connector: C,
-        file: Arc<File>,
+        storage: Arc<Storage>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let reader = FileReader::new(Arc::clone(&file), context.metainfo.info.piece_size);
-        let writer = PieceWriter::new(Arc::clone(&context), file, events.clone());
+        let reader = FileReader::new(Arc::clone(&storage), context.metainfo.info.piece_size);
+        let writer = PieceWriter::new(Arc::clone(&context), storage, events.clone());
         let announcer = Announcer::spawn(
             Arc::clone(&context),
             events.clone(),

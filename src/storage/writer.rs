@@ -1,6 +1,3 @@
-use std::fs::File;
-// Positional I/O (pwrite) lets concurrent writes share one handle without a lock. Unix-only.
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use log::{error, warn};
@@ -12,7 +9,7 @@ use tokio_util::task::TaskTracker;
 use crate::client::TorrentContext;
 use crate::event::Event;
 use crate::message::BlockData;
-use crate::storage::{AssembledPiece, PieceAssembler};
+use crate::storage::{AssembledPiece, PieceAssembler, Storage};
 
 /// Assembles downloaded blocks into pieces, and writes verified pieces to disk.
 ///
@@ -24,7 +21,7 @@ use crate::storage::{AssembledPiece, PieceAssembler};
 /// limit: the picker keeps requesting blocks no matter how far behind we are.
 pub struct PieceWriter {
     assembler: PieceAssembler,
-    file: Arc<File>,
+    storage: Arc<Storage>,
     events: Sender<Event>,
     /// One task per piece being hashed and written
     tasks: TaskTracker,
@@ -33,11 +30,11 @@ pub struct PieceWriter {
 }
 
 impl PieceWriter {
-    pub fn new(context: Arc<TorrentContext>, file: Arc<File>, events: Sender<Event>) -> Self {
+    pub fn new(context: Arc<TorrentContext>, storage: Arc<Storage>, events: Sender<Event>) -> Self {
         let max_concurrent = context.config.max_concurrent_piece_writes;
         Self {
             assembler: PieceAssembler::new(context),
-            file,
+            storage,
             events,
             tasks: TaskTracker::new(),
             permits: Arc::new(Semaphore::new(max_concurrent)),
@@ -49,13 +46,13 @@ impl PieceWriter {
         let Some(piece) = self.assembler.add(block_data) else {
             return;
         };
-        let file = Arc::clone(&self.file);
+        let storage = Arc::clone(&self.storage);
         let events = self.events.clone();
         let permits = Arc::clone(&self.permits);
         self.tasks.spawn(async move {
             let permit = permits.acquire_owned().await.expect("never closed");
             let index = piece.index;
-            let event = spawn_blocking(move || verify_and_write(piece, &file))
+            let event = spawn_blocking(move || verify_and_write(piece, &storage))
                 .await
                 .unwrap_or_else(|err| {
                     error!("write task for piece {} panicked: {:?}", index, err);
@@ -77,12 +74,12 @@ impl PieceWriter {
     }
 }
 
-fn verify_and_write(piece: AssembledPiece, file: &File) -> Event {
+fn verify_and_write(piece: AssembledPiece, storage: &Storage) -> Event {
     if !piece.verify() {
         warn!("piece {} sha1 mismatch", piece.index);
         return Event::PieceVerificationFailed(piece.index);
     }
-    match file.write_all_at(&piece.data, piece.offset) {
+    match storage.write_at(&piece.data, piece.offset) {
         Ok(()) => Event::PieceCompleted(piece.index),
         Err(err) => {
             error!("failed writing piece {}: {}", piece.index, err);
@@ -93,41 +90,31 @@ fn verify_and_write(piece: AssembledPiece, file: &File) -> Event {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::Duration;
 
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::client::tests::create_context;
+    use crate::client::tests::{TempDir, create_context};
+    use crate::metainfo::Info;
 
     const SOURCE: &str = "assets/alice_in_wonderland.txt";
 
-    /// Create a zeroed file the size of the test torrent, removed on drop.
-    struct TempFile(std::path::PathBuf);
+    /// A temp folder with the test torrent's file created in it, zeroed.
+    struct TempStorage {
+        dir: TempDir,
+    }
 
-    impl TempFile {
-        fn new(name: &str, size: usize) -> (Self, Arc<File>) {
-            let path =
-                std::env::temp_dir().join(format!("rustorrent-{}-{}", name, std::process::id()));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            file.set_len(size as u64).unwrap();
-            (Self(path), Arc::new(file))
+    impl TempStorage {
+        fn new(name: &str, info: &Info) -> (Self, Arc<Storage>) {
+            let dir = TempDir::new(name);
+            let storage = Arc::new(Storage::create(info, dir.path()).unwrap());
+            (Self { dir }, storage)
         }
 
         fn contents(&self) -> Vec<u8> {
-            std::fs::read(&self.0).unwrap()
-        }
-    }
-
-    impl Drop for TempFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            std::fs::read(self.dir.path().join("alice_in_wonderland.txt")).unwrap()
         }
     }
 
@@ -152,9 +139,9 @@ mod tests {
         let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
-        let (temp, file) = TempFile::new("writer-ok", info.total_size());
+        let (temp, storage) = TempStorage::new("writer-ok", info);
         let (events_tx, mut events_rx) = mpsc::channel(8);
-        let mut writer = PieceWriter::new(Arc::clone(&context), file, events_tx);
+        let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 
         let piece = 1;
         let start = info.piece_offset(piece);
@@ -178,9 +165,9 @@ mod tests {
         let context = Arc::new(create_context());
         let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
-        let (temp, file) = TempFile::new("writer-invalid", info.total_size());
+        let (temp, storage) = TempStorage::new("writer-invalid", info);
         let (events_tx, mut events_rx) = mpsc::channel(8);
-        let mut writer = PieceWriter::new(Arc::clone(&context), file, events_tx);
+        let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 
         let garbage = vec![0xab; block_size];
         writer.write(block(0, 0, &garbage));
@@ -201,9 +188,9 @@ mod tests {
         let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
-        let (temp, file) = TempFile::new("writer-many", info.total_size());
+        let (temp, storage) = TempStorage::new("writer-many", info);
         let (events_tx, mut events_rx) = mpsc::channel(8);
-        let mut writer = PieceWriter::new(Arc::clone(&context), file, events_tx);
+        let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 
         for piece in 0..info.total_pieces() {
             let start = info.piece_offset(piece);
@@ -235,9 +222,9 @@ mod tests {
         let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
-        let (temp, file) = TempFile::new("writer-permit", info.total_size());
+        let (temp, storage) = TempStorage::new("writer-permit", info);
         let (events_tx, mut events_rx) = mpsc::channel(8);
-        let mut writer = PieceWriter::new(Arc::clone(&context), file, events_tx);
+        let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 
         let piece_data = &source[..info.piece_size(0)];
         writer.write(block(0, 0, &piece_data[..block_size]));
@@ -260,10 +247,10 @@ mod tests {
         let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
-        // Writing fails, because the file is only open for reading
-        let file = Arc::new(File::open(SOURCE).unwrap());
+        // Writing fails, because the files are only open for reading
+        let storage = Arc::new(Storage::open(info, Path::new("assets")).unwrap());
         let (events_tx, mut events_rx) = mpsc::channel(8);
-        let mut writer = PieceWriter::new(Arc::clone(&context), file, events_tx);
+        let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 
         let piece_data = &source[..info.piece_size(0)];
         writer.write(block(0, 0, &piece_data[..block_size]));
@@ -281,10 +268,10 @@ mod tests {
         let info = &context.metainfo.info;
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
-        let (temp, file) = TempFile::new("writer-shutdown", info.total_size());
+        let (temp, storage) = TempStorage::new("writer-shutdown", info);
         let (events_tx, events_rx) = mpsc::channel(1);
         events_tx.try_send(Event::ShutdownRequested).unwrap(); // fill the channel
-        let mut writer = PieceWriter::new(Arc::clone(&context), file, events_tx);
+        let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 
         let piece_data = &source[..info.piece_size(0)];
         writer.write(block(0, 0, &piece_data[..block_size]));

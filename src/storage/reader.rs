@@ -1,28 +1,29 @@
-use std::fs::File;
-// Positional I/O (pread) lets concurrent reads share one handle without a lock. Unix-only.
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use crate::message::{Block, BlockData};
+use crate::storage::Storage;
 
-/// Reads blocks from the shared download file to upload them to peers.
+/// Reads blocks from the torrent's storage to upload them to peers.
 #[derive(Clone)]
 pub struct FileReader {
-    file: Arc<File>,
+    storage: Arc<Storage>,
     piece_size: usize,
 }
 
 impl FileReader {
-    pub fn new(file: Arc<File>, piece_size: usize) -> Self {
-        Self { file, piece_size }
+    pub fn new(storage: Arc<Storage>, piece_size: usize) -> Self {
+        Self {
+            storage,
+            piece_size,
+        }
     }
 
     pub async fn read(&self, block: Block) -> anyhow::Result<BlockData> {
         let global_offset = ((block.piece * self.piece_size) + block.offset) as u64;
-        let file = Arc::clone(&self.file);
+        let storage = Arc::clone(&self.storage);
         let data = tokio::task::spawn_blocking(move || {
             let mut data = vec![0; block.length];
-            file.read_exact_at(&mut data, global_offset).map(|_| data)
+            storage.read_at(&mut data, global_offset).map(|_| data)
         })
         .await??;
         Ok(BlockData {
@@ -35,23 +36,34 @@ impl FileReader {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
+    use crate::client::tests::TempDir;
+    use crate::core::Sha1;
+    use crate::metainfo::{FileEntry, FileLayout, Info};
 
     #[tokio::test]
     async fn reads_block_at_piece_offset() {
-        let path = std::env::temp_dir().join(format!("rustorrent-reader-{}", std::process::id()));
+        let dir = TempDir::new("reader");
         let contents: Vec<u8> = (0..64u8).collect();
-        std::fs::File::create(&path)
-            .unwrap()
-            .write_all(&contents)
-            .unwrap();
-        let file = Arc::new(File::open(&path).unwrap());
-        let reader = FileReader::new(file, 16);
+        std::fs::create_dir_all(dir.path().join("t")).unwrap();
+        std::fs::write(dir.path().join("t/a"), &contents).unwrap();
+        let info = Info {
+            info_hash: Sha1([0; 20]),
+            piece_size: 16,
+            pieces: Vec::new(),
+            file_layout: FileLayout::MultiFile {
+                directory_name: "t".into(),
+                files: vec![FileEntry {
+                    path: "a".into(),
+                    size: 64,
+                    md5sum: None,
+                }],
+            },
+        };
+        let storage = Arc::new(Storage::open(&info, dir.path()).unwrap());
+        let reader = FileReader::new(storage, 16);
 
         let result = reader.read(Block::new(2, 4, 8)).await;
-        let _ = std::fs::remove_file(&path);
 
         assert_eq!(
             result.unwrap(),

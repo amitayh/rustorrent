@@ -10,7 +10,6 @@ pub use notification::*;
 pub use stats::*;
 use timers::Timers;
 
-use std::fs::{File, OpenOptions};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -22,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::command::CommandExecutor;
 use crate::event::{Event, EventHandler};
 use crate::peer::transport::{PeerConnector, PeerListener};
+use crate::storage::Storage;
 
 pub struct Client {
     pub notifications: Receiver<Notification>,
@@ -48,10 +48,15 @@ impl Client {
                 BitSet::with_capacity(total_pieces)
             }
         };
-        let file = open_storage(&context, seeding).with_context(|| {
-            format!("failed to open {}", context.config.download_path.display())
-        })?;
-        let file = Arc::new(file);
+        let folder = &context.config.download_path;
+        let info = &context.metainfo.info;
+        let storage = if seeding {
+            Storage::open(info, folder)
+        } else {
+            Storage::create(info, folder)
+        }
+        .with_context(|| format!("failed to open storage in {}", folder.display()))?;
+        let storage = Arc::new(storage);
 
         let (tx, rx) = mpsc::channel(context.config.channel_buffer);
         let join_handle = tokio::spawn(async move {
@@ -59,7 +64,7 @@ impl Client {
                 listener,
                 connector,
                 context,
-                file,
+                storage,
                 has_pieces,
                 tx,
                 cancellation_token,
@@ -83,7 +88,7 @@ async fn run<L, C>(
     listener: L,
     connector: C,
     context: Arc<TorrentContext>,
-    file: Arc<File>,
+    storage: Arc<Storage>,
     has_pieces: BitSet,
     notifications: Sender<Notification>,
     cancellation_token: CancellationToken,
@@ -98,7 +103,7 @@ async fn run<L, C>(
         tx,
         notifications,
         connector,
-        file,
+        storage,
         cancellation_token.clone(),
     );
     let mut timers = Timers::new(&context.config);
@@ -133,25 +138,6 @@ async fn run<L, C>(
     executor.join().await;
 }
 
-/// Open the download file once, to be shared by the reader and writer.
-///
-/// When leeching, the file is created (or truncated) and pre-allocated to the
-/// torrent's total size. When seeding, the existing file is opened read-only.
-fn open_storage(context: &TorrentContext, seeding: bool) -> anyhow::Result<File> {
-    let path = &context.config.download_path;
-    if seeding {
-        return Ok(File::open(path)?);
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-    file.set_len(context.metainfo.info.total_size() as u64)?;
-    Ok(file)
-}
-
 #[cfg(test)]
 pub mod tests {
     use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
@@ -159,6 +145,7 @@ pub mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
+    use std::path::Path;
     use url::Url;
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
@@ -196,7 +183,7 @@ pub mod tests {
         }
     }
 
-    pub fn test_config(download_path: &str) -> Config {
+    pub fn test_config(download_path: impl Into<std::path::PathBuf>) -> Config {
         Config::new(download_path.into())
             .with_keep_alive_interval(Duration::from_secs(5))
             .with_unchoking_interval(Duration::from_secs(1))
@@ -285,27 +272,26 @@ pub mod tests {
         let seeder_addr = seeder_listener.local_addr().unwrap();
         let (_tracker, announce_url) = mock_tracker(&[seeder_addr]).await;
 
-        let source_path = "assets/alice_in_wonderland.txt";
         let cancellation_token = CancellationToken::new();
         let seeder_handle = Client::spawn(
             TcpListenerAdapter(seeder_listener),
             TcpConnector,
             Arc::new(TorrentContext {
                 metainfo: test_metainfo_with_announce_url(announce_url.clone()),
-                config: test_config(source_path).with_unchoking_interval(Duration::from_secs(2)),
+                config: test_config("assets").with_unchoking_interval(Duration::from_secs(2)),
             }),
             true,
             cancellation_token.clone(),
         )
         .expect("seeder should start");
 
-        let download_path = "/tmp/download.txt";
+        let leecher_dir = TempDir::new("leecher-single");
         let mut leecher_handle = Client::spawn(
             TcpListenerAdapter(leecher_listener),
             TcpConnector,
             Arc::new(TorrentContext {
                 metainfo: test_metainfo_with_announce_url(announce_url),
-                config: test_config(download_path),
+                config: test_config(leecher_dir.path()),
             }),
             false,
             cancellation_token.clone(),
@@ -326,13 +312,13 @@ pub mod tests {
         leecher_handle.join().await.unwrap();
 
         // Verify the leecher downloaded the file by comparing MD5 checksums
-        let source_md5 = md5sum(source_path).await;
-        let downloaded_md5 = md5sum(download_path).await;
-        tokio::fs::remove_file(download_path).await.unwrap();
+        let name = "alice_in_wonderland.txt";
+        let source_md5 = md5sum(&Path::new("assets").join(name)).await;
+        let downloaded_md5 = md5sum(&leecher_dir.path().join(name)).await;
         assert_eq!(source_md5, downloaded_md5);
     }
 
-    async fn md5sum(path: &str) -> md5::Digest {
+    async fn md5sum(path: &Path) -> md5::Digest {
         let mut file = tokio::fs::File::open(path)
             .await
             .expect("Failed to open file");
