@@ -52,21 +52,26 @@ impl Storage {
 
     /// Open the existing files of the torrent under `folder`, read-only, for seeding.
     pub fn open(info: &Info, folder: &Path) -> Result<Self> {
-        Self::build(info, folder, |path, size| {
+        let storage = Self::build(info, folder, |path, size| {
             let file =
                 File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-            let len = file
+            let metadata = file
                 .metadata()
-                .with_context(|| format!("failed to stat {}", path.display()))?
-                .len();
-            if len != size {
+                .with_context(|| format!("failed to stat {}", path.display()))?;
+            if !metadata.is_file() {
+                return Err(anyhow!("{} is not a file", path.display()));
+            }
+            if metadata.len() != size {
                 return Err(anyhow!(
-                    "{} is {len} bytes, expected {size}",
-                    path.display()
+                    "{} is {} bytes, expected {size}",
+                    path.display(),
+                    metadata.len()
                 ));
             }
             Ok(file)
-        })
+        })?;
+        storage.ensure_distinct()?;
+        Ok(storage)
     }
 
     fn build(
@@ -320,5 +325,30 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("t/a"));
+    }
+
+    #[test]
+    fn open_fails_when_two_entries_are_one_file() {
+        let tmp = TempDir::new("storage-open-same");
+        Storage::create(&info_with(&[("a", 1)]), tmp.path()).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("t/a"), tmp.path().join("t/b")).unwrap();
+        let err = Storage::open(&info_with(&[("a", 1), ("b", 1)]), tmp.path())
+            .err()
+            .unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("t/a"), "{message}");
+        assert!(message.contains("t/b"), "{message}");
+    }
+
+    #[test]
+    fn open_fails_when_a_directory_is_at_a_file_path() {
+        let tmp = TempDir::new("storage-open-dir");
+        std::fs::create_dir_all(tmp.path().join("t/a")).unwrap();
+        let err = Storage::open(&info_with(&[("a", 7)]), tmp.path())
+            .err()
+            .unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("t/a"), "{message}");
+        assert!(message.contains("is not a file"), "{message}");
     }
 }

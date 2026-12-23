@@ -33,6 +33,8 @@ cargo test --test integration_test_name
 # Run the torrent client with a .torrent file
 cargo run -- path/to/file.torrent [download/folder]
 
+# The download folder defaults to the current directory
+
 # Run with logging enabled
 RUST_LOG=info cargo run -- path/to/file.torrent
 RUST_LOG=debug cargo run -- path/to/file.torrent
@@ -201,6 +203,7 @@ Timer Events          Network Events
 ## Testing Strategy
 
 - **Integration test** (`client::tests::one_seeder_one_leecher`): Tests seeder-leecher scenario with mock tracker
+- **Multi-file integration test** (`client::tests::multi_file_seeder_leecher`): The Alice text split into three files of uneven sizes, so pieces cross file boundaries; each file is checked by MD5
 - **Mock tracker**: Uses `wiremock` to stub tracker HTTP responses
 - **MD5 validation**: Tests verify downloaded files match source via MD5 checksum
 - Test torrent with 6 pieces (32KB each) of "Alice in Wonderland" text

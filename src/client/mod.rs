@@ -318,13 +318,18 @@ pub mod tests {
         )
         .expect("leecher should start");
 
-        loop {
-            // Wait for leecher to finish downloading
-            let notification = leecher_handle.notifications.recv().await;
-            if let Some(Notification::DownloadComplete) = notification {
-                break;
+        // Wait for leecher to finish downloading
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match leecher_handle.notifications.recv().await {
+                    Some(Notification::DownloadComplete) => break,
+                    Some(_) => {}
+                    None => panic!("leecher stopped before completing"),
+                }
             }
-        }
+        })
+        .await
+        .expect("leecher did not complete in time");
 
         // Shutdown the swarm
         cancellation_token.cancel();
