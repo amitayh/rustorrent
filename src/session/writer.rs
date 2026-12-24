@@ -1,45 +1,92 @@
 use std::future::pending;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
-use log::debug;
+use log::{Level, debug, log};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::yield_now;
 use tokio::time::{Instant, sleep_until, timeout};
-use tokio_util::bytes::BytesMut;
+use tokio_util::bytes::{Bytes, BytesMut};
 use tokio_util::codec::Encoder;
 
-use crate::geometry::Geometry;
+use crate::geometry::{ByteRange, Geometry};
 use crate::message::{Message, MessageCodec};
+use crate::session::uploads::{UploadRequest, Uploads};
 use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{SessionId, ToPeer};
 
-/// The most bytes that may wait to be sent to a peer, besides a `Have` for every
-/// piece. A peer that reads never gets near this.
-const MAX_WAITING: usize = 1024 * 1024;
+/// The most bytes from the core that may wait to be sent to a peer, besides a `Have`
+/// for every piece. A peer that reads never gets near this.
+const MAX_WAITING_BYTES: usize = 1024 * 1024;
 
 /// The bytes that a `Have` takes on the wire
 const HAVE_SIZE: usize = 9;
 
-/// Sends what the core asks for, and keep-alives when that is nothing.
+/// Sends what the core and the peer ask for, and keep-alives when that is nothing.
 ///
 /// Keeps taking messages while the peer reads none. So it notices when the core
 /// drops the other end of `to_peer`, and what waits is all in one place, where it
 /// has a limit: a peer that chokes and unchokes us makes the core send it the same
 /// requests again and again.
+///
+/// Adds the block data that it sent to `unreported`, in bytes.
 pub async fn run<W>(
     id: SessionId,
     stream: W,
     mut to_peer: UnboundedReceiver<ToPeer>,
+    upload_requests: Receiver<UploadRequest>,
+    unreported: &watch::Sender<usize>,
     context: &SessionContext,
 ) -> SessionEnd
 where
     W: AsyncWrite + Unpin,
 {
-    let settings = &context.settings;
-    let max_waiting = MAX_WAITING + HAVE_SIZE * context.geometry.total_pieces();
-    let mut outbox = Outbox::new(stream, &context.geometry);
+    let outbox = Outbox::new(stream, &context.geometry);
+    let sent = send_all(
+        id,
+        outbox,
+        &mut to_peer,
+        upload_requests,
+        unreported,
+        context,
+    )
+    .await;
+    match sent {
+        Ok(end) => end,
+        Err(err) => {
+            debug!("{id:?} failed to write: {err}");
+            leave_to_reader(err, to_peer, context.settings.idle_timeout).await
+        }
+    }
+}
+
+/// Does the work of [`run`], until a write fails.
+async fn send_all<W>(
+    id: SessionId,
+    mut outbox: Outbox<W>,
+    to_peer: &mut UnboundedReceiver<ToPeer>,
+    mut upload_requests: Receiver<UploadRequest>,
+    unreported: &watch::Sender<usize>,
+    context: &SessionContext,
+) -> io::Result<SessionEnd>
+where
+    W: AsyncWrite + Unpin,
+{
+    let SessionContext {
+        geometry,
+        store,
+        settings,
+    } = context;
+    let max_waiting_bytes = MAX_WAITING_BYTES + HAVE_SIZE * geometry.total_pieces();
     let mut messages = Vec::new();
+    let mut uploads = Uploads::WeChoke;
+    // The peer knows that we have these pieces
+    let mut announced = geometry.no_pieces();
+    let reads = Arc::new(Semaphore::new(settings.reads_ahead.get()));
+    let mut failed_read_level = Level::Warn;
     loop {
         let deadline = match outbox.progress {
             Progress::Quiet { since } => since + settings.keep_alive_interval,
@@ -50,28 +97,77 @@ where
             // if the peer has room for them
             biased;
             sent = outbox.send() => {
-                if let Err(err) = sent {
-                    debug!("{id:?} failed to write: {err}");
-                    return leave_to_reader(err, to_peer, settings.idle_timeout).await;
+                if let Some(range) = sent? {
+                    unreported.send_modify(|bytes| *bytes += range.length());
+                    // As long as the peer has room and blocks are ready, nothing here
+                    // waits. The reader needs a turn too: the peer may have cancelled.
+                    yield_now().await;
                 }
             }
             // Takes all that are ready, so that they go out in one write
             count = to_peer.recv_many(&mut messages, usize::MAX) => {
                 if count == 0 {
-                    return SessionEnd::ClientGone;
+                    return Ok(SessionEnd::ClientGone);
                 }
                 for message in messages.drain(..) {
-                    let message = to_wire(message, &context.geometry);
+                    match &message {
+                        ToPeer::Choke => uploads = Uploads::WeChoke,
+                        ToPeer::Unchoke => {
+                            if let Uploads::WeChoke = uploads {
+                                // The peer sent these while we choked it
+                                while upload_requests.try_recv().is_ok() {}
+                                uploads = Uploads::serve();
+                            }
+                        }
+                        ToPeer::Have(piece) => {
+                            announced.insert(*piece);
+                        }
+                        ToPeer::Bitfield(pieces) => {
+                            for piece in pieces.iter() {
+                                announced.insert(piece);
+                            }
+                        }
+                        ToPeer::Interested
+                        | ToPeer::NotInterested
+                        | ToPeer::Request(_)
+                        | ToPeer::Cancel(_) => (),
+                    }
+                    let message = to_wire(message, geometry);
                     debug!("{id:?} > {message:?}");
                     outbox.push(message);
                 }
-                if outbox.unwritten.len() > max_waiting {
-                    return SessionEnd::NotReading;
+                if outbox.waiting_bytes() > max_waiting_bytes {
+                    return Ok(SessionEnd::NotReading);
                 }
             }
+            Some(request) = upload_requests.recv() => match request {
+                UploadRequest::Add(range) => {
+                    if announced.contains(range.piece()) && outbox.block() != Some(range) {
+                        uploads.add(range, settings.max_upload_requests);
+                    }
+                }
+                UploadRequest::Cancel(range) => uploads.cancel(range),
+            },
+            permit = Arc::clone(&reads).acquire_owned(), if uploads.next_to_read().is_some() => {
+                uploads.start_read(store, permit.expect("nobody closes the semaphore"));
+            }
+            // One at a time, and only after looking at all of the above: what is in
+            // the outbox can't be taken back when we choke the peer or it cancels
+            (range, data) = uploads.next_block(),
+                if matches!(outbox.progress, Progress::Quiet { .. }) => match data {
+                Ok(data) => {
+                    debug!("{id:?} > {range:?}");
+                    outbox.push_block(range, data);
+                }
+                Err(err) => {
+                    log!(failed_read_level, "{id:?} can't upload {range:?}: {err}");
+                    // The peer could fill the log by asking again and again
+                    failed_read_level = Level::Debug;
+                }
+            },
             () = sleep_until(deadline) => match outbox.progress {
                 Progress::Quiet { .. } => outbox.push(Message::KeepAlive),
-                Progress::Sending { .. } => return SessionEnd::NotReading,
+                Progress::Sending { .. } => return Ok(SessionEnd::NotReading),
             }
         }
     }
@@ -101,7 +197,15 @@ struct Outbox<W> {
     codec: MessageCodec,
     /// Encoded messages, without the part that is written already
     unwritten: BytesMut,
+    /// The block in `unwritten`, if there is one
+    block: Option<UnwrittenBlock>,
     progress: Progress,
+}
+
+struct UnwrittenBlock {
+    range: ByteRange,
+    /// The block ends after this many bytes of [`Outbox::unwritten`]
+    left: usize,
 }
 
 enum Progress {
@@ -118,6 +222,7 @@ impl<W: AsyncWrite + Unpin> Outbox<W> {
             stream,
             codec: MessageCodec::new(geometry.max_message_size()),
             unwritten: BytesMut::new(),
+            block: None,
             progress: Progress::Quiet {
                 since: Instant::now(),
             },
@@ -140,10 +245,36 @@ impl<W: AsyncWrite + Unpin> Outbox<W> {
         }
     }
 
+    /// Adds a block after the messages that are not sent yet. None of them may be a
+    /// block.
+    fn push_block(&mut self, range: ByteRange, data: Bytes) {
+        self.push(Message::Block {
+            piece: range.piece().into(),
+            offset: range.offset(),
+            data,
+        });
+        self.block = Some(UnwrittenBlock {
+            range,
+            left: self.unwritten.len(),
+        });
+    }
+
+    /// The block that is not all sent yet, if there is one.
+    fn block(&self) -> Option<ByteRange> {
+        self.block.as_ref().map(|block| block.range)
+    }
+
+    /// How many bytes wait to be sent after the block, or in all if there is none.
+    fn waiting_bytes(&self) -> usize {
+        self.unwritten.len() - self.block.as_ref().map_or(0, |block| block.left)
+    }
+
     /// Gets some more of the messages sent. Returns after each bit of progress,
     /// and never if everything is sent. Dropping this before it returns loses
     /// nothing.
-    async fn send(&mut self) -> io::Result<()> {
+    ///
+    /// Returns the block if this sent the last of it.
+    async fn send(&mut self) -> io::Result<Option<ByteRange>> {
         match self.progress {
             Progress::Quiet { .. } => return pending().await,
             Progress::Sending { .. } => (),
@@ -162,8 +293,14 @@ impl<W: AsyncWrite + Unpin> Outbox<W> {
             self.progress = Progress::Sending {
                 since: Instant::now(),
             };
+            if let Some(block) = &mut self.block {
+                block.left = block.left.saturating_sub(written);
+                if block.left == 0 {
+                    return Ok(self.block.take().map(|block| block.range));
+                }
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }
 

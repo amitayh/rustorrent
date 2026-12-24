@@ -1,3 +1,5 @@
+mod uploads;
+
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,11 +34,15 @@ const FOREVER: Duration = Duration::from_secs(100 * 60);
 /// Room for everything a test sends
 const ROOMY: usize = 1024 * 1024;
 
+const ALICE: &str = "alice_in_wonderland.txt";
+
 /// A session for the Alice torrent: 6 pieces of 2 blocks, but the last one is
-/// a single block of 6757 bytes. The test plays both the peer and the core.
+/// a single block of 6757 bytes. All of it is on disk. The test plays both the
+/// peer and the core.
 struct Session {
     id: SessionId,
     geometry: Arc<Geometry>,
+    store: Arc<PieceStore>,
     /// The peer's end of the connection
     peer: Framed<DuplexStream, MessageCodec>,
     /// The core's ends of the channels
@@ -44,7 +50,7 @@ struct Session {
     events: mpsc::Receiver<Event>,
     end: JoinHandle<SessionEnd>,
     started: Instant,
-    _folder: TempDir,
+    folder: TempDir,
 }
 
 impl Session {
@@ -66,12 +72,14 @@ impl Session {
         static SESSIONS: AtomicUsize = AtomicUsize::new(0);
         let name = format!("session-{}", SESSIONS.fetch_add(1, Ordering::Relaxed));
         let folder = TempDir::new(&name);
+        std::fs::write(folder.path().join(ALICE), alice()).unwrap();
         let info = test_metainfo().info;
         let geometry = Arc::new(Geometry::new(&info).unwrap());
         let (store, _) = PieceStore::open(&info, Arc::clone(&geometry), folder.path()).unwrap();
+        let store = Arc::new(store);
         let context = SessionContext {
             geometry: Arc::clone(&geometry),
-            store: Arc::new(store),
+            store: Arc::clone(&store),
             settings: SessionSettings::default(),
         };
 
@@ -85,13 +93,15 @@ impl Session {
         let end = tokio::spawn(run(id, ours.unwrap(), to_peer_rx, events_tx, context));
         Self {
             id,
-            peer: Framed::new(theirs, MessageCodec::new(geometry.max_message_size())),
+            // It may ask for more than a block at once
+            peer: Framed::new(theirs, MessageCodec::new(64 * 1024)),
             geometry,
+            store,
             to_peer,
             events,
             end,
             started: Instant::now(),
-            _folder: folder,
+            folder,
         }
     }
 
@@ -140,6 +150,10 @@ impl Session {
         let end = end.expect("the session goes on").unwrap();
         (end, self.started.elapsed())
     }
+}
+
+fn alice() -> Vec<u8> {
+    std::fs::read(std::path::Path::new("assets").join(ALICE)).unwrap()
 }
 
 /// A block message with zeros
@@ -477,7 +491,6 @@ async fn the_last_blocks_of_a_peer_that_hangs_up_arrive() {
         mut events,
         end,
         geometry,
-        _folder,
         ..
     } = Session::with_events(ROOMY, 1).await;
     let blocks: Vec<_> = geometry

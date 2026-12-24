@@ -8,6 +8,7 @@ use tokio_util::codec::FramedRead;
 
 use crate::geometry::Geometry;
 use crate::message::{Message, MessageCodec, WireRange};
+use crate::session::uploads::UploadRequest;
 use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{Event, FromPeer, SessionId};
 
@@ -17,10 +18,12 @@ const READ_BUFFER_SIZE: usize = 256 * 1024;
 
 /// Passes on what the peer sends, until it stops making sense or there is no more.
 ///
-/// Waits while `events` is full. The peer then has to wait too.
+/// Waits while `events` is full, and then the peer has to wait too. Never waits for
+/// the writer, which may itself be waiting for the peer to read.
 pub async fn run<R>(
     id: SessionId,
     stream: R,
+    upload_requests: &mpsc::Sender<UploadRequest>,
     events: &mpsc::Sender<Event>,
     context: &SessionContext,
 ) -> SessionEnd
@@ -40,25 +43,38 @@ where
             Err(_) => return SessionEnd::Idle,
         };
         debug!("{id:?} < {message:?}");
-        let message = match check(message, geometry) {
-            Ok(Some(message)) => message,
-            Ok(None) => {
-                // Nothing else here gives other tasks a turn while the buffer has
-                // more of these, and it has room for very many
-                consume_budget().await;
+        match check(message, geometry) {
+            Ok(Recipient::Core(message)) => {
+                if events.send(Event::Received(id, message)).await.is_err() {
+                    return SessionEnd::ClientGone;
+                }
                 continue;
             }
+            Ok(Recipient::Writer(request)) => {
+                // Dropped if there is no room, or if the writer can't send any more
+                if let Err(err) = upload_requests.try_send(request) {
+                    debug!("{id:?} upload request ignored: {err}");
+                }
+            }
+            Ok(Recipient::Nobody) => (),
             Err(message) => return SessionEnd::Invalid(message),
-        };
-        if events.send(Event::Received(id, message)).await.is_err() {
-            return SessionEnd::ClientGone;
         }
+        // Nothing else here gives other tasks a turn while the buffer has more of
+        // these, and it has room for very many
+        consume_budget().await;
     }
 }
 
-/// What `message` says about our torrent. `None` if there is nothing in it for
-/// the core, and the message itself if it can't be about our torrent.
-fn check(message: Message, geometry: &Geometry) -> Result<Option<FromPeer>, Message> {
+/// Who needs a message that makes sense for our torrent, and what it says to them.
+enum Recipient {
+    Core(FromPeer),
+    Writer(UploadRequest),
+    Nobody,
+}
+
+/// What `message` says about our torrent, or the message itself if it can't be
+/// about our torrent.
+fn check(message: Message, geometry: &Geometry) -> Result<Recipient, Message> {
     let checked = match message {
         Message::Choke => FromPeer::Choke,
         Message::Unchoke => FromPeer::Unchoke,
@@ -86,12 +102,20 @@ fn check(message: Message, geometry: &Geometry) -> Result<Option<FromPeer>, Mess
                 });
             }
         },
-        // We don't serve uploads yet
-        Message::Request(_) | Message::Cancel(_) => return Ok(None),
+        // One that we can't serve is no reason to hang up: the peer may still have
+        // blocks for us
+        Message::Request(range) => {
+            let request = geometry.check_range(range).map(UploadRequest::Add);
+            return Ok(request.map_or(Recipient::Nobody, Recipient::Writer));
+        }
+        Message::Cancel(range) => {
+            let request = geometry.check_range(range).map(UploadRequest::Cancel);
+            return Ok(request.map_or(Recipient::Nobody, Recipient::Writer));
+        }
         // Only shows that the peer is there, which it did by arriving
-        Message::KeepAlive => return Ok(None),
+        Message::KeepAlive => return Ok(Recipient::Nobody),
         // The port of the peer's DHT node, which we have no use for
-        Message::Port(_) => return Ok(None),
+        Message::Port(_) => return Ok(Recipient::Nobody),
     };
-    Ok(Some(checked))
+    Ok(Recipient::Core(checked))
 }
