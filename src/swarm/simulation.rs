@@ -1,0 +1,910 @@
+//! Random downloads: simulated peers and a simulated disk around a [`Swarm`].
+//!
+//! The swarm is judged only by its commands, and by the [`Phase`] it says it is in.
+//! [`Rules`] says what it may do and what it has to do, but not which blocks it
+//! should choose.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Display;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use rand::rngs::StdRng;
+use rand::seq::{IndexedRandom, IteratorRandom};
+use rand::{Rng, SeedableRng};
+use tokio::time::Instant;
+use tokio_util::bytes::Bytes;
+
+use super::Swarm;
+use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
+use super::order::PieceOrder;
+use super::peer::Interest;
+use super::settings::SwarmSettings;
+use super::stats::Phase;
+use crate::geometry::tests::geometry;
+use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
+use crate::piece_data::PieceData;
+
+/// How many downloads to simulate with each [`PieceOrder`]
+const SEEDS: u64 = 500;
+
+const MAX_PIECES: usize = 20;
+const MAX_BLOCKS_PER_PIECE: usize = 5;
+const MAX_PEERS: usize = 8;
+
+/// Shorter than by default, because every stall takes many steps
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a download may take in simulated time. The longest of 100,000 took less
+/// than a quarter of this.
+const TIME_LIMIT: Duration = STALL_TIMEOUT.saturating_mul(400);
+
+/// What is hard to get right, and has to happen often for this to prove anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Case {
+    /// A block was requested from one more peer, in end game
+    Copy,
+    /// A copy was cancelled because another peer was faster
+    CancelledCopy,
+    Stall,
+    CorruptPiece,
+    /// A block arrived that the swarm was no longer waiting for
+    LateBlock,
+    /// So many pieces were being stored that the next one could not start
+    StoringLimit,
+}
+
+#[test]
+fn every_random_download_finishes_rarest_first() {
+    finish_random_downloads(PieceOrder::RarestFirst);
+}
+
+#[test]
+fn every_random_download_finishes_in_order() {
+    finish_random_downloads(PieceOrder::InOrder);
+}
+
+fn finish_random_downloads(order: PieceOrder) {
+    let mut cases = Vec::new();
+    for seed in 0..SEEDS {
+        let mut simulation = Simulation::new(seed, order);
+        simulation.run();
+        cases.append(&mut simulation.rules.cases);
+    }
+    for case in [
+        Case::Copy,
+        Case::CancelledCopy,
+        Case::Stall,
+        Case::CorruptPiece,
+        Case::LateBlock,
+        Case::StoringLimit,
+    ] {
+        let count = cases.iter().filter(|other| **other == case).count();
+        println!("{case:?}: {count}");
+        assert!(
+            count as u64 >= SEEDS / 2,
+            "{case:?} happened only {count} times"
+        );
+    }
+}
+
+/// One download, from the first peer to the last piece.
+struct Simulation {
+    seed: u64,
+    order: PieceOrder,
+    rng: StdRng,
+    geometry: Arc<Geometry>,
+    swarm: Swarm,
+    rules: Rules,
+    ids: SessionIds,
+    peers: Vec<Peer>,
+    /// The pieces that the disk has not answered for
+    disk: Vec<(PieceIndex, PieceData)>,
+    started: Instant,
+    now: Instant,
+}
+
+impl Simulation {
+    fn new(seed: u64, order: PieceOrder) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let geometry = Arc::new(random_geometry(&mut rng));
+        // Low, so that they are reached often
+        let limits = Limits {
+            requests_per_peer: rng.random_range(1..=6),
+            end_game_requesters: rng.random_range(1..=3),
+            storing: rng.random_range(1..=3),
+        };
+        let first_piece = geometry.piece(0).unwrap();
+        let settings = SwarmSettings {
+            requests_per_peer: NonZeroUsize::new(limits.requests_per_peer).unwrap(),
+            end_game_requesters: NonZeroUsize::new(limits.end_game_requesters).unwrap(),
+            piece_order: order,
+            max_storing_bytes: limits.storing * geometry.piece_size(first_piece),
+            stall_timeout: STALL_TIMEOUT,
+            ..SwarmSettings::default()
+        };
+        let now = Instant::now();
+        Self {
+            seed,
+            order,
+            swarm: Swarm::new(
+                Arc::clone(&geometry),
+                settings,
+                geometry.no_pieces(),
+                StdRng::seed_from_u64(seed),
+                now,
+            ),
+            rules: Rules::new(Arc::clone(&geometry), limits, now),
+            geometry,
+            rng,
+            ids: SessionIds::default(),
+            peers: Vec::new(),
+            disk: Vec::new(),
+            started: now,
+            now,
+        }
+    }
+
+    fn run(&mut self) {
+        for role in random_roles(&mut self.rng) {
+            self.add_peer(role);
+            // Long enough for some to stop for good before the next one connects
+            for _ in 0..self.rng.random_range(0..=60) {
+                self.step();
+            }
+        }
+        while self.swarm.stats().phase() == Phase::Downloading {
+            assert!(self.elapsed() < TIME_LIMIT, "the download never finishes");
+            self.step();
+        }
+        assert_eq!(
+            self.rules.have.len(),
+            self.geometry.total_pieces(),
+            "seeding without all pieces"
+        );
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.now - self.started
+    }
+
+    fn add_peer(&mut self, role: Role) {
+        let number = self.peers.len() as u8 + 1;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, number)), 6881);
+        let mut peer = Peer::new(role, addr, &self.geometry, &mut self.rng);
+        let connected = peer.connect(self.ids.next_id(), &mut self.rng);
+        self.peers.push(peer);
+        self.handle(connected);
+    }
+
+    /// A moment later, one random thing happens.
+    fn step(&mut self) {
+        self.now += self
+            .rng
+            .random_range(Duration::ZERO..Duration::from_millis(200));
+        let event = match self.rng.random_range(0..20) {
+            0 => Some(Event::Tick),
+            1 => self.answer_from_disk(),
+            _ => {
+                let now = self.elapsed();
+                let awake = self.peers.iter_mut().filter(|peer| match peer.activity {
+                    Activity::Awake => true,
+                    Activity::PausedUntil(end) => end <= now,
+                    Activity::StoppedForGood => false,
+                });
+                match awake.choose(&mut self.rng) {
+                    None => Some(Event::Tick),
+                    Some(peer) => peer.act(now, &self.geometry, &mut self.ids, &mut self.rng),
+                }
+            }
+        };
+        if let Some(event) = event {
+            self.handle(event);
+        }
+    }
+
+    /// Verifies one of the pieces that wait for it.
+    fn answer_from_disk(&mut self) -> Option<Event> {
+        let index = (0..self.disk.len()).choose(&mut self.rng)?;
+        let (piece, data) = self.disk.swap_remove(index);
+        let blocks = self.geometry.blocks(piece);
+        let valid = blocks.map(|block| valid_data(&self.geometry, block));
+        Some(if data.blocks().cloned().eq(valid) {
+            Event::PieceStored(piece)
+        } else {
+            Event::PieceCorrupt(piece)
+        })
+    }
+
+    /// Tells the swarm about `event`, then checks its commands and carries them out.
+    fn handle(&mut self, event: Event) {
+        self.rules.observe(self.now, &event);
+        for command in self.swarm.handle(self.now, event) {
+            match command {
+                Command::Dial(addr) => panic!("dialed {addr}, which nobody found"),
+                Command::Send(to, message) => {
+                    self.rules.check_message(to, &message);
+                    let mut sessions = self.peers.iter_mut().flat_map(|peer| &mut peer.session);
+                    let session = sessions.find(|session| session.id == to);
+                    session.unwrap().receive(message);
+                }
+                Command::Store { piece, data } => {
+                    self.rules.check_store(piece, &data);
+                    self.disk.push((piece, data));
+                }
+            }
+        }
+        self.rules.check_nothing_is_forgotten();
+    }
+}
+
+/// Tells which download failed and how things were, also when the swarm panics.
+impl Drop for Simulation {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        eprintln!(
+            "seed {}, {:?}, after {:?}, {:?}",
+            self.seed,
+            self.order,
+            self.elapsed(),
+            self.rules.limits,
+        );
+        self.rules.print();
+        for peer in &self.peers {
+            peer.print();
+        }
+    }
+}
+
+fn random_geometry(rng: &mut StdRng) -> Geometry {
+    let pieces = rng.random_range(1..=MAX_PIECES);
+    let piece_length = rng.random_range(1..=MAX_BLOCKS_PER_PIECE) * BLOCK_SIZE as usize;
+    let last_piece = rng.random_range(1..=piece_length);
+    let total_size = (pieces - 1) * piece_length + last_piece;
+    geometry(piece_length, pieces, &[total_size])
+}
+
+/// Every block has other data, so that none can be taken for another.
+fn valid_data(geometry: &Geometry, block: BlockId) -> Bytes {
+    let number = usize::from(block.piece()) * MAX_BLOCKS_PER_PIECE + block.index();
+    vec![number as u8; geometry.wire_range(block).length].into()
+}
+
+/// What is not the data of any block.
+fn bad_data(geometry: &Geometry, block: BlockId) -> Bytes {
+    vec![u8::MAX; geometry.wire_range(block).length].into()
+}
+
+// The peers
+
+/// A simulated peer. What it sends reaches the swarm later and in the same order, so
+/// each of the two can act on something that has changed on the other side.
+struct Peer {
+    addr: SocketAddr,
+    role: Role,
+    chokes_us_again: ChokesUsAgain,
+    pieces: PieceSet,
+    activity: Activity,
+    /// `None` while it is away
+    session: Option<Session>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Has every piece and sends only valid data. It may choke us or pause, but it
+    /// always comes back, and it never leaves.
+    HonestSeeder,
+    /// May also leave, connect again, and send bad data
+    Unreliable,
+    /// Like `Unreliable`, but some time after it unchoked us it stops for good, and
+    /// stays connected
+    Doomed,
+}
+
+/// Whether a peer that has unchoked us ever chokes us again.
+#[derive(Debug, Clone, Copy)]
+enum ChokesUsAgain {
+    /// Then only a delivery can end a stall. Otherwise the next unchoke does too, and
+    /// hides it if the swarm no longer asks a peer that has stalled.
+    Never,
+    Sometimes,
+}
+
+/// A peer that is not awake stays connected, but nothing arrives from it, not even
+/// what it has sent before.
+#[derive(Debug, Clone, Copy)]
+enum Activity {
+    Awake,
+    /// As the time since the start
+    PausedUntil(Duration),
+    StoppedForGood,
+}
+
+/// One connection, as the peer sees it.
+struct Session {
+    id: SessionId,
+    /// What we last told it
+    our_interest: Interest,
+    requests: Requests,
+    /// What it sent us and has not arrived yet, the oldest first
+    sent: VecDeque<FromPeer>,
+}
+
+/// What a peer does with our requests.
+enum Requests {
+    /// It drops them, because it chokes us
+    Dropped,
+    /// It answers them. These are the ones it still has to.
+    Kept(Vec<BlockId>),
+}
+
+/// The peers in the order in which they connect. Exactly one is an honest seeder, and
+/// if any are doomed, at least one of them goes before it.
+fn random_roles(rng: &mut StdRng) -> Vec<Role> {
+    // Often nobody but the seeder is left to finish the download
+    let doomed = *[0.2, 1.0].choose(rng).unwrap();
+    let mut roles: Vec<_> = (0..rng.random_range(0..MAX_PEERS))
+        .map(|_| {
+            if rng.random_bool(doomed) {
+                Role::Doomed
+            } else {
+                Role::Unreliable
+            }
+        })
+        .collect();
+    let first_doomed = roles.iter().position(|role| *role == Role::Doomed);
+    let earliest = first_doomed.map_or(0, |index| index + 1);
+    let seeder = rng.random_range(earliest..=roles.len());
+    roles.insert(seeder, Role::HonestSeeder);
+    roles
+}
+
+impl Peer {
+    fn new(role: Role, addr: SocketAddr, geometry: &Geometry, rng: &mut StdRng) -> Self {
+        let share = match role {
+            Role::HonestSeeder => 1.0,
+            Role::Unreliable | Role::Doomed => *[0.5, 1.0].choose(rng).unwrap(),
+        };
+        let mut pieces = geometry.no_pieces();
+        for piece in geometry.pieces().filter(|_| rng.random_bool(share)) {
+            pieces.insert(piece);
+        }
+        let chokes_us_again = [
+            ChokesUsAgain::Never,
+            ChokesUsAgain::Never,
+            ChokesUsAgain::Sometimes,
+        ];
+        Self {
+            addr,
+            role,
+            chokes_us_again: *chokes_us_again.choose(rng).unwrap(),
+            pieces,
+            activity: Activity::Awake,
+            session: None,
+        }
+    }
+
+    /// Starts a session, in which it first tells us what it has.
+    fn connect(&mut self, id: SessionId, rng: &mut StdRng) -> Event {
+        let sent = if rng.random_ratio(3, 4) {
+            VecDeque::from([FromPeer::Bitfield(self.pieces.clone())])
+        } else {
+            self.pieces.iter().map(FromPeer::Have).collect()
+        };
+        self.session = Some(Session {
+            id,
+            our_interest: Interest::NotInterested,
+            requests: Requests::Dropped,
+            sent,
+        });
+        Event::Connected(id, self.addr)
+    }
+
+    /// Does one random thing. Returns what the swarm notices at once, if anything.
+    fn act(
+        &mut self,
+        now: Duration,
+        geometry: &Geometry,
+        ids: &mut SessionIds,
+        rng: &mut StdRng,
+    ) -> Option<Event> {
+        self.activity = Activity::Awake;
+        let Some(session) = &mut self.session else {
+            let returns = rng.random_ratio(1, 10);
+            return returns.then(|| self.connect(ids.next_id(), rng));
+        };
+        if rng.random_ratio(3, 5) {
+            let message = session.sent.pop_front()?;
+            return Some(Event::Received(session.id, message));
+        }
+        match rng.random_range(0..100) {
+            0..2 => return self.leave(),
+            2..8 => {
+                let time = rng.random_range(STALL_TIMEOUT / 2..STALL_TIMEOUT * 3);
+                self.activity = Activity::PausedUntil(now + time);
+            }
+            8..16 => self.stop_for_good(),
+            16..20 => match self.chokes_us_again {
+                ChokesUsAgain::Never => {}
+                ChokesUsAgain::Sometimes => session.choke_us(),
+            },
+            20..25 => session.repeat(&self.pieces, rng),
+            25..28 => {
+                let missing = geometry
+                    .pieces()
+                    .filter(|piece| !self.pieces.contains(*piece));
+                if let Some(piece) = missing.choose(rng) {
+                    self.pieces.insert(piece);
+                    session.sent.push_back(FromPeer::Have(piece));
+                }
+            }
+            _ => session.serve(self.role, geometry, rng),
+        }
+        None
+    }
+
+    /// What it sent and has not arrived yet is lost.
+    fn leave(&mut self) -> Option<Event> {
+        match self.role {
+            Role::HonestSeeder => None,
+            Role::Unreliable | Role::Doomed => {
+                let session = self.session.take()?;
+                Some(Event::Disconnected(session.id))
+            }
+        }
+    }
+
+    fn stop_for_good(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        match self.role {
+            Role::HonestSeeder | Role::Unreliable => {}
+            Role::Doomed => match session.requests {
+                Requests::Dropped => {}
+                Requests::Kept(_) => self.activity = Activity::StoppedForGood,
+            },
+        }
+    }
+
+    fn print(&self) {
+        let ip = self.addr.ip();
+        eprint!("{ip}: {:?}, {:?}, ", self.role, self.activity);
+        let Some(session) = &self.session else {
+            eprintln!("away");
+            return;
+        };
+        let sent = session.sent.len();
+        eprint!("{:?}, {sent} messages on the way, ", session.id);
+        match &session.requests {
+            Requests::Dropped => eprintln!("chokes us"),
+            Requests::Kept(blocks) => {
+                eprintln!("has to send {}", list(blocks.iter().copied().map(name)));
+            }
+        }
+    }
+}
+
+impl Session {
+    /// A message from us arrives.
+    fn receive(&mut self, message: ToPeer) {
+        match message {
+            ToPeer::Interested => self.our_interest = Interest::Interested,
+            ToPeer::NotInterested => self.our_interest = Interest::NotInterested,
+            ToPeer::Request(block) => match &mut self.requests {
+                Requests::Dropped => {}
+                Requests::Kept(blocks) => blocks.push(block),
+            },
+            ToPeer::Cancel(block) => match &mut self.requests {
+                Requests::Dropped => {}
+                Requests::Kept(blocks) => blocks.retain(|other| *other != block),
+            },
+            // It wants nothing from us
+            ToPeer::Choke | ToPeer::Unchoke | ToPeer::Have(_) | ToPeer::Bitfield(_) => {}
+        }
+    }
+
+    /// Unchokes us if we are interested, or sends one of the blocks we asked for.
+    fn serve(&mut self, role: Role, geometry: &Geometry, rng: &mut StdRng) {
+        match &mut self.requests {
+            Requests::Dropped => match self.our_interest {
+                Interest::NotInterested => {}
+                Interest::Interested => {
+                    self.requests = Requests::Kept(Vec::new());
+                    self.sent.push_back(FromPeer::Unchoke);
+                }
+            },
+            Requests::Kept(blocks) => {
+                let Some(index) = (0..blocks.len()).choose(rng) else {
+                    return;
+                };
+                let block = blocks.swap_remove(index);
+                let bad = match role {
+                    Role::HonestSeeder => 0.0,
+                    Role::Unreliable | Role::Doomed => 0.05,
+                };
+                let data = if rng.random_bool(bad) {
+                    bad_data(geometry, block)
+                } else {
+                    valid_data(geometry, block)
+                };
+                self.sent.push_back(FromPeer::Block { block, data });
+            }
+        }
+    }
+
+    fn choke_us(&mut self) {
+        match self.requests {
+            Requests::Dropped => {}
+            Requests::Kept(_) => {
+                self.requests = Requests::Dropped;
+                self.sent.push_back(FromPeer::Choke);
+            }
+        }
+    }
+
+    /// Tells us once more that it has a piece, or whether it chokes us.
+    fn repeat(&mut self, pieces: &PieceSet, rng: &mut StdRng) {
+        let choking = match self.requests {
+            Requests::Dropped => FromPeer::Choke,
+            Requests::Kept(_) => FromPeer::Unchoke,
+        };
+        let have = pieces.iter().choose(rng).map(FromPeer::Have);
+        let message = [Some(choking), have].into_iter().flatten().choose(rng);
+        self.sent.extend(message);
+    }
+}
+
+// The rules
+
+/// Checks what the swarm does against what it was told until then.
+///
+/// The simulated peers can't be asked instead: they may have changed their mind, and
+/// the message that says so is still on the way.
+struct Rules {
+    geometry: Arc<Geometry>,
+    limits: Limits,
+    /// When the latest event happened
+    now: Instant,
+    /// The sessions that have not ended
+    suppliers: BTreeMap<SessionId, Supplier>,
+    /// The pieces on disk
+    have: PieceSet,
+    /// The pieces that are not on disk, but some block of them was requested
+    started: BTreeSet<PieceIndex>,
+    /// Those of `started` that the disk has not answered for
+    storing: BTreeSet<PieceIndex>,
+    /// The blocks of `started` that arrived
+    received: BTreeMap<BlockId, Bytes>,
+    /// The requests of the peers that have stalled as of this event, and that have not
+    /// been cancelled yet
+    overdue: BTreeSet<(SessionId, BlockId)>,
+    /// What came up so far
+    cases: Vec<Case>,
+}
+
+/// As in the settings, but `storing` is in pieces.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    requests_per_peer: usize,
+    end_game_requesters: usize,
+    storing: usize,
+}
+
+/// One session, as the swarm has to see it.
+struct Supplier {
+    has: PieceSet,
+    pipeline: Pipeline,
+    requested: BTreeSet<BlockId>,
+    /// While anything is requested: its last delivery, or our first request if that
+    /// was later
+    waiting_since: Instant,
+}
+
+/// How many requests a peer may have at once.
+#[derive(Debug, Clone, Copy)]
+enum Pipeline {
+    /// None: it chokes us
+    Closed,
+    /// One: it stalled, and has neither delivered nor unchoked us since
+    Probe,
+    /// As many as the settings allow
+    Full,
+}
+
+impl Rules {
+    fn new(geometry: Arc<Geometry>, limits: Limits, now: Instant) -> Self {
+        Self {
+            limits,
+            now,
+            suppliers: BTreeMap::new(),
+            have: geometry.no_pieces(),
+            started: BTreeSet::new(),
+            storing: BTreeSet::new(),
+            received: BTreeMap::new(),
+            overdue: BTreeSet::new(),
+            cases: Vec::new(),
+            geometry,
+        }
+    }
+
+    /// The swarm is about to be told of `event`.
+    fn observe(&mut self, now: Instant, event: &Event) {
+        self.now = now;
+        match event {
+            Event::Connected(id, _) => {
+                let supplier = Supplier {
+                    has: self.geometry.no_pieces(),
+                    pipeline: Pipeline::Closed,
+                    requested: BTreeSet::new(),
+                    waiting_since: now,
+                };
+                self.suppliers.insert(*id, supplier);
+            }
+            Event::Disconnected(id) => {
+                self.suppliers.remove(id);
+            }
+            Event::Received(from, message) => self.observe_message(*from, message),
+            Event::PieceStored(piece) => {
+                self.end_storing(*piece);
+                self.have.insert(*piece);
+            }
+            Event::PieceCorrupt(piece) => {
+                self.end_storing(*piece);
+                self.cases.push(Case::CorruptPiece);
+            }
+            Event::Tick => self.find_stalled(),
+            Event::PeerFound(_) | Event::DialFailed(_) | Event::Uploaded { to: _, bytes: _ } => {}
+        }
+    }
+
+    /// Only a tick makes a peer stall, however long ago its time was up.
+    fn find_stalled(&mut self) {
+        for (id, supplier) in &mut self.suppliers {
+            let waiting = self.now - supplier.waiting_since;
+            if supplier.requested.is_empty() || waiting < STALL_TIMEOUT {
+                continue;
+            }
+            supplier.pipeline = Pipeline::Probe;
+            let requested = supplier.requested.iter();
+            self.overdue.extend(requested.map(|block| (*id, *block)));
+            self.cases.push(Case::Stall);
+        }
+    }
+
+    fn observe_message(&mut self, from: SessionId, message: &FromPeer) {
+        let supplier = self.suppliers.get_mut(&from).unwrap();
+        match message {
+            FromPeer::Choke => {
+                supplier.pipeline = Pipeline::Closed;
+                supplier.requested.clear();
+            }
+            FromPeer::Unchoke => match supplier.pipeline {
+                Pipeline::Closed => supplier.pipeline = Pipeline::Full,
+                Pipeline::Probe | Pipeline::Full => {}
+            },
+            FromPeer::Have(piece) => {
+                supplier.has.insert(*piece);
+            }
+            FromPeer::Bitfield(pieces) => supplier.has = pieces.clone(),
+            FromPeer::Block { block, data } => {
+                if supplier.requested.remove(block) {
+                    supplier.pipeline = Pipeline::Full;
+                    supplier.waiting_since = self.now;
+                    self.received.insert(*block, data.clone());
+                } else {
+                    self.cases.push(Case::LateBlock);
+                }
+            }
+            FromPeer::Interested | FromPeer::NotInterested => {}
+        }
+    }
+
+    fn end_storing(&mut self, piece: PieceIndex) {
+        self.storing.remove(&piece);
+        self.started.remove(&piece);
+        self.received.retain(|block, _| block.piece() != piece);
+    }
+
+    fn check_message(&mut self, to: SessionId, message: &ToPeer) {
+        assert!(self.suppliers.contains_key(&to), "{to:?} has ended");
+        match message {
+            ToPeer::Request(block) => self.check_request(to, *block),
+            ToPeer::Cancel(block) => self.check_cancel(to, *block),
+            ToPeer::Choke
+            | ToPeer::Unchoke
+            | ToPeer::Interested
+            | ToPeer::NotInterested
+            | ToPeer::Have(_)
+            | ToPeer::Bitfield(_) => {}
+        }
+    }
+
+    fn check_request(&mut self, to: SessionId, block: BlockId) {
+        let piece = block.piece();
+        let request = format!("requested {} from {to:?}", name(block));
+        assert!(!self.have.contains(piece), "{request}: it is on disk");
+        assert!(!self.received.contains_key(&block), "{request}: we have it");
+
+        let requesters = self.requesters(block).count();
+        if requesters > 0 {
+            if let Some(other) = self.unrequested(self.geometry.pieces()).next() {
+                panic!(
+                    "{request}: a copy, but nobody was asked for {}",
+                    name(other)
+                );
+            }
+            let max_requesters = self.limits.end_game_requesters;
+            assert!(requesters < max_requesters, "{request}: too many copies");
+            self.cases.push(Case::Copy);
+        }
+        if self.started.insert(piece) {
+            let storing = self.storing.len();
+            assert!(storing < self.limits.storing, "{request}: the disk is busy");
+        }
+
+        let supplier = self.suppliers.get_mut(&to).unwrap();
+        assert!(
+            supplier.has.contains(piece),
+            "{request}: it has no such piece"
+        );
+        if supplier.requested.is_empty() {
+            supplier.waiting_since = self.now;
+        }
+        assert!(supplier.requested.insert(block), "{request}: twice");
+        let max_requests = supplier.pipeline.max_requests(self.limits);
+        let requests = supplier.requested.len();
+        assert!(requests <= max_requests, "{request}: {requests} at once");
+    }
+
+    fn check_cancel(&mut self, to: SessionId, block: BlockId) {
+        let supplier = self.suppliers.get_mut(&to).unwrap();
+        let cancel = format!("cancelled {} at {to:?}", name(block));
+        assert!(supplier.requested.remove(&block), "{cancel}: not asked");
+        if self.received.contains_key(&block) {
+            self.cases.push(Case::CancelledCopy);
+        } else {
+            let overdue = self.overdue.remove(&(to, block));
+            assert!(overdue, "{cancel}: it has not stalled");
+        }
+    }
+
+    fn check_store(&mut self, piece: PieceIndex, data: &PieceData) {
+        let blocks = self.geometry.blocks(piece);
+        let received = blocks.map(|block| self.received.get(&block));
+        let same = data.blocks().map(Some).eq(received);
+        assert!(same, "stored other data for piece {piece} than arrived");
+        assert!(self.storing.insert(piece), "stored piece {piece} twice");
+
+        let mut waiting = self
+            .geometry
+            .pieces()
+            .filter(|piece| !self.have.contains(*piece) && !self.started.contains(piece));
+        if self.storing.len() == self.limits.storing && waiting.next().is_some() {
+            self.cases.push(Case::StoringLimit);
+        }
+    }
+
+    /// The swarm has done everything it wants to do about an event.
+    fn check_nothing_is_forgotten(&self) {
+        if let Some((id, block)) = self.overdue.first() {
+            panic!("{id:?} has stalled, but still has to send {}", name(*block));
+        }
+        for (id, supplier) in &self.suppliers {
+            let mut requested = supplier.requested.iter();
+            let received = requested.find(|block| self.received.contains_key(block));
+            if let Some(block) = received {
+                panic!("{} arrived, but was not cancelled at {id:?}", name(*block));
+            }
+            match supplier.pipeline {
+                // A stalled peer gets its turn only if there is a block to spare
+                Pipeline::Closed | Pipeline::Probe => continue,
+                Pipeline::Full => {}
+            }
+            if supplier.requested.len() >= self.limits.requests_per_peer {
+                continue;
+            }
+            if let Some(block) = self.new_block_for(supplier) {
+                panic!("{id:?} is idle, but could send {}", name(block));
+            }
+            if let Some(block) = self.copy_for(supplier) {
+                panic!("{id:?} is idle, but could copy {}", name(block));
+            }
+        }
+    }
+
+    /// A block that nobody was asked for and `supplier` can be.
+    fn new_block_for(&self, supplier: &Supplier) -> Option<BlockId> {
+        let disk_is_busy = self.storing.len() >= self.limits.storing;
+        self.unrequested(supplier.has.iter())
+            // Then only the pieces that are started can go on
+            .find(|block| !disk_is_busy || self.started.contains(&block.piece()))
+    }
+
+    /// A block that others were asked for and `supplier` can be too. Only in end game,
+    /// which is when there is no block that nobody was asked for.
+    fn copy_for(&self, supplier: &Supplier) -> Option<BlockId> {
+        if self.unrequested(self.geometry.pieces()).next().is_some() {
+            return None;
+        }
+        let requested = self.suppliers.values().flat_map(|other| &other.requested);
+        requested
+            .copied()
+            .filter(|block| supplier.has.contains(block.piece()))
+            .filter(|block| !supplier.requested.contains(block))
+            .find(|block| self.requesters(*block).count() < self.limits.end_game_requesters)
+    }
+
+    /// The blocks of `pieces` that we need and nobody was asked for.
+    fn unrequested(
+        &self,
+        pieces: impl Iterator<Item = PieceIndex>,
+    ) -> impl Iterator<Item = BlockId> {
+        pieces
+            .filter(|piece| !self.have.contains(*piece))
+            .flat_map(|piece| self.geometry.blocks(piece))
+            .filter(|block| !self.received.contains_key(block))
+            .filter(|block| self.requesters(*block).next().is_none())
+    }
+
+    /// Who was asked for `block` and may still send it.
+    fn requesters(&self, block: BlockId) -> impl Iterator<Item = SessionId> {
+        self.suppliers
+            .iter()
+            .filter(move |(_, supplier)| supplier.requested.contains(&block))
+            .map(|(id, _)| *id)
+    }
+
+    fn print(&self) {
+        eprintln!(
+            "{} of {} pieces on disk",
+            self.have.len(),
+            self.geometry.total_pieces(),
+        );
+        eprintln!("being stored: {}", list(self.storing.iter()));
+        let unrequested = self.unrequested(self.geometry.pieces());
+        eprintln!(
+            "received: {}",
+            list(self.received.keys().copied().map(name))
+        );
+        eprintln!("not requested: {}", list(unrequested.map(name)));
+        for (id, supplier) in &self.suppliers {
+            eprint!("{id:?}: pipeline {:?}, ", supplier.pipeline);
+            if supplier.requested.is_empty() {
+                eprintln!("asked for nothing");
+            } else {
+                let waiting = self.now - supplier.waiting_since;
+                let requested = list(supplier.requested.iter().copied().map(name));
+                eprintln!("waiting {waiting:?} for {requested}");
+            }
+        }
+    }
+}
+
+impl Pipeline {
+    fn max_requests(self, limits: Limits) -> usize {
+        match self {
+            Self::Closed => 0,
+            Self::Probe => 1,
+            Self::Full => limits.requests_per_peer,
+        }
+    }
+}
+
+/// Such as `3.0` for the first block of piece 3.
+fn name(block: BlockId) -> String {
+    format!("{}.{}", block.piece(), block.index())
+}
+
+fn list(items: impl Iterator<Item = impl Display>) -> String {
+    let items: Vec<_> = items.map(|item| item.to_string()).collect();
+    if items.is_empty() {
+        return "none".into();
+    }
+    items.join(" ")
+}

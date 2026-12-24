@@ -7,6 +7,8 @@ pub mod order;
 mod peer;
 mod piece_states;
 pub mod settings;
+#[cfg(test)]
+mod simulation;
 pub mod stats;
 #[cfg(test)]
 mod tests;
