@@ -146,7 +146,8 @@ impl Geometry {
             .ok()
             .and_then(NonZeroU32::new)
             .ok_or_else(|| anyhow!("invalid piece length {}", info.piece_length))?;
-        // Not `Info::total_size`, which doesn't check for overflow
+        // Not `Info::total_size`, which can't overflow only because parsing checked it.
+        // An `Info` can also be made without parsing.
         let total_size = info
             .files()
             .iter()

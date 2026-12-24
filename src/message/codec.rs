@@ -5,7 +5,6 @@ use bit_set::BitSet;
 use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
-use crate::core::TransportMessage;
 use crate::message::{Message, WireRange};
 
 const ID_CHOKE: u8 = 0;
@@ -34,7 +33,7 @@ impl Encoder<Message> for MessageCodec {
     type Error = std::io::Error;
 
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<()> {
-        dst.reserve(item.transport_bytes());
+        dst.reserve(item.wire_size());
         match item {
             Message::KeepAlive => dst.put_u32(0),
             Message::Choke => {
@@ -224,8 +223,9 @@ impl std::fmt::Debug for Message {
     }
 }
 
-impl TransportMessage for Message {
-    fn transport_bytes(&self) -> usize {
+impl Message {
+    /// The bytes that this takes on the wire, with its length prefix.
+    pub fn wire_size(&self) -> usize {
         let payload_size = match self {
             Self::KeepAlive => 0,
             Self::Choke => 1,

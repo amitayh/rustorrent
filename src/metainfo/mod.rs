@@ -49,7 +49,8 @@ mod tests {
 
     use crate::{
         bencoding::Value,
-        core::{Md5, Sha1},
+        core::{Encoder, Md5, Sha1},
+        fixtures::TempDir,
     };
 
     use super::*;
@@ -166,6 +167,39 @@ mod tests {
         } else {
             panic!("unexpected file layout");
         };
+    }
+
+    #[tokio::test]
+    async fn sizes_that_overflow_are_refused() {
+        let folder = TempDir::new("metainfo");
+        let path = folder.path().join("large.torrent");
+        let read = async |sizes: &[i64]| {
+            let mut files = Value::list();
+            for (index, size) in sizes.iter().enumerate() {
+                let name = Value::string(&index.to_string());
+                let file = Value::dictionary()
+                    .with_entry("length", Value::Integer(*size))
+                    .with_entry("path", Value::list().with_value(name));
+                files = files.with_value(file);
+            }
+            let info = Value::dictionary()
+                .with_entry("piece length", Value::Integer(1))
+                .with_entry("pieces", Value::string(""))
+                .with_entry("name", Value::string("root"))
+                .with_entry("files", files);
+            let torrent = Value::dictionary()
+                .with_entry("announce", Value::string("http://127.0.0.1:1/announce"))
+                .with_entry("info", info);
+            let mut bytes = Vec::new();
+            torrent.encode(&mut bytes).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            Metainfo::from_file(&path).await
+        };
+
+        let largest = read(&[i64::MAX, i64::MAX, 1]).await.unwrap();
+        assert_eq!(largest.info.total_size(), usize::MAX);
+        let err = read(&[i64::MAX, i64::MAX, 2]).await.unwrap_err();
+        assert!(err.to_string().contains("total size"), "{err}");
     }
 
     #[tokio::test]

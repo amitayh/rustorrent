@@ -219,14 +219,14 @@ impl Swarm {
                 peer.their_interest = Interest::NotInterested;
                 Refill::Nobody
             }
-            FromPeer::Have(piece) => self.announced(id, iter::once(piece), commands),
-            FromPeer::Bitfield(pieces) => self.announced(id, pieces.iter(), commands),
+            FromPeer::Have(piece) => self.peer_has(id, iter::once(piece), commands),
+            FromPeer::Bitfield(pieces) => self.peer_has(id, pieces.iter(), commands),
             FromPeer::Block { block, data } => self.delivered(now, id, block, data, commands),
         }
     }
 
     /// `id` has `pieces`, and may have told us about some of them before.
-    fn announced(
+    fn peer_has(
         &mut self,
         id: SessionId,
         pieces: impl Iterator<Item = PieceIndex>,

@@ -1050,8 +1050,8 @@ fn stats_start_with_the_pieces_we_had() {
             left: 210,
             downloaded: 0,
             uploaded: 0,
-            download_rate: TransferRate::from_bps(0.0),
-            upload_rate: TransferRate::from_bps(0.0),
+            download_rate: TransferRate::EMPTY,
+            upload_rate: TransferRate::EMPTY,
         }
     );
     assert_eq!(stats.phase(), Phase::Leeching);
@@ -1143,7 +1143,7 @@ fn rates_are_summed_over_the_peers_we_have() {
     client.wait(8);
     assert_eq!(rates(&client), (bps(0.1 * block_size), bps(30.0)));
     client.wait(1);
-    assert_eq!(rates(&client), (bps(0.0), bps(0.0)));
+    assert_eq!(rates(&client), (TransferRate::EMPTY, TransferRate::EMPTY));
 }
 
 // Late events

@@ -45,6 +45,9 @@ const EVENTS_BUFFER: usize = 128;
 /// files, would only come back at once.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
+/// 30 years, which is as good as never. The time of a tick has to fit in an [`Instant`].
+const MAX_TICK_INTERVAL: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
 /// A torrent whose files are open and checked, ready to [`run`].
 pub struct OpenTorrent {
     geometry: Arc<Geometry>,
@@ -165,6 +168,7 @@ impl<T: Transport> EventLoop<T> {
         let mut accepting = JoinSet::new();
         accepting.spawn(accept(Arc::clone(&transport), accepted_tx));
         let (events_tx, events) = mpsc::channel(EVENTS_BUFFER);
+        let max_stores = config.max_concurrent_stores.get();
         Self {
             swarm: Swarm::new(
                 Arc::clone(&geometry),
@@ -192,7 +196,7 @@ impl<T: Transport> EventLoop<T> {
             events_tx,
             events,
             stores: JoinSet::new(),
-            store_permits: Arc::new(Semaphore::new(config.max_concurrent_stores.get())),
+            store_permits: Arc::new(Semaphore::new(max_stores.min(Semaphore::MAX_PERMITS))),
         }
     }
 
@@ -202,7 +206,8 @@ impl<T: Transport> EventLoop<T> {
         mut found: mpsc::Receiver<SocketAddr>,
         stop: CancellationToken,
     ) -> Result<()> {
-        let mut ticks = interval_at(Instant::now() + self.tick_interval, self.tick_interval);
+        let tick_interval = self.tick_interval.min(MAX_TICK_INTERVAL);
+        let mut ticks = interval_at(Instant::now() + tick_interval, tick_interval);
         // Without this, all the ticks that we missed come at once
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut stopped = pin!(stop.cancelled());

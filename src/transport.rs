@@ -10,7 +10,11 @@ use tokio::net::{TcpListener, TcpStream};
 ///
 /// Both ways are in one trait, because some transports use one socket for both.
 pub trait Transport: Send + Sync + 'static {
-    /// A peer connected, but may not be ready to talk yet
+    /// A peer connected, but may not be ready to talk yet.
+    ///
+    /// If [`Self::complete`] has something to do, make this a type of its own that is not
+    /// a byte stream. Only then does the compiler notice when a transport that wraps this
+    /// one forgets to call its `complete`.
     type Incoming: Send + 'static;
 
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;

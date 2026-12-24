@@ -121,7 +121,7 @@ impl Uploads {
     }
 }
 
-/// Tells the core how much block data was sent, as soon as there is any.
+/// Tells the swarm how much block data was sent, as soon as there is any.
 /// `unreported` is what it has not heard of yet, in bytes.
 ///
 /// This is not up to the writer, because it may have to wait for room in `events`.
@@ -149,7 +149,7 @@ pub async fn report_rest(
     events: &mpsc::Sender<Event>,
 ) {
     if *unreported.borrow() > 0 {
-        // Without a core there is nobody to tell
+        // Without a client there is nobody to tell
         let _ = report_once(id, unreported, events).await;
     }
 }

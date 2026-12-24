@@ -117,12 +117,12 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use tokio_util::codec::Framed;
 
-    use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1, TransportMessage};
+    use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1};
 
     use super::*;
 
     async fn verify_encode_decode(message: Message) {
-        let length = message.transport_bytes();
+        let length = message.wire_size();
         let cursor = Cursor::new(Vec::with_capacity(length));
         let mut framed = Framed::new(cursor, MessageCodec::new(16));
 
@@ -137,15 +137,14 @@ mod tests {
     async fn handshake() {
         let handshake = Handshake::new(Sha1([1; 20]), PeerId([2; 20]));
 
-        let length = handshake.transport_bytes();
-        let mut cursor = Cursor::new(Vec::with_capacity(length));
+        let mut cursor = Cursor::new(Vec::new());
 
         handshake
             .encode(&mut cursor)
             .await
             .expect("unable to encode");
 
-        assert_eq!(length, cursor.position() as usize);
+        assert_eq!(cursor.position(), 68);
         cursor.rewind().expect("unable to rewind");
 
         let handshake_read = Handshake::decode(&mut cursor)
@@ -221,7 +220,7 @@ mod tests {
             offset: 2,
             data: Bytes::from_static(&[1, 2, 3]),
         };
-        let length = message.transport_bytes();
+        let length = message.wire_size();
         let cursor = Cursor::new(Vec::with_capacity(length));
         let mut framed = Framed::new(cursor, MessageCodec::new(5));
 

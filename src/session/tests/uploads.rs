@@ -1,7 +1,7 @@
 use super::*;
 
 impl Session {
-    /// The core announces all pieces and unchokes the peer, which knows it
+    /// The swarm announces all pieces and unchokes the peer, which knows it
     async fn serve(&mut self) {
         let all: Vec<_> = self.geometry.pieces().map(usize::from).collect();
         self.send(ToPeer::Bitfield(pieces_at(&self.geometry, &all)));
@@ -42,7 +42,7 @@ impl Session {
         }
     }
 
-    /// The sizes of the uploads that the core was told about so far. Nothing else
+    /// The sizes of the uploads that the swarm was told about so far. Nothing else
     /// happened.
     async fn uploaded(&mut self) -> Vec<usize> {
         // Until all is quiet
@@ -286,6 +286,22 @@ async fn at_most_250_upload_requests_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn without_a_limit_any_number_of_upload_requests_wait() {
+    let settings = SessionSettings {
+        max_upload_requests: NonZeroUsize::MAX,
+        ..SessionSettings::default()
+    };
+    let ranges = small_ranges(300);
+    // With room for 64 bytes, the first block is stuck, and the others have to wait
+    let mut session = Session::with_settings(64, settings).await;
+    session.serve().await;
+    session.peer_requests(&ranges).await;
+    sleep(SECOND).await;
+    session.assert_blocks_sent(&ranges).await;
+    session.assert_nothing_else_sent().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cancel_makes_room_for_another_upload_request() {
     let ranges = small_ranges(257);
     let mut session = stuck_uploading(&ranges[..5]).await;
@@ -334,7 +350,7 @@ async fn a_flood_of_upload_requests_holds_nothing_up() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_core_hears_of_a_block_once_it_is_sent() {
+async fn the_swarm_hears_of_a_block_once_it_is_sent() {
     let ranges = small_ranges(2);
     let mut session = stuck_uploading(&ranges).await;
     assert!(session.uploaded().await.is_empty(), "too early");
@@ -345,7 +361,7 @@ async fn the_core_hears_of_a_block_once_it_is_sent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_core_that_is_busy_does_not_hold_up_the_uploads() {
+async fn a_client_that_is_busy_does_not_hold_up_the_uploads() {
     let ranges = small_ranges(50);
     let mut session = Session::with_events(ROOMY, 1).await;
     session.serve().await;
@@ -364,8 +380,8 @@ async fn a_core_that_is_busy_does_not_hold_up_the_uploads() {
 
 /// A peer usually leaves as soon as it has all it wants
 #[tokio::test(start_paused = true)]
-async fn the_core_hears_of_all_uploads_to_a_peer_that_hangs_up() {
-    // The core takes nothing until the peer is gone. It has room to hear of no
+async fn the_swarm_hears_of_all_uploads_to_a_peer_that_hangs_up() {
+    // The client takes nothing until the peer is gone. It has room to hear of no
     // block, of some, or of all of them.
     for room in [1, 100, 1000] {
         let ranges = small_ranges(250);
@@ -394,7 +410,7 @@ async fn uploads_that_nobody_can_hear_of_do_not_hold_up_the_end() {
     session.peer_sends(Message::Have(0)).await;
     session.peer_requests(&ranges).await;
     session.assert_blocks_sent(&ranges).await;
-    // The core leaves first
+    // The client leaves first
     drop(session.events);
     let end = timeout(SECOND, session.end).await.unwrap().unwrap();
     assert!(matches!(end, SessionEnd::ClientGone), "{end:?}");
@@ -404,7 +420,7 @@ async fn uploads_that_nobody_can_hear_of_do_not_hold_up_the_end() {
     session.peer_sends(Message::Have(0)).await;
     session.peer_requests(&ranges).await;
     session.assert_blocks_sent(&ranges).await;
-    // The peer leaves first, and the session waits for room to tell the core
+    // The peer leaves first, and the session waits for room to tell the swarm
     session.peer.get_mut().shutdown().await.unwrap();
     sleep(SECOND).await;
     assert!(!session.end.is_finished(), "the uploads are lost");
@@ -416,7 +432,7 @@ async fn uploads_that_nobody_can_hear_of_do_not_hold_up_the_end() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_flood_does_not_hold_up_what_the_core_hears_of_uploads() {
+async fn a_flood_does_not_hold_up_what_the_swarm_hears_of_uploads() {
     let range = WireRange::new(0, 0, 100);
     let mut session = Session::with_events(ROOMY, 1).await;
     session.serve().await;
@@ -440,9 +456,9 @@ async fn a_flood_does_not_hold_up_what_the_core_hears_of_uploads() {
     assert_eq!(session.events.try_recv(), Ok(uploaded));
 }
 
-/// The limit is for what the core sends, however much the peer asks for
+/// The limit is for what the swarm sends, however much the peer asks for
 #[tokio::test(start_paused = true)]
-async fn a_block_on_its_way_takes_no_room_from_the_core() {
+async fn a_block_on_its_way_takes_no_room_from_the_swarm() {
     for (length, taken) in [(32_768, 0), (32_768, 20_000), (100, 0)] {
         let mut session = stuck_uploading(&[WireRange::new(0, 0, length)]).await;
         let mut part = vec![0; taken];
@@ -524,6 +540,30 @@ fn at_most_4_reads_go_on_even_if_they_are_cancelled() {
         session.peer_requests(&ranges[..10]).await;
         let sent = session.assert_blocks_sent(&ranges[..10]);
         timeout(10 * SECOND, sent).await.expect("no read is left");
+    });
+}
+
+#[test]
+fn without_a_limit_any_number_of_blocks_are_read_ahead() {
+    with_one_blocking_thread(async {
+        let settings = SessionSettings {
+            reads_ahead: NonZeroUsize::MAX,
+            ..SessionSettings::default()
+        };
+        let mut session = Session::with_settings(ROOMY, settings).await;
+        session.serve().await;
+        let disk = SlowDisk::occupy().await;
+        // Every read holds on to the store
+        let idle = Arc::strong_count(&session.store);
+
+        let ranges = small_ranges(100);
+        session.peer_requests(&ranges).await;
+        session.settle().await;
+        assert_eq!(Arc::strong_count(&session.store) - idle, 100);
+
+        drop(disk);
+        let sent = session.assert_blocks_sent(&ranges);
+        timeout(10 * SECOND, sent).await.expect("they are not sent");
     });
 }
 

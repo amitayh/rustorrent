@@ -2,8 +2,9 @@ use std::{cmp::Ordering, collections::VecDeque, fmt::Display, time::Duration};
 
 use size::Size;
 
-/// An amount of data transferred over a span of time.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+/// An amount of data transferred over a span of time. Compared by speed only, so
+/// twice as much in twice the time is equal.
+#[derive(Debug, Clone, Copy)]
 pub struct TransferRate(pub Size, pub Duration);
 
 impl Display for TransferRate {
@@ -13,6 +14,7 @@ impl Display for TransferRate {
 }
 
 impl TransferRate {
+    /// A rate of zero
     pub const EMPTY: Self = Self(Size::from_const(0), Duration::ZERO);
 
     #[cfg(test)]
@@ -35,6 +37,14 @@ impl TransferRate {
         }
     }
 }
+
+impl PartialEq for TransferRate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for TransferRate {}
 
 impl PartialOrd for TransferRate {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -107,6 +117,20 @@ mod tests {
         rates.sort();
 
         assert_eq!(rates, vec![&rate_10_kbps, &rate_20_kbps, &rate_30_kbps]);
+    }
+
+    #[test]
+    fn rates_are_equal_when_neither_is_faster() {
+        assert_eq!(TransferRate::EMPTY, TransferRate::from_bps(0.0));
+        assert_eq!(
+            TransferRate::kbps(10),
+            TransferRate(Size::from_kibibytes(30), 3 * SEC)
+        );
+        assert_ne!(TransferRate::kbps(10), TransferRate::kbps(20));
+        assert_ne!(
+            TransferRate(Size::from_kibibytes(10), SEC),
+            TransferRate(Size::from_kibibytes(10), 2 * SEC)
+        );
     }
 
     #[test]

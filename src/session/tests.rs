@@ -1,5 +1,6 @@
 mod uploads;
 
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -18,7 +19,7 @@ use tokio_util::codec::Framed;
 use super::handshake::{initiate, respond};
 use super::*;
 use crate::core::PeerId;
-use crate::fixtures::{ALICE, TempDir, alice, test_metainfo};
+use crate::fixtures::{ALICE, SlowDisk, TempDir, alice, test_metainfo, with_one_blocking_thread};
 use crate::geometry::tests::pieces_at;
 use crate::geometry::{BlockId, PieceIndex};
 use crate::message::{Handshake, MessageCodec, WireRange};
@@ -35,14 +36,14 @@ const ROOMY: usize = 1024 * 1024;
 
 /// A session for the Alice torrent: 6 pieces of 2 blocks, but the last one is
 /// a single block of 6757 bytes. All of it is on disk. The test plays both the
-/// peer and the core.
+/// peer and the swarm.
 struct Session {
     id: SessionId,
     geometry: Arc<Geometry>,
     store: Arc<PieceStore>,
     /// The peer's end of the connection
     peer: Framed<DuplexStream, MessageCodec>,
-    /// The core's ends of the channels
+    /// The client's ends of the channels
     to_peer: UnboundedSender<ToPeer>,
     events: mpsc::Receiver<Event>,
     end: JoinHandle<SessionEnd>,
@@ -56,13 +57,31 @@ impl Session {
         Self::with_events(buffer, 100).await
     }
 
-    /// The core has room for `events` events
+    /// The client has room for `events` events
     async fn with_events(buffer: usize, events: usize) -> Self {
         let (ours, theirs) = duplex(buffer);
         Self::over(ours, theirs, events).await
     }
 
+    /// Like [`Self::start`], but not with the default settings
+    async fn with_settings(buffer: usize, settings: SessionSettings) -> Self {
+        let (ours, theirs) = duplex(buffer);
+        Self::over_with_settings(ours, theirs, 100, settings).await
+    }
+
     async fn over<S>(ours: S, theirs: DuplexStream, events: usize) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::over_with_settings(ours, theirs, events, SessionSettings::default()).await
+    }
+
+    async fn over_with_settings<S>(
+        ours: S,
+        theirs: DuplexStream,
+        events: usize,
+        settings: SessionSettings,
+    ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -74,7 +93,7 @@ impl Session {
         let context = SessionContext {
             geometry: Arc::clone(&geometry),
             store: Arc::clone(&store),
-            settings: SessionSettings::default(),
+            settings,
         };
 
         let handshake = || Handshake::new(info.info_hash.clone(), PeerId::random());
@@ -108,7 +127,7 @@ impl Session {
         self.geometry.blocks(self.piece(piece)).nth(index).unwrap()
     }
 
-    /// The core sends `message`
+    /// The swarm sends `message`
     fn send(&self, message: ToPeer) {
         self.to_peer.send(message).unwrap();
     }
@@ -126,7 +145,7 @@ impl Session {
         message.expect("the session hung up").unwrap()
     }
 
-    /// The next message that reaches the core
+    /// The next message that reaches the swarm
     async fn received(&mut self) -> FromPeer {
         let event = timeout(FOREVER, self.events.recv()).await;
         let event = event.expect("nothing is received");
@@ -207,7 +226,7 @@ async fn passes_on_what_the_peer_sends() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ignores_messages_with_nothing_for_the_core() {
+async fn ignores_messages_with_nothing_for_the_swarm() {
     let mut session = Session::start(ROOMY).await;
     for message in [
         Message::KeepAlive,
@@ -226,7 +245,7 @@ async fn ignores_messages_with_nothing_for_the_core() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn sends_what_the_core_asks_for() {
+async fn sends_what_the_swarm_asks_for() {
     let mut session = Session::start(ROOMY).await;
     session.send(ToPeer::Bitfield(pieces_at(&session.geometry, &[0, 5])));
     session.send(ToPeer::Interested);
@@ -269,7 +288,7 @@ async fn a_peer_that_never_reads_is_still_heard() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_core_that_is_busy_still_reaches_the_peer() {
+async fn a_client_that_is_busy_still_reaches_the_peer() {
     let mut session = Session::with_events(64, 1).await;
     // One in the queue, and one that waits for room in it
     session.peer_sends(Message::Have(0)).await;
@@ -283,7 +302,7 @@ async fn a_core_that_is_busy_still_reaches_the_peer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_core_that_is_busy_slows_the_peer_down() {
+async fn a_client_that_is_busy_slows_the_peer_down() {
     let mut session = Session::with_events(64, 1).await;
     session.peer_sends(block_message(0, 0, 16_384)).await;
     session.peer_sends(block_message(0, 16_384, 16_384)).await;
@@ -344,7 +363,7 @@ async fn a_peer_silent_since_the_handshake_is_idle() {
 #[tokio::test(start_paused = true)]
 async fn silence_counts_from_the_last_message() {
     let mut session = Session::start(ROOMY).await;
-    // Also messages that the core doesn't get
+    // Also messages that the swarm doesn't get
     for message in [
         Message::KeepAlive,
         Message::Port(1),
@@ -357,7 +376,7 @@ async fn silence_counts_from_the_last_message() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn waiting_for_the_core_is_not_the_peers_silence() {
+async fn waiting_for_the_client_is_not_the_peers_silence() {
     let mut session = Session::with_events(ROOMY, 1).await;
     // One in the queue, and one that waits for room in it
     for index in 0..2 {
@@ -370,6 +389,23 @@ async fn waiting_for_the_core_is_not_the_peers_silence() {
         assert_eq!(session.received().await, FromPeer::Have(piece));
     }
     assert_idle_at(session.end().await, 14 * MINUTE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_an_idle_timeout_a_peer_may_do_nothing_for_ever() {
+    let settings = SessionSettings {
+        idle_timeout: Duration::MAX,
+        ..SessionSettings::default()
+    };
+    let mut session = Session::with_settings(64, settings).await;
+    // It doesn't read either, so the write is stuck
+    for _ in 0..100 {
+        session.send(ToPeer::Request(session.block(0, 0)));
+    }
+    sleep(24 * 60 * MINUTE).await;
+
+    session.peer_sends(Message::Have(0)).await;
+    assert_eq!(session.received().await, FromPeer::Have(session.piece(0)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -387,6 +423,21 @@ async fn a_keep_alive_goes_out_after_two_quiet_minutes() {
         assert_eq!(session.sent().await, Message::KeepAlive);
         assert_eq!(session.started.elapsed().as_secs(), seconds);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_keep_alive_interval_none_goes_out() {
+    let settings = SessionSettings {
+        keep_alive_interval: Duration::MAX,
+        ..SessionSettings::default()
+    };
+    let mut session = Session::with_settings(ROOMY, settings).await;
+    for _ in 0..10 {
+        sleep(3 * MINUTE).await;
+        session.peer_sends(Message::KeepAlive).await;
+    }
+    session.send(ToPeer::Interested);
+    assert_eq!(session.sent().await, Message::Interested);
 }
 
 #[tokio::test(start_paused = true)]
@@ -409,7 +460,7 @@ async fn a_stuck_write_ends_the_session() {
     assert_time(time, 5 * MINUTE);
 }
 
-/// Such as one that chokes and unchokes us all the time, which makes the core send
+/// Such as one that chokes and unchokes us all the time, which makes the swarm send
 /// it the same requests over and over
 #[tokio::test(start_paused = true)]
 async fn too_much_waiting_for_the_peer_ends_the_session() {
@@ -557,7 +608,7 @@ async fn bytes_that_are_no_message_end_the_session() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_session_ends_when_the_core_is_done_with_it() {
+async fn the_session_ends_when_the_client_is_done_with_it() {
     // Again and again, because `select!` can get the order right by chance
     for _ in 0..50 {
         let mut session = Session::start(ROOMY).await;
@@ -573,7 +624,7 @@ async fn the_session_ends_when_the_core_is_done_with_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stuck_write_does_not_hide_that_the_core_is_done() {
+async fn a_stuck_write_does_not_hide_that_the_client_is_done() {
     let session = Session::start(64).await;
     for _ in 0..100 {
         session.send(ToPeer::Request(session.block(0, 0)));
@@ -683,7 +734,7 @@ async fn failed_to_write() -> Session {
 async fn a_peer_we_cannot_write_to_is_heard_for_four_minutes() {
     let mut session = failed_to_write().await;
     for _ in 0..4 {
-        // More from the core and from the peer doesn't extend the time
+        // More from the swarm and from the peer doesn't extend the time
         session.send(ToPeer::Interested);
         session.peer_sends(Message::Have(0)).await;
         assert_eq!(session.received().await, FromPeer::Have(session.piece(0)));
@@ -698,7 +749,7 @@ async fn a_peer_we_cannot_write_to_is_heard_for_four_minutes() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_write_does_not_hide_that_the_core_is_done() {
+async fn a_failed_write_does_not_hide_that_the_client_is_done() {
     let session = failed_to_write().await;
     drop(session.to_peer);
     let end = timeout(SECOND, session.end).await.unwrap().unwrap();

@@ -56,6 +56,7 @@ impl Info {
         }
     }
 
+    /// The size of all the files together. Parsing checked that this can't overflow.
     pub fn total_size(&self) -> usize {
         match &self.file_layout {
             FileLayout::SingleFile { size, .. } => *size,
@@ -73,12 +74,17 @@ impl TryFrom<Value> for Info {
         let pieces: Vec<_> = value.remove_entry("pieces")?.try_into()?;
         let piece_hashes = build_piece_hashes(&pieces)?;
         let file_layout = value.try_into()?;
-        Ok(Info {
+        let info = Info {
             info_hash,
             piece_length,
             piece_hashes,
             file_layout,
-        })
+        };
+        info.files()
+            .iter()
+            .try_fold(0usize, |sum, file| sum.checked_add(file.size))
+            .ok_or_else(|| anyhow!("the total size of the files is too large"))?;
+        Ok(info)
     }
 }
 

@@ -129,7 +129,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - Traits for encoding and decoding, the `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
 
 #### 11. **Terminal UI** (`src/ui/`, binary only)
-- **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `Stats`, and whether the client is checking the files, running or shutting down
+- **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `Stats` once the files are checked, and whether the client is shutting down
 - **render / render_line**: pure functions from `UiState` to the progress table (comfy-table) or a plain line; unit-tested without a terminal
 - **Screen** (`ui/terminal.rs`): redraws the table in place with crossterm (cursor up, clear down), hiding the cursor until dropped; falls back to plain lines when stdout is not a terminal
 - comfy-table is pinned to 7.2.1, the last release that builds with rustc 1.87
@@ -181,7 +181,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 ### Adding a Piece Order
 1. Add a variant to `PieceOrder` in `swarm/order.rs`, and its arm in `rank`: the lowest rank goes first
 2. Add its test to `swarm/simulation.rs`, next to `every_random_download_finishes_in_order`
-3. Select it with `SwarmSettings::piece_order`. The app uses the default settings, so `main.rs` has to pass it on with `Config::with_swarm`
+3. Select it with `SwarmSettings::piece_order`. The app uses the default settings, so `main.rs` has to set it in `Config::swarm`
 
 An order that follows something that changes, such as a playback position, also needs an `Event` and a way to send it in through `Client`.
 
@@ -191,7 +191,8 @@ An order that follows something that changes, such as a playback position, also 
 ### Adding a Transport
 1. Implement `Transport` in `transport.rs`. It can wrap another one, for example to encrypt
 2. Whatever waits for something that the peer has to say, such as an exchange of keys, belongs in `complete`, and for peers that we dial in `dial`. In `accept`, one silent peer would keep all the others out. `connect_timeout` limits `dial` and `complete`, but not `accept`
-3. Use it in the place of `Tcp` in `Client::start_with`. The port comes from `Tcp::port`, which is not part of the trait, so read it before wrapping the `Tcp`
+3. If `complete` has something to do, make `Incoming` a type of its own that is not a byte stream. Only then does the compiler notice when a wrapper forgets to call the inner transport's `complete`
+4. Use it in the place of `Tcp` in `Client::start_with`. The port comes from `Tcp::port`, which is not part of the trait, so read it before wrapping the `Tcp`
 
 ### Adding a Source of Peers
 1. Write a task in `discovery/` that sends addresses into a channel and ends when its token is cancelled, like `dht::search`
@@ -223,12 +224,12 @@ An order that follows something that changes, such as a playback position, also 
 
 ## Configuration
 
-The app uses the defaults for everything but the folder.
+The app uses the defaults for everything but the folder. `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit.
 
 `Config` in `config.rs`:
 - `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)
 - `port`: Server listening port (default: 6881; 0 picks a free one)
-- `peer_id`: What we call ourselves (default: random)
+- `peer_id`: What we call ourselves (default: random). Two clients of the same torrent need different ones, or they refuse each other. A cloned `Config` has the same one
 - `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s)
 - `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
 - `max_concurrent_stores`: The most pieces hashed and written to disk at once (default: one per core)

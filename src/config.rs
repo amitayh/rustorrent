@@ -16,14 +16,20 @@ pub struct Config {
     pub folder: PathBuf,
     /// Where we listen for peers. 0 picks a port that is free.
     pub port: u16,
-    /// What we call ourselves to peers and to the tracker
+    /// What we call ourselves to peers and to the tracker.
+    ///
+    /// Two clients of the same torrent need different ids, or they refuse each other:
+    /// each takes the other for itself. A clone of a `Config` has the same id, so give it
+    /// a new one with [`PeerId::random`].
     pub peer_id: PeerId,
     /// How often the stats are published. The times in `swarm` are only as exact
     /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
+    /// `Duration::MAX` means never, and then we don't serve any peer either.
     pub tick_interval: Duration,
     /// The time to connect to a peer and shake hands, both together
     pub connect_timeout: Duration,
-    /// The most pieces that are verified and written to disk at the same time
+    /// The most pieces that are verified and written to disk at the same time.
+    /// `NonZeroUsize::MAX` means no limit.
     pub max_concurrent_stores: NonZeroUsize,
     pub swarm: SwarmSettings,
     pub session: SessionSettings,
@@ -42,25 +48,5 @@ impl Config {
             swarm: SwarmSettings::default(),
             session: SessionSettings::default(),
         }
-    }
-
-    pub fn with_port(mut self, port: u16) -> Self {
-        self.port = port;
-        self
-    }
-
-    pub fn with_tick_interval(mut self, interval: Duration) -> Self {
-        self.tick_interval = interval;
-        self
-    }
-
-    pub fn with_max_concurrent_stores(mut self, stores: NonZeroUsize) -> Self {
-        self.max_concurrent_stores = stores;
-        self
-    }
-
-    pub fn with_swarm(mut self, settings: SwarmSettings) -> Self {
-        self.swarm = settings;
-        self
     }
 }

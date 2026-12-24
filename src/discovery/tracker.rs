@@ -243,8 +243,8 @@ mod tests {
             left,
             downloaded: 20,
             uploaded: 10,
-            download_rate: TransferRate::from_bps(0.0),
-            upload_rate: TransferRate::from_bps(0.0),
+            download_rate: TransferRate::EMPTY,
+            upload_rate: TransferRate::EMPTY,
         })
     }
 

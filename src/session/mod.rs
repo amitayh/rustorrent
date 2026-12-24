@@ -13,7 +13,7 @@ use std::{fmt, io};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::geometry::Geometry;
 use crate::message::Message;
@@ -70,12 +70,12 @@ impl fmt::Display for SessionEnd {
 
 /// Exchanges messages with the peer until something ends the session.
 ///
-/// Every message from the peer that means something to the core goes to `events`,
-/// and every message from `to_peer` goes to the peer. Once the core unchokes the peer,
-/// it can ask for blocks of the pieces that the core announced to it. The session
-/// sends those by itself, and tells the core how much that was.
+/// Every message from the peer that means something to the swarm goes to `events`,
+/// and every message from `to_peer` goes to the peer. Once the swarm unchokes the peer,
+/// it can ask for blocks of the pieces that the swarm announced to it. The session
+/// sends those by itself, and tells the swarm how much that was.
 ///
-/// If the core has not heard of all that was sent, this returns only when there is room
+/// If the swarm has not heard of all that was sent, this returns only when there is room
 /// for that in `events`, or when nobody listens to them any more.
 pub async fn run<S>(
     id: SessionId,
@@ -88,8 +88,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let (reading, writing) = tokio::io::split(peer.into_stream());
-    let (upload_requests, to_writer) = mpsc::channel(context.settings.max_upload_requests.get());
-    // Bytes of block data that were sent, and that the core has not heard of yet
+    // A channel can't have more room than this
+    let max_requests = context.settings.max_upload_requests.get();
+    let (upload_requests, to_writer) = mpsc::channel(max_requests.min(Semaphore::MAX_PERMITS));
+    // Bytes of block data that were sent, and that the swarm has not heard of yet
     let unreported = watch::Sender::new(0);
     // All loops are always polled, so one goes on while another waits: two
     // clients that wait for each other to read would wait forever. The first to
@@ -105,7 +107,7 @@ where
         end = reader::run(id, reading, &upload_requests, &events, &context) => end,
     };
     // The connection is closed by now. A peer may hang up as soon as it has all it
-    // wants, before the core heard of that.
+    // wants, before the swarm heard of that.
     uploads::report_rest(id, &unreported, &events).await;
     end
 }

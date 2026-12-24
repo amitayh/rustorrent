@@ -18,18 +18,18 @@ use crate::session::uploads::{UploadRequest, Uploads};
 use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{SessionId, ToPeer};
 
-/// The most bytes from the core that may wait to be sent to a peer, besides a `Have`
+/// The most bytes from the swarm that may wait to be sent to a peer, besides a `Have`
 /// for every piece. A peer that reads never gets near this.
 const MAX_WAITING_BYTES: usize = 1024 * 1024;
 
 /// The bytes that a `Have` takes on the wire
 const HAVE_SIZE: usize = 9;
 
-/// Sends what the core and the peer ask for, and keep-alives when that is nothing.
+/// Sends what the swarm and the peer ask for, and keep-alives when that is nothing.
 ///
-/// Keeps taking messages while the peer reads none. So it notices when the core
+/// Keeps taking messages while the peer reads none. So it notices when the client
 /// drops the other end of `to_peer`, and what waits is all in one place, where it
-/// has a limit: a peer that chokes and unchokes us makes the core send it the same
+/// has a limit: a peer that chokes and unchokes us makes the swarm send it the same
 /// requests again and again.
 ///
 /// Adds the block data that it sent to `unreported`, in bytes.
@@ -85,15 +85,16 @@ where
     let mut uploads = Uploads::WeChoke;
     // The peer knows that we have these pieces
     let mut announced = geometry.no_pieces();
-    let reads = Arc::new(Semaphore::new(settings.reads_ahead.get()));
+    let max_reads = settings.reads_ahead.get().min(Semaphore::MAX_PERMITS);
+    let reads = Arc::new(Semaphore::new(max_reads));
     let mut failed_read_level = Level::Warn;
     loop {
         let deadline = match outbox.progress {
-            Progress::Quiet { since } => since + settings.keep_alive_interval,
-            Progress::Sending { since } => since + settings.idle_timeout,
+            Progress::Quiet { since } => since.checked_add(settings.keep_alive_interval),
+            Progress::Sending { since } => since.checked_add(settings.idle_timeout),
         };
         tokio::select! {
-            // Sending comes first, so that the core's last messages still go out
+            // Sending comes first, so that the swarm's last messages still go out
             // if the peer has room for them
             biased;
             sent = outbox.send() => {
@@ -165,7 +166,7 @@ where
                     failed_read_level = Level::Debug;
                 }
             },
-            () = sleep_until(deadline) => match outbox.progress {
+            () = reached(deadline) => match outbox.progress {
                 Progress::Quiet { .. } => outbox.push(Message::KeepAlive),
                 Progress::Sending { .. } => return Ok(SessionEnd::NotReading),
             }
@@ -173,10 +174,19 @@ where
     }
 }
 
+/// Returns at `deadline`. Never returns if there is none, because it was too far away
+/// for an [`Instant`], as with `Duration::MAX`.
+async fn reached(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => pending().await,
+    }
+}
+
 /// Waits for the reader to end the session, after a write failed with `err`.
 ///
 /// Most likely the peer hung up. What it sent before that may still wait for
-/// room in the core's queue, such as the last blocks of our download. The reader
+/// room in the client's queue, such as the last blocks of our download. The reader
 /// ends the session after passing those on. If it finds nothing wrong with the
 /// connection for as long as `limit`, `err` ends the session.
 async fn leave_to_reader(

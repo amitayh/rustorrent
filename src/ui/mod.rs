@@ -22,15 +22,15 @@ const PEERS_COLUMN: usize = 5;
 pub struct UiState {
     name: String,
     total_size: usize,
-    stats: Stats,
+    total_pieces: usize,
+    /// `None` until the client has checked which pieces are on disk already
+    stats: Option<Stats>,
     stage: Stage,
 }
 
-/// What the client is doing.
+/// Whether the client goes on.
 #[derive(Debug, Clone, Copy)]
 enum Stage {
-    /// It is finding the pieces that are on disk already, and has no stats yet
-    Checking,
     Running,
     Stopping,
 }
@@ -41,27 +41,15 @@ impl UiState {
         Self {
             name: info.name().to_string(),
             total_size: info.total_size(),
-            stats: Stats {
-                total_pieces: info.total_pieces(),
-                completed_pieces: 0,
-                connected_peers: 0,
-                left: info.total_size() as u64,
-                downloaded: 0,
-                uploaded: 0,
-                download_rate: TransferRate::EMPTY,
-                upload_rate: TransferRate::EMPTY,
-            },
-            stage: Stage::Checking,
+            total_pieces: info.total_pieces(),
+            stats: None,
+            stage: Stage::Running,
         }
     }
 
     /// The client has checked the files, and these are its latest stats.
     pub fn update(&mut self, stats: Stats) {
-        self.stats = stats;
-        self.stage = match self.stage {
-            Stage::Checking | Stage::Running => Stage::Running,
-            Stage::Stopping => Stage::Stopping,
-        };
+        self.stats = Some(stats);
     }
 
     /// The client is told to stop, or stopped by itself.
@@ -71,19 +59,43 @@ impl UiState {
 
     fn status(&self) -> &'static str {
         match self.stage {
-            Stage::Checking => "Checking",
-            Stage::Running => match self.stats.phase() {
-                Phase::Leeching => "Leeching",
-                Phase::Seeding => "Seeding",
+            Stage::Running => match self.stats.as_ref().map(Stats::phase) {
+                None => "Checking",
+                Some(Phase::Leeching) => "Leeching",
+                Some(Phase::Seeding) => "Seeding",
             },
             Stage::Stopping => "Shutting down",
+        }
+    }
+
+    /// The progress, the rates down and up, and the number of peers. They are all 0 until
+    /// there are stats.
+    fn numbers(&self) -> [String; 4] {
+        match &self.stats {
+            None => [
+                format!("0/{} (0.0%)", self.total_pieces),
+                TransferRate::EMPTY.to_string(),
+                TransferRate::EMPTY.to_string(),
+                "0".to_string(),
+            ],
+            Some(stats) => [
+                format!(
+                    "{}/{} ({:.1}%)",
+                    stats.completed_pieces,
+                    stats.total_pieces,
+                    stats.completed_percentage()
+                ),
+                stats.download_rate.to_string(),
+                stats.upload_rate.to_string(),
+                stats.connected_peers.to_string(),
+            ],
         }
     }
 }
 
 /// The progress table; with a width, cells wrap so no line is wider.
 pub fn render(state: &UiState, width: Option<u16>) -> String {
-    let stats = &state.stats;
+    let [progress, down, up, peers] = state.numbers();
     let mut table = Table::new();
     // No terminal queries or colours: the output depends only on the input
     table.force_no_tty().load_preset(presets::UTF8_FULL);
@@ -95,10 +107,10 @@ pub fn render(state: &UiState, width: Option<u16>) -> String {
     table.set_header(HEADER).add_row([
         truncate(&state.name, MAX_NAME_WIDTH),
         Size::from_bytes(state.total_size).to_string(),
-        progress(stats),
-        stats.download_rate.to_string(),
-        stats.upload_rate.to_string(),
-        stats.connected_peers.to_string(),
+        progress,
+        down,
+        up,
+        peers,
         state.status().to_string(),
     ]);
     if let Some(column) = table.column_mut(PEERS_COLUMN) {
@@ -109,24 +121,11 @@ pub fn render(state: &UiState, width: Option<u16>) -> String {
 
 /// One plain line, for when the output is not a terminal.
 pub fn render_line(state: &UiState) -> String {
-    let stats = &state.stats;
+    let [progress, down, up, peers] = state.numbers();
     format!(
-        "{} | {} | Down: {} | Up: {} | Peers: {} | {}",
+        "{} | {progress} | Down: {down} | Up: {up} | Peers: {peers} | {}",
         state.name,
-        progress(stats),
-        stats.download_rate,
-        stats.upload_rate,
-        stats.connected_peers,
         state.status()
-    )
-}
-
-fn progress(stats: &Stats) -> String {
-    format!(
-        "{}/{} ({:.1}%)",
-        stats.completed_pieces,
-        stats.total_pieces,
-        stats.completed_percentage()
     )
 }
 
@@ -148,13 +147,9 @@ mod tests {
         UiState {
             name: name.to_string(),
             total_size: 6 * 32 * 1024,
-            stats: Stats {
-                connected_peers: 0,
-                download_rate: TransferRate::EMPTY,
-                upload_rate: TransferRate::EMPTY,
-                ..stats(0)
-            },
-            stage: Stage::Checking,
+            total_pieces: 6,
+            stats: None,
+            stage: Stage::Running,
         }
     }
 
@@ -214,7 +209,8 @@ mod tests {
     fn shutting_down_while_the_files_are_checked() {
         let mut state = state("alice.txt");
         state.stop();
-        assert!(render(&state, None).contains("┆ Shutting down "));
+        let table = render(&state, None);
+        assert!(table.contains("│ alice.txt ┆ 192 KiB ┆ 0/6 (0.0%) ┆ 0 bytes/s ┆ 0 bytes/s ┆     0 ┆ Shutting down │"), "{table}");
     }
 
     #[test]
@@ -244,6 +240,14 @@ mod tests {
         assert_eq!(
             render_line(&state),
             "alice.txt | 3/6 (50.0%) | Down: 2.00 KiB/s | Up: 512 bytes/s | Peers: 3 | Leeching"
+        );
+    }
+
+    #[test]
+    fn plain_line_while_the_files_are_checked() {
+        assert_eq!(
+            render_line(&state("alice.txt")),
+            "alice.txt | 0/6 (0.0%) | Down: 0 bytes/s | Up: 0 bytes/s | Peers: 0 | Checking"
         );
     }
 }

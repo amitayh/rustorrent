@@ -51,13 +51,15 @@ async fn soon<R>(what: impl Future<Output = R>) -> R {
 /// Every client here has one of these, so this starts the log too.
 fn config(folder: &TempDir, tick_interval: Duration) -> Config {
     Log::start();
-    Config::new(folder.path().into())
-        .with_port(0)
-        .with_tick_interval(tick_interval)
-        .with_swarm(SwarmSettings {
+    Config {
+        port: 0,
+        tick_interval,
+        swarm: SwarmSettings {
             choking_interval: tick_interval,
             ..SwarmSettings::default()
-        })
+        },
+        ..Config::new(folder.path().into())
+    }
 }
 
 /// A client that finds peers only through the tracker.
@@ -179,7 +181,11 @@ async fn a_port_that_is_taken_is_refused_before_anything_else() {
     let port = Tcp::bind(0).await.unwrap();
     let taken = port.port().unwrap();
 
-    let error = refusal(test_metainfo(), config(&folder, TICK).with_port(taken)).await;
+    let config = Config {
+        port: taken,
+        ..config(&folder, TICK)
+    };
+    let error = refusal(test_metainfo(), config).await;
 
     assert!(error.contains(&format!("port {taken}")), "{error}");
     assert_untouched(&folder);
@@ -274,7 +280,10 @@ async fn a_client_that_fails_ends_by_itself_and_stop_says_why() {
     let leeching = spawn_blocking(|| {
         with_one_blocking_thread(async move {
             let folder = TempDir::with_read_only_part("client");
-            let config = config(&folder, TICK).with_max_concurrent_stores(NonZeroUsize::MIN);
+            let config = Config {
+                max_concurrent_stores: NonZeroUsize::MIN,
+                ..config(&folder, TICK)
+            };
             let leecher = start(metainfo, config).await.unwrap();
             let disk = SlowDisk::occupy().await;
             let mut stats = leecher.stats();

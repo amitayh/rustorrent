@@ -62,8 +62,8 @@ impl Stats {
             left,
             downloaded: 0,
             uploaded: 0,
-            download_rate: TransferRate::from_bps(0.0),
-            upload_rate: TransferRate::from_bps(0.0),
+            download_rate: TransferRate::EMPTY,
+            upload_rate: TransferRate::EMPTY,
         }
     }
 

@@ -54,12 +54,14 @@ fn folder_with_alice() -> TempDir {
 
 /// Ticks and unchokes often
 fn config(folder: &TempDir) -> Config {
-    Config::new(folder.path().into())
-        .with_tick_interval(TICK)
-        .with_swarm(SwarmSettings {
+    Config {
+        tick_interval: TICK,
+        swarm: SwarmSettings {
             choking_interval: TICK,
             ..SwarmSettings::default()
-        })
+        },
+        ..Config::new(folder.path().into())
+    }
 }
 
 /// Every loop here runs one of these, so this starts the log too.
@@ -426,12 +428,10 @@ async fn a_finished_download_seeds_without_peers() {
     client.stop().await;
 }
 
-#[tokio::test]
-async fn seeding_is_published_without_a_tick() {
-    let folder = folder();
+/// A client with `config` gets everything from a peer.
+async fn downloads_from_a_peer(config: Config) {
     let network = Network::default();
     let node = network.join(1);
-    let config = config(&folder).with_tick_interval(NEVER);
     let mut client = RunningLoop::start(open(&one_file(), config), network.join(2));
 
     client.find(node.addr).await;
@@ -441,6 +441,26 @@ async fn seeding_is_published_without_a_tick() {
 
     client.completes().await;
     client.stop().await;
+}
+
+#[tokio::test]
+async fn seeding_is_published_without_a_tick() {
+    let folder = folder();
+    let config = Config {
+        tick_interval: Duration::MAX,
+        ..config(&folder)
+    };
+    downloads_from_a_peer(config).await;
+}
+
+#[tokio::test]
+async fn any_number_of_pieces_may_be_stored_at_the_same_time() {
+    let folder = folder();
+    let config = Config {
+        max_concurrent_stores: NonZeroUsize::MAX,
+        ..config(&folder)
+    };
+    downloads_from_a_peer(config).await;
 }
 
 #[tokio::test]
@@ -549,7 +569,10 @@ where
 {
     let folder = folder();
     let (dialed, mut dials) = mpsc::unbounded_channel();
-    let config = config(&folder).with_tick_interval(SECOND);
+    let config = Config {
+        tick_interval: SECOND,
+        ..config(&folder)
+    };
     let client = RunningLoop::start(open(&one_file(), config), Dialer { connect, dialed });
     let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
 
@@ -950,7 +973,10 @@ fn stopping_waits_for_the_complete_pieces() {
     with_one_blocking_thread(async {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
-        let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
+        let config = Config {
+            max_concurrent_stores: NonZeroUsize::MIN,
+            ..config(&folder)
+        };
         let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
 
         client.stop.cancel();
@@ -970,7 +996,10 @@ fn only_so_many_pieces_are_stored_at_the_same_time() {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
         let two = NonZeroUsize::new(2).unwrap();
-        let config = config(&folder).with_max_concurrent_stores(two);
+        let config = Config {
+            max_concurrent_stores: two,
+            ..config(&folder)
+        };
         let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
 
         // Such as the read of an upload. It waits for no more than two pieces.
@@ -1003,7 +1032,10 @@ fn a_piece_that_cant_be_written_ends_the_client() {
         let log = Log::start();
         let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
-        let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
+        let config = Config {
+            max_concurrent_stores: NonZeroUsize::MIN,
+            ..config(&folder)
+        };
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
         // The disk gets to one piece, and then it hangs
@@ -1030,7 +1062,10 @@ fn a_write_that_fails_after_the_stop_is_returned() {
         let log = Log::start();
         let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
-        let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
+        let config = Config {
+            max_concurrent_stores: NonZeroUsize::MIN,
+            ..config(&folder)
+        };
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
         client.stop.cancel();
@@ -1057,7 +1092,10 @@ fn dropping_it_leaves_no_piece_for_later() {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
         let two = NonZeroUsize::new(2).unwrap();
-        let config = config(&folder).with_max_concurrent_stores(two);
+        let config = Config {
+            max_concurrent_stores: two,
+            ..config(&folder)
+        };
         let (mut client, mut peer) = disk.holds_up(&one_file(), config).await;
 
         client.running.abort();
@@ -1077,7 +1115,10 @@ async fn blocks_that_wait_when_it_stops_are_stored() {
     let network = Network::default();
     let node = network.join(1);
     // A tick would handle all that waits, before the client looks at `stop`
-    let config = config(&folder).with_tick_interval(NEVER);
+    let config = Config {
+        tick_interval: NEVER,
+        ..config(&folder)
+    };
     let torrent = open(&one_file(), config);
     let (stats, published) = watch::channel(torrent.stats());
     let (found, found_rx) = mpsc::channel(1);
@@ -1093,7 +1134,12 @@ async fn blocks_that_wait_when_it_stops_are_stored() {
     })
     .await;
     // Enough before the blocks that the client looks at `stop` first
-    for _ in 0..100 {
+    let before = 100;
+    // The end of the session is an event too. If one finds no room, the session still
+    // waits for that at `stop`, and the blocks behind it are lost.
+    let events = before + requests.len() + 1;
+    assert!(events <= EVENTS_BUFFER, "no room for {events} events");
+    for _ in 0..before {
         peer.send(Message::Interested).await;
     }
     peer.deliver(&requests).await;

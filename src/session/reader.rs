@@ -44,7 +44,7 @@ where
         };
         debug!("{id:?} < {message:?}");
         match check(message, geometry) {
-            Ok(Recipient::Core(message)) => {
+            Ok(Recipient::Swarm(message)) => {
                 if events.send(Event::Received(id, message)).await.is_err() {
                     return SessionEnd::ClientGone;
                 }
@@ -67,7 +67,7 @@ where
 
 /// Who needs a message that makes sense for our torrent, and what it says to them.
 enum Recipient {
-    Core(FromPeer),
+    Swarm(FromPeer),
     Writer(UploadRequest),
     Nobody,
 }
@@ -117,5 +117,5 @@ fn check(message: Message, geometry: &Geometry) -> Result<Recipient, Message> {
         // The port of the peer's DHT node, which we have no use for
         Message::Port(_) => return Ok(Recipient::Nobody),
     };
-    Ok(Recipient::Core(checked))
+    Ok(Recipient::Swarm(checked))
 }

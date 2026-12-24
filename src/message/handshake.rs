@@ -2,13 +2,16 @@ use std::io::{Error, ErrorKind, Result};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1, TransportMessage};
+use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1};
 
 /// The length of the protocol's name, and the name
 const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
 
 /// Bit 0x01 of the last byte says that we support DHT (BEP 5)
 const RESERVED: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x01];
+
+/// The bytes that a handshake takes on the wire: also an info hash and a peer id
+const WIRE_SIZE: usize = PROTOCOL.len() + RESERVED.len() + 20 + 20;
 
 /// The handshake is a required message and must be the first message transmitted by the client. It
 /// is (49+len(pstr)) bytes long.
@@ -91,7 +94,7 @@ impl AsyncDecoder for Handshake {
 impl AsyncEncoder for Handshake {
     async fn encode<S: AsyncWrite + Unpin>(&self, stream: &mut S) -> Result<()> {
         // In one write, so that it is one packet
-        let mut bytes = Vec::with_capacity(self.transport_bytes());
+        let mut bytes = Vec::with_capacity(WIRE_SIZE);
         bytes.extend_from_slice(PROTOCOL);
         bytes.extend_from_slice(&RESERVED);
         bytes.extend_from_slice(&self.info_hash.0);
@@ -99,11 +102,5 @@ impl AsyncEncoder for Handshake {
         stream.write_all(&bytes).await?;
         stream.flush().await?;
         Ok(())
-    }
-}
-
-impl TransportMessage for Handshake {
-    fn transport_bytes(&self) -> usize {
-        PROTOCOL.len() + RESERVED.len() + self.info_hash.0.len() + self.peer_id.0.len()
     }
 }
