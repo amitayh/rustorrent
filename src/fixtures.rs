@@ -7,9 +7,10 @@ use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{LazyLock, Mutex, mpsc};
 
-use log::{Level, LevelFilter, Metadata, Record};
+use env_logger::{Env, Logger};
+use log::{Level, Metadata, Record};
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 
@@ -163,21 +164,31 @@ impl SlowDisk {
 
 /// What all tests log together. A test looks for words that are only in its own lines,
 /// such as the path of its folder.
+///
+/// Also prints the lines that `RUST_LOG` asks for. There is one logger for all the tests
+/// of a run, so this has to do both.
 pub struct Log {
     lines: Mutex<Vec<(Level, String)>>,
+    printer: Logger,
 }
 
-static LOG: Log = Log {
+/// The lines of lower levels are not kept: there is one for every message.
+const KEPT: Level = Level::Info;
+
+static LOG: LazyLock<Log> = LazyLock::new(|| Log {
     lines: Mutex::new(Vec::new()),
-};
+    // Without `RUST_LOG`, the errors that tests cause on purpose would be printed
+    printer: Logger::from_env(Env::default().default_filter_or("off")),
+});
 
 impl Log {
-    /// From here on, every line is kept.
+    /// From here on, every line down to `info` is kept.
     pub fn start() -> &'static Self {
+        let log = &*LOG;
         // An error means that another test was first
-        let _ = log::set_logger(&LOG);
-        log::set_max_level(LevelFilter::Info);
-        &LOG
+        let _ = log::set_logger(log);
+        log::set_max_level(log.printer.filter().max(KEPT.to_level_filter()));
+        log
     }
 
     /// The level of each line that has `words` in it
@@ -194,8 +205,11 @@ impl log::Log for Log {
     }
 
     fn log(&self, record: &Record) {
-        let line = (record.level(), record.args().to_string());
-        self.lines.lock().unwrap().push(line);
+        if record.level() <= KEPT {
+            let line = (record.level(), record.args().to_string());
+            self.lines.lock().unwrap().push(line);
+        }
+        self.printer.log(record);
     }
 
     fn flush(&self) {}

@@ -390,7 +390,7 @@ pub mod tests {
 
     /// A torrent of four pieces. The first three have three blocks each, and
     /// the last has a single short one.
-    struct Download {
+    struct FourPieces {
         geometry: Arc<Geometry>,
         states: PieceStates,
         rarity: Availability,
@@ -398,7 +398,7 @@ pub mod tests {
 
     const LAST_PIECE: At = (3, 0);
 
-    impl Download {
+    impl FourPieces {
         fn new(order: PieceOrder, max_storing: usize) -> Self {
             Self::resumed(&[], order, max_storing)
         }
@@ -529,7 +529,7 @@ pub mod tests {
 
     #[test]
     fn each_block_is_requested_once_and_received_once() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a, b] = sessions();
 
         // Two peers share the piece
@@ -546,7 +546,7 @@ pub mod tests {
 
     #[test]
     fn last_block_completes_the_piece_with_its_data_in_block_order() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.request_all(a);
 
@@ -564,7 +564,7 @@ pub mod tests {
 
     #[test]
     fn piece_with_an_unrequested_block_is_not_complete() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.request(a);
         download.request(a);
@@ -576,7 +576,7 @@ pub mod tests {
 
     #[test]
     fn block_from_a_peer_we_did_not_ask_changes_nothing() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a, b] = sessions();
         assert_eq!(download.request(a), Some((0, 0)));
 
@@ -592,7 +592,7 @@ pub mod tests {
 
     #[test]
     fn block_of_a_complete_piece_is_unexpected() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.complete(a, 0);
         assert_eq!(download.deliver(a, (0, 0)), Delivery::Unexpected);
@@ -603,7 +603,7 @@ pub mod tests {
 
     #[test]
     fn block_stays_in_flight_until_its_last_requester_is_released() {
-        let mut download = Download::resumed(&[0, 1, 2], PieceOrder::InOrder, 1);
+        let mut download = FourPieces::resumed(&[0, 1, 2], PieceOrder::InOrder, 1);
         let [a, b, c] = sessions();
         assert_eq!(download.request(a), Some(LAST_PIECE));
         assert_eq!(download.copies(b, &[3], 2, 1), [LAST_PIECE]);
@@ -624,7 +624,7 @@ pub mod tests {
 
     #[test]
     fn release_gives_up_all_requests_of_one_peer_only() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a, b] = sessions();
         assert_eq!(download.request(a), Some((0, 0)));
         assert_eq!(download.request(b), Some((0, 1)));
@@ -650,7 +650,7 @@ pub mod tests {
 
     #[test]
     fn corrupt_piece_is_downloaded_again() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.complete(a, 0);
         assert_eq!(download.request_offered(a, &[0]), None);
@@ -665,7 +665,7 @@ pub mod tests {
 
     #[test]
     fn stored_piece_is_ours_and_never_requested_again() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.complete(a, 0);
         assert!(!download.states.have().contains(download.piece(0)));
@@ -679,7 +679,7 @@ pub mod tests {
     #[test]
     #[should_panic(expected = "piece 0 is not being stored")]
     fn piece_still_downloading_cannot_be_stored() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.request(a);
         download.stored(0);
@@ -687,7 +687,7 @@ pub mod tests {
 
     #[test]
     fn pieces_we_had_at_the_start_are_not_requested() {
-        let mut download = Download::resumed(&[0, 2], PieceOrder::InOrder, 1);
+        let mut download = FourPieces::resumed(&[0, 2], PieceOrder::InOrder, 1);
         let [a] = sessions();
         assert_eq!(
             download.request_all(a),
@@ -697,7 +697,7 @@ pub mod tests {
 
     #[test]
     fn only_offered_pieces_are_requested() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a, b] = sessions();
         assert_eq!(download.request_offered(a, &[]), None);
         assert_eq!(download.request_offered(a, &[2]), Some((2, 0)));
@@ -707,7 +707,7 @@ pub mod tests {
 
     #[test]
     fn rarest_first_starts_the_piece_that_fewest_peers_have() {
-        let mut download = Download::new(PieceOrder::RarestFirst, 10);
+        let mut download = FourPieces::new(PieceOrder::RarestFirst, 10);
         let [a] = sessions();
         download.announce(&[0, 1, 2, 3]);
         download.announce(&[0, 1, 3]);
@@ -728,7 +728,7 @@ pub mod tests {
 
     #[test]
     fn in_order_starts_the_lowest_index_whatever_its_rarity() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a] = sessions();
         download.announce(&[0, 1, 2, 3]);
         download.announce(&[0, 1]);
@@ -750,7 +750,7 @@ pub mod tests {
                 [(1, 1), (1, 2), (2, 1), (2, 2), (0, 0)],
             ),
         ] {
-            let mut download = Download::new(order, 10);
+            let mut download = FourPieces::new(order, 10);
             let [a, b] = sessions();
             // Piece 0 is both the rarest and the first, and 2 is rarer than 1
             download.announce(&[0, 1, 2, 3]);
@@ -765,7 +765,7 @@ pub mod tests {
 
     #[test]
     fn nothing_is_started_while_too_many_pieces_are_being_stored() {
-        let mut download = Download::new(PieceOrder::InOrder, 2);
+        let mut download = FourPieces::new(PieceOrder::InOrder, 2);
         let [a, b] = sessions();
         assert_eq!(download.request_offered(b, &[2]), Some((2, 0)));
         download.complete(a, 0);
@@ -782,7 +782,7 @@ pub mod tests {
 
     #[test]
     fn corrupt_piece_makes_room_to_start_one() {
-        let mut download = Download::new(PieceOrder::InOrder, 1);
+        let mut download = FourPieces::new(PieceOrder::InOrder, 1);
         let [a] = sessions();
         download.complete(a, 0);
         assert_eq!(download.request(a), None);
@@ -793,9 +793,9 @@ pub mod tests {
 
     #[test]
     fn everything_is_covered_once_every_missing_block_is_requested() {
-        let mut download = Download::resumed(&[0, 1], PieceOrder::InOrder, 10);
+        let mut download = FourPieces::resumed(&[0, 1], PieceOrder::InOrder, 10);
         let [a] = sessions();
-        let coverage = |download: &Download| download.states.coverage();
+        let coverage = |download: &FourPieces| download.states.coverage();
         assert_eq!(coverage(&download), Coverage::Partial);
 
         // All blocks of the only active piece are requested, but piece 3 is not started
@@ -826,7 +826,7 @@ pub mod tests {
 
     #[test]
     fn copies_go_to_the_blocks_with_fewest_requesters_and_then_in_block_order() {
-        let mut download = Download::resumed(&[0], PieceOrder::InOrder, 10);
+        let mut download = FourPieces::resumed(&[0], PieceOrder::InOrder, 10);
         let [a, b, c] = sessions();
         download.request_all(a);
         assert_eq!(download.copies(b, &[1, 2, 3], 3, 2), [(1, 0), (1, 1)]);
@@ -839,7 +839,7 @@ pub mod tests {
 
     #[test]
     fn copies_are_never_asked_twice_of_a_peer_or_of_too_many() {
-        let mut download = Download::resumed(&[0, 1], PieceOrder::InOrder, 10);
+        let mut download = FourPieces::resumed(&[0, 1], PieceOrder::InOrder, 10);
         let [a, b, c] = sessions();
         let all = [(2, 0), (2, 1), (2, 2), LAST_PIECE];
         assert_eq!(download.request_all(a), all);
@@ -855,7 +855,7 @@ pub mod tests {
 
     #[test]
     fn copies_are_only_of_blocks_in_flight_that_the_peer_has() {
-        let mut download = Download::in_order();
+        let mut download = FourPieces::in_order();
         let [a, b] = sessions();
         assert_eq!(download.request_offered(a, &[2]), Some((2, 0)));
         assert_eq!(download.request_offered(a, &[2]), Some((2, 1)));
@@ -868,7 +868,7 @@ pub mod tests {
 
     #[test]
     fn delivery_names_the_other_peers_asked_and_takes_the_block_from_them() {
-        let mut download = Download::resumed(&[0, 1], PieceOrder::InOrder, 10);
+        let mut download = FourPieces::resumed(&[0, 1], PieceOrder::InOrder, 10);
         let [a, b, c] = sessions();
         download.request_all(a);
         download.copies(b, &[2, 3], 3, 10);

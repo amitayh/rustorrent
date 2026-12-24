@@ -103,6 +103,7 @@ struct RunningLoop<T> {
 
 impl<T: Transport> RunningLoop<T> {
     fn start(torrent: OpenTorrent, transport: T) -> Self {
+        Log::start();
         let transport = Arc::new(transport);
         let (found, found_rx) = mpsc::channel(8);
         let (stats_tx, stats) = watch::channel(torrent.stats());

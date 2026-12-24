@@ -41,7 +41,8 @@ fn main() -> Result<()> {
     let result = runtime.block_on(run());
     // Dropping the runtime would wait for blocking work that has started, however
     // long it takes. What there still can be has no use any more: checking the files,
-    // reading a block, looking up a host, or a write that is over the limit.
+    // reading a block, looking up a host, or a write that is over the limit or was
+    // running when another one failed.
     runtime.shutdown_background();
     result
 }

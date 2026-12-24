@@ -21,11 +21,11 @@ cargo test
 # Run a single test
 cargo test test_name -- --test-threads=1
 
-# Run tests with debug logging
-RUST_LOG=debug cargo test
+# Print the log of the tests that run a client
+RUST_LOG=debug cargo test client::
 
-# Run a specific integration test
-cargo test --test integration_test_name
+# Time a download of 2 GiB over loopback (writes 4 GB to the temp folder)
+cargo test --release loopback_speed -- --ignored --nocapture
 ```
 
 ### Running the Client
@@ -40,7 +40,9 @@ RUST_LOG=info cargo run -- path/to/file.torrent
 RUST_LOG=debug cargo run -- path/to/file.torrent
 ```
 
-On a terminal, progress is a table redrawn in place and logs go to `rustorrent.log` in the working directory. When stdout is piped or redirected, progress is one line per update and logs go to stderr.
+Stop it with Ctrl-C. Started again with the same folder, it checks the files and downloads only what is missing.
+
+On a terminal, progress is a table redrawn in place and logs go to `rustorrent.log` in the working directory. When stdout is piped or redirected, progress is one line per update and logs go to stderr. Without `RUST_LOG`, only errors are logged.
 
 ### Code Quality
 ```bash
@@ -50,8 +52,8 @@ cargo check
 # Format code
 cargo fmt
 
-# Run clippy linter
-cargo clippy
+# Run clippy linter, tests included
+cargo clippy --all-targets
 
 # Check the entire workspace
 cargo check --all
@@ -61,112 +63,71 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config`, `TorrentContext`, `Notification`, `TorrentStats`, `TransferRate`, `Metainfo` and the TCP transport adapters.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `SwarmSettings` and `SessionSettings`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Phase` and `TransferRate`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
 
-The client follows an **event-driven architecture** where all operations flow through a central event loop. The core workflow is:
+The client runs one torrent. All decisions are made in one place, the `Swarm`, which does no I/O: it is told what happened (an `Event`) and returns what to do (`Command`s). The event loop around it does the work. The core workflow is:
 
-1. **Metainfo Parsing** → **Announcing to the Tracker** → **Peer Discovery** → **Block Downloading** → **Piece Assembly**
+1. **Metainfo Parsing** → **Checking the Files on Disk** → **Peer Discovery** (tracker and DHT) → **Block Downloading** → **Verifying and Storing Pieces** → **Seeding**
 
 ### Key Components
 
 #### 1. **Client** (`src/client/`)
-- Central orchestrator that spawns the main async task (`client/mod.rs`)
-- Manages the event loop using `tokio::select!`
-- Coordinates between `EventHandler`, `CommandExecutor`, and `Timers`
-- Sends notifications (`Stats`, `DownloadComplete`, `ShuttingDown`) to the application
-- **TorrentContext** (`client/context.rs`): The fixed `Metainfo` and `Config` for the run, shared by every component through `Arc`
-- **TorrentStats** (`client/stats.rs`): Torrent-wide progress and rates, the payload of the `Stats` notification
+- **Client** (`client/mod.rs`): `start` binds the port, checks the files, and spawns the event loop and discovery; `stats` is a `watch` channel of `Stats`; `stop` ends everything and returns why the client failed, if it did
+- **Event loop** (`client/event_loop.rs`): Turns whatever happens into an `Event` for the swarm, and carries out its commands
+  - Never waits for a peer or the disk: dials, handshakes, sessions and stores are tasks that it owns
+  - A session always reports `Disconnected` as its last event, even after a panic
+  - A piece that can't be written ends the client at once, with an error that names the file
 
-#### 2. **Event System** (`src/event/`)
-- **EventHandler** (`event/handler.rs`): A pure state machine that turns events into commands
-  - Owns three decision makers: `Choker`, `PiecePicker`, and `Watchdog`
-  - Keeps the table of peers (connected, or closing until they report `Disconnected`) and gates peer events on it
-  - Maintains `TorrentStats`
-- **Event Types**: Keep-alive, choke, stats and watchdog ticks; message received; peer traffic updated; piece completed or failed verification; storage failed; connection requested or accepted; disconnected; shutdown
-- **Watchdog** (`event/watchdog.rs`): Reports idle peers and block requests that have been in flight too long; cancelled requests stop being timed
+#### 2. **Swarm** (`src/swarm/`)
+- **Swarm** (`swarm/mod.rs`): A state machine that knows every peer and every piece. `handle(now, event)` returns the commands
+- **Events and commands** (`swarm/event.rs`): `Event`, `Command` (`Dial`, `Send`, `Store`), and the messages from and to a peer (`FromPeer`, `ToPeer`)
+- **PieceStates** (`swarm/piece_states.rs`): Which pieces we have, which are active, and who was asked for each block
+- **PieceOrder** (`swarm/order.rs`): Ranks the pieces: `RarestFirst` or `InOrder`. Active pieces always go before new ones
+- **Availability** (`swarm/availability.rs`): How many connected peers have each piece
+- **Choker** (`swarm/choker.rs`): Chooses whom to serve: the fastest interested peers, plus a random one that changes every few rounds. Peers are ranked by what they give us while leeching, and by what they take while seeding
+- **Stats** (`swarm/stats.rs`): Torrent-wide progress and rates, and the `Phase`: `Leeching` or `Seeding`
+- **Stalls**: A peer that delivers nothing for `stall_timeout` loses its requests to others, and gets one at a time until it delivers again
+- **End game**: Once every missing block is requested, peers with free slots are asked for copies of blocks in flight at others. The first to arrive wins, and the others are cancelled
 
-#### 3. **PiecePicker** (`src/picker/`)
-- **Purpose**: Picks which pieces to download and hands out their blocks to peers
-- **Ownership**: The picker owns what is in flight (`ActivePieces`, and each peer's assigned blocks); the strategy owns the pieces not started yet
-- **Strategy** (`picker/strategy/`): A `PickStrategy` tracks the pieces not started yet (announced, orphaned when their last peer disconnects, failed) and chooses which to start and which blocks to request; the picker records them as requests. `Strategy` is an enum of the two:
-  - **RarestFirst**: Owns the orphan set and the pieces some peer has (`AvailablePieces`). Hands out blocks nobody is asked for, from active pieces first, then from the rarest piece the peer has
-  - **EndGame**: Every missing piece is active, so it owns no pieces: a failed piece is started again at once. Hands out blocks nobody is asked for, then copies of blocks in flight at other peers (fewest requesters first, capped by `end_game_max_requesters`)
-  - The picker switches to end game, one way, once every missing piece is started and every active piece has all its blocks requested
-- **Components**:
-  - **ActivePieces**: Pieces currently being downloaded, with their unassigned and released blocks, and the requesters of each block in flight
-  - **AvailablePieces** (in `rarest_first/`): Pieces that some peer has, as a count per piece and each peer's pieces as a bitset; picks the lowest count among the asking peer's pieces, ties to the lowest index
-  - **BlockIter**: Iterates over the blocks of one piece
-- **Invariant**: A block is in a peer's assigned blocks exactly when the peer is one of the block's requesters; a block is released only when its last requester lets go
-- **Key Methods** (named after what happened): `peer_unchoked()` and `block_downloaded()` assign blocks, `block_timed_out()` hands a block out again, `piece_completed()`, `piece_failed()` (the piece is requested again at once), `peer_choked()`, `peer_disconnected()`. They return `Requests`: blocks to request and requests to cancel, for any peer
+#### 3. **Session** (`src/session/`)
+- One connection to a peer, over any byte stream: translates between the wire and the swarm
+- **Reader** (`session/reader.rs`): Checks every message against the torrent. A `Have`, bitfield or block that can't belong to it ends the session
+- **Writer** (`session/writer.rs`): Sends what the swarm and the peer ask for, and keep-alives
+- **Uploads** (`session/uploads.rs`): The session serves upload requests by itself, straight from disk. The swarm only chokes or unchokes the peer, and hears how much was sent
 
-#### 4. **Peer Management** (`src/peer/`)
-- **PeerSessions** (`peer/sessions.rs`): The sessions of all connected peers, by address
-  - Starts sessions, closes them, and routes messages to them
-- **PeerSession** (`peer/session.rs`): Handle to the task that owns one peer
-  - Connects, does the handshake, then reads and writes messages and reports traffic
-  - Keeps the peer's open requests (`OpenRequests`), at most `max_requests_from_peer`; a request past that, or one already open, is ignored and never reaches the handler
-  - Uploads blocks itself: once the handler approves a request, the session reads it from disk (a few blocks ahead) and writes it straight to the socket, so uploads never fill the message queue. A block is sent only if the peer has not cancelled it and we have not choked the peer since
-  - Closing cancels its token; the task always reports `Disconnected` as its last event, even after a panic
-- **Transport** (`peer/transport.rs`): `PeerStream`, `PeerConnector` and `PeerListener` abstract TCP for tests
-- **Choker** (`peer/choke.rs`): Implements BitTorrent choking/unchoking algorithm
-  - Unchokes the 3 fastest interested peers every 10 seconds
-  - Plus one optimistic unchoke of a random peer, rotated every few rounds
-  - Tracks peer download rates for peer selection
-- **PeerTraffic** (`peer/stats.rs`): One peer's traffic over one stats interval
+#### 4. **Discovery** (`src/discovery/`)
+- Each source of peers is a task that sends addresses into one channel
+- **Tracker** (`discovery/tracker.rs`): Announces to the torrent's `announce` URL over HTTP(S), on the interval that the tracker asks for, and with growing delays while it fails. There is no support for UDP trackers or `announce-list`
+- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, once at start
 
-#### 5. **Message Protocol** (`src/message/`)
-- **Codec**: Encodes/decodes BitTorrent protocol messages
-- **Handshake**: Peer handshake with info_hash and peer_id validation
-- **Message Types**: Keep-alive, Choke, Unchoke, Interested, NotInterested, Have, Bitfield, Request, Block, Cancel, Reject
+#### 5. **Storage** (`src/storage/`)
+- **PieceStore** (`storage/piece_store.rs`): Finds the valid pieces at start by hashing the files, writes pieces that match their SHA-1, and reads blocks to upload. Its calls block the thread
+- **TorrentFiles** (`storage/torrent_files.rs`): The torrent's files as one range of bytes, across file boundaries. Missing files are created and short ones extended (sparse); one that is too long is an error, and is never cut
 
-#### 6. **Bencoding** (`src/bencoding/`)
-- Encodes/decodes bencoded data (used in .torrent files and tracker responses)
-- **Value Types**: Integer, Byte string, List, Dictionary
-- Used by the metainfo parser and the announcer
+#### 6. **Geometry** (`src/geometry.rs`)
+- Which piece, block or bytes: `PieceIndex`, `BlockId`, `ByteRange`, `PieceSet`. Only `Geometry` makes these, from checked numbers, so they always name something that the torrent has
+- `WireRange` is the unchecked form, as sent by a peer. The bytes themselves are always called `data`
 
-#### 7. **Metainfo** (`src/metainfo/`)
+#### 7. **Transport** (`src/transport.rs`)
+- **Transport**: Dials and accepts peers, and hands out byte streams. **Tcp** is the real one
+
+#### 8. **Message Protocol** (`src/message/`)
+- **MessageCodec** and **Handshake**: Encode/decode BitTorrent protocol messages
+- **Message Types**: Keep-alive, Choke, Unchoke, Interested, NotInterested, Have, Bitfield, Request, Block (the spec calls it "piece"), Cancel, Port
+
+#### 9. **Metainfo** (`src/metainfo/`) and **Bencoding** (`src/bencoding/`)
 - **Metainfo**: The parsed `.torrent` file: announce URL and `Info`
-- **Info**: The info dictionary: info hash, piece size, piece hashes and `FileLayout`
-- **FileLayout**: `SingleFile` or `MultiFile` (a directory of `FileEntry`)
-
-#### 8. **Storage** (`src/storage/`)
-- **PieceWriter** (`storage/writer.rs`): Assembles blocks into pieces; each finished piece is verified and written to disk on its own blocking task, at most `max_concurrent_piece_writes` at once
-- **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces; a finished `AssembledPiece` checks itself against its SHA-1
-- **TorrentFiles** (`storage/torrent_files.rs`): Keeps every file of the torrent open and splits reads and writes across file boundaries; used by `FileReader` and `PieceWriter`
-- **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers; each peer session holds a copy
-- The torrent's files are pre-allocated (sparse) at start
-
-#### 9. **Announcer** (`src/announcer/`)
-- **Purpose**: Announces to the torrent's tracker to discover peers
-- **Workflow**: Sends `AnnounceRequest`s with download progress, parses `AnnounceResponse`s for peers
-- **Events**: Sends "started", periodic announces on the tracker's interval, and "stopped" (on shutdown)
-- **Progress Tracking**: Uses watch channel to sync download state with announces
+- **Info**: The info dictionary: info hash, piece length, piece hashes and `FileLayout` (`SingleFile`, or `MultiFile` with a directory of `FileEntry`)
+- **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and tracker responses
 
 #### 10. **Core Utilities** (`src/core/`)
-- **Codec**: Low-level encoding/decoding for protocol messages
-- **Crypto**: MD5 and SHA-1 hashing
-- **PeerId**: Random peer identifier generation
-- **TransferRate / RollingRate**: Transfer speeds, and rates averaged over a sliding window
-- **AsyncDecoder**: Async file reading for bencoding
+- Traits for encoding and decoding, the `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
 
-#### 11. **Command Execution** (`src/command/`)
-- **CommandExecutor**: Executes commands from EventHandler; returns `ControlFlow::Break` on shutdown
-- **Command Types**:
-  - `EstablishConnection`: Start a session with a peer
-  - `Send` / `Broadcast`: Send a message to one peer or all peers
-  - `Upload`: Read a block from disk and send it to a peer
-  - `IntegrateBlock`: Hand a downloaded block to the piece writer
-  - `Disconnect`: Ask a peer's session to close
-  - `RemovePeer`: Forget a session that has reported `Disconnected`
-  - `UpdateStats`: Publish statistics
-  - `DownloadComplete`: Notify the application once
-  - `Shutdown`: Stop the client
-
-#### 12. **Terminal UI** (`src/ui/`, binary only)
-- **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `TorrentStats`, and whether it is shutting down
+#### 11. **Terminal UI** (`src/ui/`, binary only)
+- **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `Stats`, and whether the client is checking the files, running or shutting down
 - **render / render_line**: pure functions from `UiState` to the progress table (comfy-table) or a plain line; unit-tested without a terminal
 - **Screen** (`ui/terminal.rs`): redraws the table in place with crossterm (cursor up, clear down), hiding the cursor until dropped; falls back to plain lines when stdout is not a terminal
 - comfy-table is pinned to 7.2.1, the last release that builds with rustc 1.87
@@ -174,76 +135,106 @@ The client follows an **event-driven architecture** where all operations flow th
 ### Event Flow Diagram
 
 ```
-Timer Events          Network Events
-    ↓                      ↓
-    └──→ Timers ←────────────┘
-         ↓
-    EventHandler (processes event)
-         ↓
-    Choker | PiecePicker | Watchdog (make decisions)
-         ↓
-    Commands (what to do)
-         ↓
-    CommandExecutor (executes)
-         ↓
-    PeerSessions | PieceWriter | Announcer
-         ↓
-    Peers (network I/O)
+Tracker | DHT      Transport        Sessions       Stores       Timer
+ (addresses)     (connections)  (peer messages)  (verdicts)    (ticks)
+      │                │               │              │           │
+      └────────────────┴───────┬───────┴──────────────┴───────────┘
+                               ↓
+                          event loop
+                               ↓ Event
+                    Swarm (decides, without I/O)
+                               ↓ Commands
+                          event loop
+                 ┌─────────────┼─────────────┐
+                 ↓ Dial        ↓ Send        ↓ Store
+             Transport      Session      PieceStore
+                 ↓             ↓             ↓
+              Network         Peer          Disk
 ```
 
 ### Important Design Patterns
 
-1. **Arc-wrapped shared state**: `TorrentContext` (metainfo and config) is Arc'd for sharing across tasks
-2. **Channel-based communication**: Events flow through mpsc channels between components
-3. **Async/await with Tokio**: All I/O is non-blocking
-4. **Task spawning**: Each peer session runs as a separate spawned task
-5. **Watch channels**: The announcer uses a watch channel to sync download progress
-6. **CancellationToken**: Graceful shutdown coordination, and closing a single peer session
+1. **Decisions apart from I/O**: `Swarm` never waits, and gets the time as an argument, so tests need no network and no clock
+2. **Policy apart from bookkeeping**: `PieceOrder` and `Choker` only rank or choose. A bad one can slow the download down, but can't request a block twice or lose one
+3. **Checked once**: Numbers from a peer or a `.torrent` file are checked at the edge, and become types that can't be wrong
+4. **Dependencies point one way**: `geometry` ← `storage`, `swarm` ← `session` ← `client`
+5. **Bounded queues**: When the event loop falls behind, sessions wait for it, and then their peers do
+6. **Tasks have owners**: Dropping a `Client` ends all its tasks. A `CancellationToken` asks for a graceful stop
+7. **No `_` arm for events, commands, messages and settings**: A new variant makes the compiler list the places to update
 
 ## Testing Strategy
 
-- **Integration test** (`client::tests::one_seeder_one_leecher`): Tests seeder-leecher scenario with mock tracker
-- **Multi-file integration test** (`client::tests::multi_file_seeder_leecher`): The Alice text split into three files of uneven sizes, so pieces cross file boundaries; each file is checked by MD5
+- **Swarm** (`swarm/tests.rs`): Single events and their commands. `swarm/simulation.rs` runs 500 random downloads for each piece order and checks the rules that must always hold
+- **Session** (`session/tests.rs`): One session over an in-memory stream, where the test plays the peer and the swarm
+- **Event loop** (`client/event_loop/tests.rs`): Whole downloads over an in-memory `Transport` and over TCP, of one file and of several
+- **Client** (`client/tests.rs`): `Client` with a mock tracker
 - **Mock tracker**: Uses `wiremock` to stub tracker HTTP responses
-- **MD5 validation**: Tests verify downloaded files match source via MD5 checksum
-- Test torrent with 6 pieces (32KB each) of "Alice in Wonderland" text
+- **No real network**: Client tests call `Client::start_with`, which takes the DHT search as an argument, because `Client::start` searches the real DHT. The DHT's own tests run on a `mainline` testnet on loopback
+- **Fixtures** (`src/fixtures.rs`): What several modules' tests share, such as temp folders and the "Alice in Wonderland" torrent with 6 pieces (32 KiB each)
+- **Speed** (`client::tests::loopback_speed`, ignored by default): Results vary a lot between runs, so compare medians of several
 
 ## Common Development Tasks
 
-### Adding a New Protocol Message
-1. Define message in `message/mod.rs`
-2. Update `Codec` in `message/codec.rs` for encoding/decoding
-3. Handle in `EventHandler::handle()` if it triggers state changes
-4. Update the peer session if it affects peer state
+### Adding a Piece Order
+1. Add a variant to `PieceOrder` in `swarm/order.rs`, and its arm in `rank`: the lowest rank goes first
+2. Select it with `SwarmSettings::piece_order`
 
-### Debugging Peer Communications
-- Set `RUST_LOG=trace` to see all message exchanges
-- Check `peer/session.rs` for handshake and message I/O
-- Use `message/codec.rs` to trace protocol compliance
+An order that follows something that changes, such as a playback position, also needs an `Event` and a way to send it in through `Client`.
+
+### Changing Who Is Unchoked
+- `Choker::rechoke` in `swarm/choker.rs` gets the interested peers with their rates, and returns the ones to serve
+
+### Adding a Transport
+1. Implement `Transport` in `transport.rs`. It can wrap another one, for example to encrypt
+2. Use it in the place of `Tcp` in `Client::start_with`
+
+### Adding a Source of Peers
+1. Write a task in `discovery/` that sends addresses into a channel and ends when its token is cancelled, like `dht::search`
+2. Spawn it next to the others in `Client::start_with`
+
+### Adding a New Protocol Message
+1. Add a variant to `Message` in `message/mod.rs`. The compiler lists the places in `message/codec.rs` and `session/reader.rs`
+2. Add its ID and its decoding in `message/codec.rs`, which the compiler doesn't ask for
+3. If the swarm has to know of it, add it to `FromPeer` in `swarm/event.rs` and handle it in `Swarm::received`
+4. If we send it, add it to `ToPeer` too, and convert it in `session/writer.rs`
 
 ### Adding Tracker Features
-- Modify `announcer/request.rs` for new announce parameters
-- Update `announcer/response.rs` for parsing additional fields
-- Watch channel in `Announcer::spawn()` manages state syncing
+- Modify `discovery/request.rs` for new announce parameters
+- Update `discovery/response.rs` for parsing additional fields
+- When to announce, and what to do with the answer, is in `discovery/tracker.rs`
+
+### Debugging Peer Communications
+- Set `RUST_LOG=debug` to see all message exchanges: `<` is from the peer, `>` is to it
+- With `RUST_LOG=info`, the log says who connects, why each session ends, and what the tracker and the DHT find
+- Messages are read in `session/reader.rs` and written in `session/writer.rs`
 
 ### Performance Profiling
-- Monitor upload/download rates via `Stats` notifications
-- Adjust config constants in `client/config.rs` (intervals, timeouts, buffer sizes)
-- `transfer_rate.rs` calculates rolling rates for optimization analysis
+- Run `loopback_speed` before and after a change, several times each
+- Monitor upload/download rates in `Stats`. They count block data only, averaged over 10 seconds
+- Adjust the settings below
 
 ## Configuration
 
-Edit `client/config.rs` to adjust:
-- `port`: Server listening port (default: 6881)
-- `download_path`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)
-- `events_buffer` / `channel_buffer`: Event channel and per-peer message channel sizes
-- `keep_alive_interval`: How often to send keep-alives
-- `choking_interval`: How often to re-evaluate choking
-- `watchdog_interval`: How often to check for idle peers and stalled blocks
-- `idle_peer_timeout`: Disconnect peers after inactivity
-- `block_timeout`: Consider block request stalled after timeout
-- `connect_timeout`: Time allowed to connect and complete the handshake
-- `optimistic_choking_cycle`: How often to optimistically unchoke a random peer
-- `end_game_max_requesters`: In end game, the most peers one block is requested from at once (default: 2)
-- `max_requests_from_peer`: The most block requests one peer may have open with us; more are ignored (default: 250)
-- `max_concurrent_piece_writes`: The most pieces hashed and written to disk at once (default: one per core)
+`Config` in `config.rs`:
+- `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)
+- `port`: Server listening port (default: 6881; 0 picks a free one)
+- `peer_id`: What we call ourselves (default: random)
+- `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s)
+- `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
+- `max_concurrent_stores`: The most pieces hashed and written to disk at once (default: one per core)
+
+`SwarmSettings` in `swarm/settings.rs`:
+- `requests_per_peer`: The most blocks one peer is asked for at a time (default: 64)
+- `end_game_requesters`: In end game, the most peers one block is requested from at once (default: 2)
+- `piece_order`: Which pieces to download first (default: `RarestFirst`)
+- `max_storing_bytes`: No piece is started while this much waits for the disk (default: 64 MiB)
+- `stall_timeout`: How long a peer may deliver nothing while it has requests (default: 30 s)
+- `choking_interval`: How often to re-evaluate choking (default: 10 s)
+- `upload_slots`: How many of the fastest peers we serve, besides the random one (default: 3)
+- `rounds_per_rotation`: How many choking rounds the random peer keeps its slot (default: 3)
+
+`SessionSettings` in `session/settings.rs`:
+- `idle_timeout`: Disconnect a peer that sends nothing, or takes nothing of what we send, for this long (default: 4 min)
+- `keep_alive_interval`: Send a keep-alive after this long without sending anything (default: 2 min)
+- `max_upload_requests`: The most upload requests of one peer that wait; more are ignored (default: 250)
+- `reads_ahead`: The most blocks read from disk ahead of their turn to be sent (default: 4)

@@ -59,6 +59,7 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
 
 /// A client that finds peers only through the tracker.
 async fn start(metainfo: Metainfo, config: Config) -> Result<Client> {
+    Log::start();
     Client::start_with(metainfo, config, |_, _, _, _| ready(())).await
 }
 
@@ -445,7 +446,6 @@ async fn loopback_speed() {
     const NAME: &str = "random.bin";
     // Short, so that waiting for a tick doesn't blur the result
     const INTERVAL: Duration = Duration::from_millis(50);
-    let _ = env_logger::try_init();
 
     let seeder_folder = TempDir::new("speed-seeder");
     let folder = TempDir::new("speed-leecher");
