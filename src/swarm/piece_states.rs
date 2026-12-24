@@ -379,14 +379,14 @@ impl Requesters {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::geometry::BLOCK_SIZE;
     use crate::geometry::tests::{geometry, pieces_at};
     use crate::swarm::event::SessionIds;
 
     /// A piece and one of its blocks, both from 0
-    type At = (usize, usize);
+    pub type At = (usize, usize);
 
     /// A torrent of four pieces. The first three have three blocks each, and
     /// the last has a single short one.
@@ -502,11 +502,11 @@ mod tests {
     }
 
     /// Different bytes for each block
-    fn data((piece, index): At) -> Bytes {
+    pub fn data((piece, index): At) -> Bytes {
         format!("block {index} of piece {piece}").into()
     }
 
-    fn sessions<const N: usize>() -> [SessionId; N] {
+    pub fn sessions<const N: usize>() -> [SessionId; N] {
         let mut ids = SessionIds::default();
         std::array::from_fn(|_| ids.next_id())
     }

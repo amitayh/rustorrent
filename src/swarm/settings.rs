@@ -1,4 +1,5 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
 
 use crate::geometry::Geometry;
 use crate::swarm::order::PieceOrder;
@@ -14,6 +15,16 @@ pub struct SwarmSettings {
     /// No piece is started while pieces of this many bytes wait for the disk.
     /// One piece may always wait, however large it is.
     pub max_storing_bytes: usize,
+    /// A peer that delivers nothing for this long, while it was asked for blocks,
+    /// has stalled
+    pub stall_timeout: Duration,
+    /// The time from one choking round to the next
+    pub choking_interval: Duration,
+    /// How many peers we serve because they are the fastest. One more is served
+    /// at random.
+    pub upload_slots: NonZeroUsize,
+    /// How many choking rounds the peer that is served at random keeps its slot
+    pub rounds_per_rotation: NonZeroU32,
 }
 
 impl Default for SwarmSettings {
@@ -26,6 +37,10 @@ impl Default for SwarmSettings {
             end_game_requesters: const { NonZeroUsize::new(2).unwrap() },
             piece_order: PieceOrder::RarestFirst,
             max_storing_bytes: 64 * 1024 * 1024,
+            stall_timeout: Duration::from_secs(30),
+            choking_interval: Duration::from_secs(10),
+            upload_slots: const { NonZeroUsize::new(3).unwrap() },
+            rounds_per_rotation: const { NonZeroU32::new(3).unwrap() },
         }
     }
 }

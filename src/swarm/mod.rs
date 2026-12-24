@@ -1,14 +1,17 @@
 //! What to download from whom, and whom to serve. No I/O happens here.
 
 mod availability;
+mod choker;
 pub mod event;
 pub mod order;
 mod peer;
 mod piece_states;
 pub mod settings;
+pub mod stats;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::iter;
 use std::net::SocketAddr;
@@ -20,10 +23,12 @@ use tokio_util::bytes::Bytes;
 
 use crate::geometry::{BlockId, Geometry, Inserted, PieceIndex, PieceSet};
 use availability::Availability;
+use choker::Choker;
 use event::{Command, Event, FromPeer, SessionId, ToPeer};
-use peer::{InFlight, Interest, Peer, Supply};
+use peer::{InFlight, Interest, Pace, Peer, Service, Supply};
 use piece_states::{Coverage, Delivery, PieceStates};
 use settings::SwarmSettings;
+use stats::{Phase, RateMeter, Stats};
 
 /// Turns what happens into what to do about it.
 ///
@@ -39,6 +44,15 @@ pub struct Swarm {
     peers: BTreeMap<SessionId, Peer>,
     /// Addresses with a dial that has neither connected nor failed yet
     dialing: HashSet<SocketAddr>,
+    choker: Choker,
+    rng: StdRng,
+    /// When the last choking round was due, or when we started
+    last_round: Instant,
+    /// When we last measured the rates, or when we started
+    last_tick: Instant,
+    /// The bytes of block data from and to all peers, also those that left
+    downloaded: u64,
+    uploaded: u64,
 }
 
 /// Who may have new work after an event. Every event has to answer this, so that
@@ -60,13 +74,12 @@ enum Wanted {
 
 impl Swarm {
     /// `have` are the pieces that are already on disk.
-    // `_rng` and `_now` are for choking and stalls, which are not handled yet
     pub fn new(
         geometry: Arc<Geometry>,
         settings: SwarmSettings,
         have: PieceSet,
-        _rng: StdRng,
-        _now: Instant,
+        rng: StdRng,
+        now: Instant,
     ) -> Self {
         let max_storing = settings.max_storing(&geometry);
         Self {
@@ -79,6 +92,12 @@ impl Swarm {
             availability: Availability::new(&geometry),
             peers: BTreeMap::new(),
             dialing: HashSet::new(),
+            choker: Choker::new(settings.upload_slots, settings.rounds_per_rotation),
+            rng,
+            last_round: now,
+            last_tick: now,
+            downloaded: 0,
+            uploaded: 0,
             geometry,
             settings,
         }
@@ -95,15 +114,38 @@ impl Swarm {
             Event::Connected(id, addr) => self.connected(id, addr, &mut commands),
             Event::Disconnected(id) => self.disconnected(id),
             Event::Received(id, message) => self.received(now, id, message, &mut commands),
-            Event::Uploaded { to: _, bytes: _ } | Event::Tick => Refill::Nobody,
+            Event::Uploaded { to, bytes } => self.sent(to, bytes),
             Event::PieceStored(piece) => self.stored(piece, &mut commands),
             Event::PieceCorrupt(piece) => {
                 self.states.corrupt(piece);
                 Refill::Everyone
             }
+            Event::Tick => self.tick(now, &mut commands),
         };
         self.refill(now, refill, &mut commands);
         commands
+    }
+
+    /// How things are now, with the rates as of the last tick. This goes over every
+    /// piece, so it is not for every event.
+    pub fn stats(&self) -> Stats {
+        let have = self.states.have();
+        let left = self
+            .geometry
+            .pieces()
+            .filter(|piece| !have.contains(*piece))
+            .map(|piece| self.geometry.piece_size(piece) as u64)
+            .sum();
+        Stats {
+            total_pieces: self.geometry.total_pieces(),
+            completed_pieces: have.len(),
+            connected_peers: self.peers.len(),
+            left,
+            downloaded: self.downloaded,
+            uploaded: self.uploaded,
+            download_rate: RateMeter::total(self.peers.values().map(|peer| &peer.download)),
+            upload_rate: RateMeter::total(self.peers.values().map(|peer| &peer.upload)),
+        }
     }
 
     fn found(&mut self, addr: SocketAddr, commands: &mut Vec<Command>) -> Refill {
@@ -153,7 +195,7 @@ impl Swarm {
         match message {
             FromPeer::Choke => match peer.supply {
                 Supply::ChokesUs => Refill::Nobody,
-                Supply::Serves { in_flight: _ } => {
+                Supply::Serves { .. } => {
                     peer.supply = Supply::ChokesUs;
                     self.states.release(id);
                     Refill::Everyone
@@ -161,13 +203,23 @@ impl Swarm {
             },
             FromPeer::Unchoke => match peer.supply {
                 Supply::ChokesUs => {
-                    let in_flight = InFlight::Nothing;
-                    peer.supply = Supply::Serves { in_flight };
+                    peer.supply = Supply::Serves {
+                        pace: Pace::Full,
+                        in_flight: InFlight::Nothing,
+                    };
                     Refill::Peers(vec![id])
                 }
-                Supply::Serves { in_flight: _ } => Refill::Nobody,
+                Supply::Serves { .. } => Refill::Nobody,
             },
-            FromPeer::Interested | FromPeer::NotInterested => Refill::Nobody,
+            // Whether we serve it is up to the next choking round
+            FromPeer::Interested => {
+                peer.their_interest = Interest::Interested;
+                Refill::Nobody
+            }
+            FromPeer::NotInterested => {
+                peer.their_interest = Interest::NotInterested;
+                Refill::Nobody
+            }
             FromPeer::Have(piece) => self.announced(id, iter::once(piece), commands),
             FromPeer::Bitfield(pieces) => self.announced(id, pieces.iter(), commands),
             FromPeer::Block { block, data } => self.delivered(now, id, block, data, commands),
@@ -205,8 +257,11 @@ impl Swarm {
         data: Bytes,
         commands: &mut Vec<Command>,
     ) -> Refill {
+        let bytes = data.len();
         let (others, store) = match self.states.deliver(from, block, data) {
-            // Such as a copy that crossed our cancel
+            // Such as a copy that crossed our cancel. The peer did deliver, but its
+            // clock and pace stay as they are: we can't tell this from data that
+            // we never asked for.
             Delivery::Unexpected => return Refill::Nobody,
             Delivery::Accepted { others } => (others, None),
             Delivery::Completed { others, data } => {
@@ -214,9 +269,16 @@ impl Swarm {
                 (others, Some(Command::Store { piece, data }))
             }
         };
-        self.in_flight(from).delivered(now);
+        self.downloaded += bytes as u64;
+        connected_peer(&mut self.peers, from)
+            .download
+            .transferred(bytes);
+        let (pace, in_flight) = self.serving(from);
+        *pace = Pace::Full;
+        in_flight.delivered(now);
         for other in &others {
-            self.in_flight(*other).cancelled();
+            let (_, in_flight) = self.serving(*other);
+            in_flight.cancelled();
             commands.push(Command::Send(*other, ToPeer::Cancel(block)));
         }
         commands.extend(store);
@@ -236,6 +298,86 @@ impl Swarm {
             }
         }
         Refill::Everyone
+    }
+
+    /// We sent block data to a peer.
+    fn sent(&mut self, to: SessionId, bytes: usize) -> Refill {
+        self.uploaded += bytes as u64;
+        if let Some(peer) = self.peers.get_mut(&to) {
+            peer.upload.transferred(bytes);
+        }
+        Refill::Nobody
+    }
+
+    /// Does what depends on the time.
+    fn tick(&mut self, now: Instant, commands: &mut Vec<Command>) -> Refill {
+        let elapsed = now - self.last_tick;
+        self.last_tick = now;
+        for peer in self.peers.values_mut() {
+            peer.download.sample(elapsed);
+            peer.upload.sample(elapsed);
+        }
+
+        let interval = self.settings.choking_interval;
+        if now - self.last_round >= interval {
+            // Counted from when this round was due, so that late ticks don't add
+            // up. But rounds that were missed altogether are not made up for.
+            let due = self.last_round + interval;
+            self.last_round = if now - due < interval { due } else { now };
+            self.rechoke(commands);
+        }
+
+        self.release_stalled(now, commands)
+    }
+
+    /// One choking round: chooses anew whom to serve.
+    fn rechoke(&mut self, commands: &mut Vec<Command>) {
+        let phase = self.stats().phase();
+        let mut interested = Vec::new();
+        for (id, peer) in &self.peers {
+            let meter = match phase {
+                Phase::Downloading => &peer.download,
+                // Nobody gives us anything now, so serve those that take the most
+                Phase::Seeding => &peer.upload,
+            };
+            match peer.their_interest {
+                Interest::NotInterested => {}
+                Interest::Interested => interested.push((*id, meter.rate())),
+            }
+        }
+        let served = self.choker.rechoke(&interested, &mut self.rng);
+        for (id, peer) in &mut self.peers {
+            let service = if served.contains(id) {
+                Service::WeServe
+            } else {
+                Service::WeChoke
+            };
+            let message = peer.set_service(service);
+            commands.extend(message.map(|message| Command::Send(*id, message)));
+        }
+    }
+
+    /// Takes back all requests of the peers that make us wait too long, so that
+    /// others can have them.
+    fn release_stalled(&mut self, now: Instant, commands: &mut Vec<Command>) -> Refill {
+        let mut refill = Refill::Nobody;
+        for (id, peer) in &mut self.peers {
+            let (pace, in_flight) = match &mut peer.supply {
+                Supply::ChokesUs => continue,
+                Supply::Serves { pace, in_flight } => (pace, in_flight),
+            };
+            let waiting = in_flight.waiting(now);
+            if waiting.is_none_or(|time| time < self.settings.stall_timeout) {
+                continue;
+            }
+            *pace = Pace::Probe { stalled: now };
+            *in_flight = InFlight::Nothing;
+            for block in self.states.release(*id) {
+                commands.push(Command::Send(*id, ToPeer::Cancel(block)));
+            }
+            refill = Refill::Everyone;
+        }
+        refill
     }
 
     /// Asks the peers in `refill` for as many blocks as they have free slots.
@@ -274,11 +416,14 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> usize {
         let peer = connected_peer(&mut self.peers, id);
-        let in_flight = match &mut peer.supply {
+        let (pace, in_flight) = match &mut peer.supply {
             Supply::ChokesUs => return 0,
-            Supply::Serves { in_flight } => in_flight,
+            Supply::Serves { pace, in_flight } => (pace, in_flight),
         };
-        let max_requests = self.settings.requests_per_peer.get();
+        let max_requests = match pace {
+            Pace::Full => self.settings.requests_per_peer.get(),
+            Pace::Probe { stalled: _ } => 1,
+        };
         let free_slots = max_requests.saturating_sub(in_flight.count());
         let blocks: Vec<BlockId> = match wanted {
             Wanted::Unrequested => {
@@ -300,15 +445,27 @@ impl Swarm {
         requested
     }
 
+    /// All peers that serve us, in the order in which they may choose blocks: the
+    /// fastest first, and the stalled ones last, in turn.
     fn everyone(&self) -> Vec<SessionId> {
-        self.peers.keys().copied().collect()
+        let mut ranked = Vec::new();
+        for (id, peer) in &self.peers {
+            match peer.supply {
+                Supply::ChokesUs => {}
+                Supply::Serves { pace, in_flight: _ } => {
+                    ranked.push((pace, Reverse(peer.download.rate()), *id));
+                }
+            }
+        }
+        ranked.sort_unstable();
+        ranked.into_iter().map(|(_, _, id)| id).collect()
     }
 
-    /// The requests in flight at a peer that `PieceStates` has a request for.
-    fn in_flight(&mut self, id: SessionId) -> &mut InFlight {
+    /// The pace of a peer that `PieceStates` has a request for, and its requests.
+    fn serving(&mut self, id: SessionId) -> (&mut Pace, &mut InFlight) {
         match &mut connected_peer(&mut self.peers, id).supply {
             Supply::ChokesUs => panic!("a peer that chokes us was asked for a block"),
-            Supply::Serves { in_flight } => in_flight,
+            Supply::Serves { pace, in_flight } => (pace, in_flight),
         }
     }
 }

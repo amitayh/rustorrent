@@ -45,7 +45,8 @@ pub enum Event {
     PieceStored(PieceIndex),
     /// A piece from [`Command::Store`] did not match its hash
     PieceCorrupt(PieceIndex),
-    /// Some time passed
+    /// Some time passed. Whatever depends on the time waits for the next one of
+    /// these: stalls, choking rounds and rates.
     Tick,
 }
 

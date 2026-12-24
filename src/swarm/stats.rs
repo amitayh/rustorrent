@@ -1,0 +1,87 @@
+use std::time::Duration;
+
+use size::Size;
+
+use crate::core::{RollingRate, TransferRate};
+
+/// Rates are averages over this long, so that they follow a peer's speed but not
+/// every pause.
+const RATE_WINDOW: Duration = Duration::from_secs(10);
+
+/// How far along the torrent is, and how fast it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stats {
+    pub total_pieces: usize,
+    /// Verified and on disk
+    pub completed_pieces: usize,
+    /// The sessions, so without the dials
+    pub connected_peers: usize,
+    /// The bytes of all pieces that are not completed
+    pub left: u64,
+    /// The bytes of block data that we asked for and got, even if the piece was
+    /// corrupt
+    pub downloaded: u64,
+    /// The bytes of block data that we sent
+    pub uploaded: u64,
+    pub download_rate: TransferRate,
+    pub upload_rate: TransferRate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Some piece is not completed
+    Downloading,
+    Seeding,
+}
+
+impl Stats {
+    pub fn phase(&self) -> Phase {
+        if self.completed_pieces == self.total_pieces {
+            Phase::Seeding
+        } else {
+            Phase::Downloading
+        }
+    }
+
+    pub fn completed_percentage(&self) -> f64 {
+        100.0 * self.completed_pieces as f64 / self.total_pieces as f64
+    }
+}
+
+/// Measures how fast block data goes one way between us and a peer.
+#[derive(Debug)]
+pub struct RateMeter {
+    rate: RollingRate,
+    /// Transferred since the last sample
+    bytes: usize,
+}
+
+impl RateMeter {
+    pub fn new() -> Self {
+        Self {
+            rate: RollingRate::new(RATE_WINDOW),
+            bytes: 0,
+        }
+    }
+
+    pub fn transferred(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+
+    /// Brings `rate` up to date, `elapsed` after the last time.
+    pub fn sample(&mut self, elapsed: Duration) {
+        let size = Size::from_bytes(self.bytes);
+        self.rate.record(TransferRate(size, elapsed));
+        self.bytes = 0;
+    }
+
+    /// The rate as of the last sample.
+    pub fn rate(&self) -> TransferRate {
+        self.rate.rate()
+    }
+
+    /// The rate of all `meters` together.
+    pub fn total<'a>(meters: impl Iterator<Item = &'a Self>) -> TransferRate {
+        TransferRate::from_bps(meters.map(|meter| meter.rate().bps()).sum())
+    }
+}
