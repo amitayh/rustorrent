@@ -178,6 +178,10 @@ impl Geometry {
             .map(PieceIndex)
     }
 
+    pub fn total_pieces(&self) -> usize {
+        self.total_pieces as usize
+    }
+
     /// All the torrent's pieces, in order.
     pub fn pieces(&self) -> impl Iterator<Item = PieceIndex> {
         (0..self.total_pieces).map(PieceIndex)
@@ -185,14 +189,14 @@ impl Geometry {
 
     pub fn no_pieces(&self) -> PieceSet {
         PieceSet {
-            bits: BitSet::with_capacity(self.total_pieces as usize),
+            bits: BitSet::with_capacity(self.total_pieces()),
         }
     }
 
     /// The pieces in a peer's bitfield. `None` if it is of the wrong length or
     /// has a spare bit set.
     pub fn piece_set(&self, bits: BitSet) -> Option<PieceSet> {
-        let total_pieces = self.total_pieces as usize;
+        let total_pieces = self.total_pieces();
         let total_bits = bits.get_ref().len();
         if total_bits.div_ceil(8) != total_pieces.div_ceil(8) {
             return None;
@@ -255,7 +259,7 @@ impl Geometry {
     /// prefix: a block, or the bitfield if the torrent has very many pieces.
     pub fn max_message_size(&self) -> usize {
         let block = 1 + 8 + BLOCK_SIZE as usize;
-        let bitfield = 1 + (self.total_pieces as usize).div_ceil(8);
+        let bitfield = 1 + self.total_pieces().div_ceil(8);
         block.max(bitfield)
     }
 
@@ -270,7 +274,7 @@ impl Geometry {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::client::tests::test_metainfo;
     use crate::core::Sha1;
@@ -301,8 +305,17 @@ mod tests {
         }
     }
 
-    fn geometry(piece_length: usize, total_pieces: usize, file_sizes: &[usize]) -> Geometry {
+    pub fn geometry(piece_length: usize, total_pieces: usize, file_sizes: &[usize]) -> Geometry {
         Geometry::new(&info(piece_length, total_pieces, file_sizes)).unwrap()
+    }
+
+    /// The set of the pieces at `indices`
+    pub fn pieces_at(geometry: &Geometry, indices: &[usize]) -> PieceSet {
+        let mut pieces = geometry.no_pieces();
+        for index in indices {
+            pieces.insert(geometry.piece(*index).unwrap());
+        }
+        pieces
     }
 
     /// The bytes a bitfield message carries for `pieces`
@@ -553,6 +566,25 @@ mod tests {
         let (theirs, ours) = (theirs.unwrap(), ours.unwrap());
         assert_eq!(indices(theirs.difference(&ours)), [0, 2, 5]);
         assert_eq!(indices(ours.difference(&theirs)), [3]);
+    }
+
+    #[test]
+    fn a_set_we_fill_compares_with_a_received_one() {
+        let geometry = geometry(1, 33, &[33]);
+        // Holds 33 bits, and a received bitfield holds 40
+        let ours = pieces_at(&geometry, &[0, 1, 32]);
+        let received = |bytes| geometry.piece_set(BitSet::from_bytes(bytes)).unwrap();
+
+        let theirs = received(&[0b1010_0000, 0, 0, 0, 0]);
+        assert_eq!(indices(ours.difference(&theirs)), [1, 32]);
+        assert_eq!(indices(theirs.difference(&ours)), [2]);
+        assert_ne!(ours, theirs);
+
+        let same = received(&[0b1100_0000, 0, 0, 0, 0b1000_0000]);
+        assert_eq!(ours.difference(&same).count(), 0);
+        assert_eq!(same.difference(&ours).count(), 0);
+        assert_eq!(ours, same);
+        assert_eq!(same, ours);
     }
 
     #[test]

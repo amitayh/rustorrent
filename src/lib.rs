@@ -21,6 +21,8 @@ mod picker;
 #[allow(dead_code)]
 mod piece_data;
 mod storage;
+#[allow(dead_code)]
+mod swarm;
 
 pub use client::{Client, Config, Notification, TorrentContext, TorrentStats};
 pub use core::TransferRate;
