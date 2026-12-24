@@ -3,6 +3,7 @@ mod codec;
 mod handshake;
 
 use bit_set::BitSet;
+use tokio_util::bytes::Bytes;
 
 pub use block::*;
 pub use codec::*;
@@ -81,13 +82,17 @@ pub enum Message {
 
     /// # piece: <len=0009+X><id=7><index><begin><block>
     ///
-    /// The **piece** message is variable length, where X is the length of the block. The payload
-    /// contains the following information:
+    /// The spec calls this message **piece**, but it carries a block. It is variable length, where
+    /// X is the length of the block. The payload contains the following information:
     ///
     /// * **index**: integer specifying the zero-based piece index
     /// * **begin**: integer specifying the zero-based byte offset within the piece
     /// * **block**: block of data, which is a subset of the piece specified by index.
-    Piece(BlockData),
+    Block {
+        piece: usize,
+        offset: usize,
+        data: Bytes,
+    },
 
     /// # cancel: <len=0013><id=8><index><begin><length>
     ///
@@ -151,6 +156,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handshake_of_another_protocol_is_refused() {
+        // Ends where the name should: it is refused without waiting for the rest
+        for bytes in [b"\x13BitTorrent protoco1", b"GET / HTTP/1.1\r\nHost"] {
+            let err = Handshake::decode(&mut bytes.as_slice()).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[tokio::test]
     async fn keep_alive() {
         verify_encode_decode(Message::KeepAlive).await;
     }
@@ -191,22 +205,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn piece() {
-        verify_encode_decode(Message::Piece(BlockData {
+    async fn block() {
+        verify_encode_decode(Message::Block {
             piece: 1,
             offset: 2,
-            data: vec![1, 2, 3],
-        }))
+            data: Bytes::from_static(&[1, 2, 3]),
+        })
         .await;
     }
 
     #[tokio::test]
     async fn verify_max_length() {
-        let message = Message::Piece(BlockData {
+        let message = Message::Block {
             piece: 1,
             offset: 2,
-            data: vec![1, 2, 3],
-        });
+            data: Bytes::from_static(&[1, 2, 3]),
+        };
         let length = message.transport_bytes();
         let cursor = Cursor::new(Vec::with_capacity(length));
         let mut framed = Framed::new(cursor, MessageCodec::new(5));

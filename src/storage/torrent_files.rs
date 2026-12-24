@@ -140,7 +140,10 @@ impl TorrentFiles {
     fn extend_to_full_size(&self) -> Result<()> {
         let mut extended = Vec::new();
         self.try_extend(&mut extended).inspect_err(|_| {
-            for (stored, length) in &extended {
+            // Backwards, because a file can be in here twice: if another program
+            // cuts it after we extended it, we extend it again. It then has to
+            // end up as that program left it.
+            for (stored, length) in extended.iter().rev() {
                 stored.undo_extend(*length, stored.size..=stored.size);
             }
         })

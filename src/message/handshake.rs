@@ -4,7 +4,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1, TransportMessage};
 
-const PROTOCOL: &str = "BitTorrent protocol";
+/// The length of the protocol's name, and the name
+const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
+
+/// Bit 0x01 of the last byte says that we support DHT (BEP 5)
+const RESERVED: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x01];
 
 /// The handshake is a required message and must be the first message transmitted by the client. It
 /// is (49+len(pstr)) bytes long.
@@ -42,36 +46,32 @@ const PROTOCOL: &str = "BitTorrent protocol";
 /// are expected to match.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Handshake {
-    pub protocol: String,
     pub info_hash: Sha1,
     pub peer_id: PeerId,
 }
 
 impl Handshake {
     pub fn new(info_hash: Sha1, peer_id: PeerId) -> Self {
-        Self {
-            protocol: PROTOCOL.to_string(),
-            info_hash,
-            peer_id,
-        }
-    }
-
-    pub fn is_standard_protocol(&self) -> bool {
-        self.protocol == PROTOCOL
+        Self { info_hash, peer_id }
     }
 }
 
 impl AsyncDecoder for Handshake {
+    /// Fails if the peer speaks another protocol. Reads nothing past the handshake.
     async fn decode<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Self> {
-        let protocol = {
-            let length = stream.read_u8().await?;
-            let mut buf = vec![0; length as usize];
+        {
+            let mut buf = [0; PROTOCOL.len()];
             stream.read_exact(&mut buf).await?;
-            String::from_utf8(buf).map_err(|err| Error::new(ErrorKind::InvalidData, err))?
+            if buf != *PROTOCOL {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("not a BitTorrent handshake: \"{}\"", buf.escape_ascii()),
+                ));
+            }
         };
         {
-            // Skip 8 reserved bytes
-            let mut buf = [0; 8];
+            // Skip the reserved bytes
+            let mut buf = [0; RESERVED.len()];
             stream.read_exact(&mut buf).await?;
         };
         let info_hash = {
@@ -84,29 +84,19 @@ impl AsyncDecoder for Handshake {
             stream.read_exact(&mut buf).await?;
             PeerId(buf)
         };
-        Ok(Handshake {
-            protocol,
-            info_hash,
-            peer_id,
-        })
+        Ok(Handshake { info_hash, peer_id })
     }
 }
 
 impl AsyncEncoder for Handshake {
     async fn encode<S: AsyncWrite + Unpin>(&self, stream: &mut S) -> Result<()> {
-        let len = self
-            .protocol
-            .len()
-            .try_into()
-            .expect("protocol string too long");
-        stream.write_u8(len).await?;
-        stream.write_all(self.protocol.as_bytes()).await?;
-        // Reserved bytes: set bit 0x01 of byte 7 to indicate DHT support (BEP 5)
-        let mut reserved = [0u8; 8];
-        reserved[7] = 0x01;
-        stream.write_all(&reserved).await?;
-        stream.write_all(&self.info_hash.0).await?;
-        stream.write_all(&self.peer_id.0).await?;
+        // In one write, so that it is one packet
+        let mut bytes = Vec::with_capacity(self.transport_bytes());
+        bytes.extend_from_slice(PROTOCOL);
+        bytes.extend_from_slice(&RESERVED);
+        bytes.extend_from_slice(&self.info_hash.0);
+        bytes.extend_from_slice(&self.peer_id.0);
+        stream.write_all(&bytes).await?;
         stream.flush().await?;
         Ok(())
     }
@@ -114,10 +104,6 @@ impl AsyncEncoder for Handshake {
 
 impl TransportMessage for Handshake {
     fn transport_bytes(&self) -> usize {
-        1 + // pstr len
-            self.protocol.len() + // pstr bytes
-            8 + // reserved
-            20 + // info hash
-            20 // peer id
+        PROTOCOL.len() + RESERVED.len() + self.info_hash.0.len() + self.peer_id.0.len()
     }
 }

@@ -141,7 +141,7 @@ impl PeerSession {
 /// the peer's `Request`, if we are not choking it, and closes with its
 /// `Cancel`, with our `Choke` (which discards every request) or when the block
 /// goes out. The session sees all of these in the order they cross the wire,
-/// so a `Piece` is sent only if its request is still open.
+/// so a `Block` is sent only if its request is still open.
 ///
 /// An open request is uploaded once the handler approves it. Approved
 /// requests start reading in the order they were approved.
@@ -227,7 +227,7 @@ impl OpenRequests {
     }
 
     /// We are about to send `message`. Returns false if it is not to be sent:
-    /// a `Piece` whose request is no longer open.
+    /// a `Block` whose request is no longer open.
     fn sending(&mut self, message: &Message) -> bool {
         match message {
             Message::Choke => {
@@ -235,7 +235,14 @@ impl OpenRequests {
                 self.blocks.clear();
             }
             Message::Unchoke => self.choking = false,
-            Message::Piece(data) => return self.blocks.remove(&WireRange::from(data)).is_some(),
+            Message::Block {
+                piece,
+                offset,
+                data,
+            } => {
+                let block = WireRange::new(*piece, *offset, data.len());
+                return self.blocks.remove(&block).is_some();
+            }
             _ => (),
         }
         true
@@ -244,7 +251,7 @@ impl OpenRequests {
 
 type Messages = Framed<BoxedStream, MessageCodec>;
 
-/// Send `message` to the peer, unless it is a `Piece` no longer requested.
+/// Send `message` to the peer, unless it is a `Block` no longer requested.
 /// Returns the bytes sent.
 async fn send(
     messages: &mut Messages,
@@ -282,7 +289,7 @@ async fn run<C: PeerConnector>(
         context.metainfo.info.info_hash.clone(),
         context.config.client_id.clone(),
     );
-    // The largest message we should accept is a `Piece` message, which should
+    // The largest message we should accept is a `Block` message, which should
     // always have size of `config.block_size` + 9
     let config = &context.config;
     let max_size = (config.block_size.bytes() as usize) + 9;
@@ -320,7 +327,7 @@ async fn run<C: PeerConnector>(
             Some(block) = outgoing.uploads.recv() => requests.approved(block),
             Some(read) = reads.join_next() => match read {
                 Ok((_, Ok(data))) => {
-                    uploaded += send(&mut messages, &mut requests, &addr, Message::Piece(data)).await?;
+                    uploaded += send(&mut messages, &mut requests, &addr, data.into()).await?;
                 }
                 Ok((block, Err(err))) => {
                     warn!("[{}] failed uploading {:?}: {}", &addr, block, err);
@@ -396,12 +403,6 @@ async fn establish_connection<C: PeerConnector>(
             (socket, handshake_got)
         }
     };
-    if !handshake_got.is_standard_protocol() {
-        return Err(anyhow!(
-            "invalid handshake protocol: {}",
-            handshake_got.protocol
-        ));
-    }
     if handshake.info_hash != handshake_got.info_hash {
         return Err(anyhow!("info hash mismatch"));
     }
@@ -417,7 +418,6 @@ mod tests {
 
     use super::*;
     use crate::client::tests::create_context;
-    use crate::message::BlockData;
     use crate::peer::transport::TcpConnector;
     use crate::storage::TorrentFiles;
 
@@ -592,11 +592,11 @@ mod tests {
         let alice = std::fs::read("assets/alice_in_wonderland.txt").unwrap();
         assert_eq!(
             next_message(&mut peer).await,
-            Message::Piece(BlockData {
+            Message::Block {
                 piece: 0,
                 offset: 0,
-                data: alice[..8].to_vec(),
-            })
+                data: alice[..8].to_vec().into(),
+            }
         );
     }
 
@@ -672,7 +672,11 @@ mod tests {
         let mut have = false;
         for _ in 0..=blocks.len() {
             match next_message(&mut peer).await {
-                Message::Piece(data) => uploaded.push(WireRange::from(&data)),
+                Message::Block {
+                    piece,
+                    offset,
+                    data,
+                } => uploaded.push(WireRange::new(piece, offset, data.len())),
                 Message::Have(0) => have = true,
                 other => panic!("unexpected {:?}", other),
             }

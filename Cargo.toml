@@ -22,7 +22,7 @@ reqwest = { version = "0.12.12", features = ["stream"] }
 # crates around it break when digest unifies to 0.11 final.
 sha1 = "=0.11.0-rc.4"
 size = "0.5.0"
-tokio = { version = "1.43.0", features = ["full", "time", "test-util"] }
+tokio = { version = "1.44.0", features = ["full", "time", "test-util"] }
 tokio-stream = "0.1.17"
 tokio-util = { version = "0.7.13", features = ["rt"] }
 url = "2.5.4"

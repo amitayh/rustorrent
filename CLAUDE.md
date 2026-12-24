@@ -120,7 +120,7 @@ The client follows an **event-driven architecture** where all operations flow th
 #### 5. **Message Protocol** (`src/message/`)
 - **Codec**: Encodes/decodes BitTorrent protocol messages
 - **Handshake**: Peer handshake with info_hash and peer_id validation
-- **Message Types**: Keep-alive, Choke, Unchoke, Interested, NotInterested, Have, Bitfield, Request, Piece, Cancel, Reject
+- **Message Types**: Keep-alive, Choke, Unchoke, Interested, NotInterested, Have, Bitfield, Request, Block, Cancel, Reject
 
 #### 6. **Bencoding** (`src/bencoding/`)
 - Encodes/decodes bencoded data (used in .torrent files and tracker responses)

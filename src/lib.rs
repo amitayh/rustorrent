@@ -20,6 +20,8 @@ mod peer;
 mod picker;
 #[allow(dead_code)]
 mod piece_data;
+#[allow(dead_code)]
+mod session;
 mod storage;
 #[allow(dead_code)]
 mod swarm;

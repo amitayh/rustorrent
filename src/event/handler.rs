@@ -12,7 +12,7 @@ use crate::command::Command;
 use crate::core::{RollingRate, TransferRate};
 use crate::event::Event;
 use crate::event::watchdog::Watchdog;
-use crate::message::{Message, WireRange};
+use crate::message::{BlockData, Message, WireRange};
 use crate::peer::choke::Choker;
 use crate::peer::stats::PeerTraffic;
 use crate::picker::{PiecePicker, Requests};
@@ -320,7 +320,16 @@ impl EventHandler {
                 vec![Command::Upload(addr, block)]
             }
 
-            Message::Piece(block_data) => {
+            Message::Block {
+                piece,
+                offset,
+                data,
+            } => {
+                let block_data = BlockData {
+                    piece,
+                    offset,
+                    data: data.into(),
+                };
                 let block = WireRange::from(&block_data);
                 if !self.picker.block_in_flight(&addr, &block) {
                     // Expected in end game: another peer delivered it first, and
@@ -397,7 +406,7 @@ impl PeerRates {
 
 #[cfg(test)]
 mod tests {
-    use crate::{client::tests::create_context, message::BlockData};
+    use crate::client::tests::create_context;
 
     use super::*;
 
@@ -445,7 +454,7 @@ mod tests {
         assert_eq!(
             handler.handle(Event::MessageReceived(
                 addr,
-                Message::Piece(block_data.clone())
+                Message::from(block_data.clone())
             )),
             vec![Command::IntegrateBlock(block_data)]
         );
@@ -559,7 +568,7 @@ mod tests {
                 offset: block.offset,
                 data: vec![0; block.length],
             };
-            let commands = handler.handle(Event::MessageReceived(seeder, Message::Piece(data)));
+            let commands = handler.handle(Event::MessageReceived(seeder, Message::from(data)));
             requested.extend(requested_blocks(commands));
         }
 
@@ -608,7 +617,7 @@ mod tests {
                 offset: block.offset,
                 data: vec![0; block.length],
             };
-            handler.handle(Event::MessageReceived(seeder, Message::Piece(data)));
+            handler.handle(Event::MessageReceived(seeder, Message::from(data)));
         }
 
         // Nothing is in flight, so no later event would request it
@@ -722,7 +731,7 @@ mod tests {
             Event::MessageReceived(peer, Message::Bitfield(BitSet::from_iter(0..total_pieces))),
             Event::MessageReceived(peer, Message::Unchoke),
             Event::MessageReceived(peer, Message::Interested),
-            Event::MessageReceived(peer, Message::Piece(block_data(0))),
+            Event::MessageReceived(peer, Message::from(block_data(0))),
         ];
         for event in late_events {
             let description = format!("{:?}", event);
@@ -763,7 +772,7 @@ mod tests {
         handler.handle(Event::ConnectionRequested(peer));
 
         assert_eq!(
-            handler.handle(Event::MessageReceived(peer, Message::Piece(block_data(0)))),
+            handler.handle(Event::MessageReceived(peer, Message::from(block_data(0)))),
             vec![]
         );
     }
@@ -829,7 +838,7 @@ mod tests {
 
         // The other peer delivers first: the seeder's request is cancelled
         assert_eq!(
-            handler.handle(Event::MessageReceived(other, Message::Piece(block_data(0)))),
+            handler.handle(Event::MessageReceived(other, Message::from(block_data(0)))),
             vec![
                 Command::IntegrateBlock(block_data(0)),
                 Command::Send(seeder, Message::Cancel(block)),
@@ -838,10 +847,7 @@ mod tests {
 
         // The seeder's copy crossed the cancel, and is not integrated again
         assert_eq!(
-            handler.handle(Event::MessageReceived(
-                seeder,
-                Message::Piece(block_data(0))
-            )),
+            handler.handle(Event::MessageReceived(seeder, Message::from(block_data(0)))),
             vec![]
         );
     }

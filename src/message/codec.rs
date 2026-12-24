@@ -2,11 +2,11 @@ use std::fmt::Formatter;
 use std::io::{Error, ErrorKind, Result};
 
 use bit_set::BitSet;
-use tokio_util::bytes::{Buf, BufMut, BytesMut};
+use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::core::TransportMessage;
-use crate::message::{BlockData, Message, WireRange};
+use crate::message::{Message, WireRange};
 
 const ID_CHOKE: u8 = 0;
 const ID_UNCHOKE: u8 = 1;
@@ -15,7 +15,7 @@ const ID_NOT_INTERESTED: u8 = 3;
 const ID_HAVE: u8 = 4;
 const ID_BITFIELD: u8 = 5;
 const ID_REQUEST: u8 = 6;
-const ID_PIECE: u8 = 7;
+const ID_BLOCK: u8 = 7;
 const ID_CANCEL: u8 = 8;
 const ID_PORT: u8 = 9;
 const LENGTH_SIZE: usize = 4;
@@ -64,27 +64,27 @@ impl Encoder<Message> for MessageCodec {
                 dst.put_u8(ID_BITFIELD);
                 dst.extend_from_slice(&bytes);
             }
-            Message::Request(block) => {
+            Message::Request(range) => {
                 dst.put_u32(13);
                 dst.put_u8(ID_REQUEST);
-                encode_block(block, dst);
+                encode_range(range, dst);
             }
-            Message::Piece(BlockData {
+            Message::Block {
                 piece,
                 offset,
                 data,
-            }) => {
+            } => {
                 let length = 9 + data.len();
                 dst.put_u32(length as u32);
-                dst.put_u8(ID_PIECE);
+                dst.put_u8(ID_BLOCK);
                 dst.put_u32(piece as u32);
                 dst.put_u32(offset as u32);
                 dst.extend_from_slice(&data);
             }
-            Message::Cancel(block) => {
+            Message::Cancel(range) => {
                 dst.put_u32(13);
                 dst.put_u8(ID_CANCEL);
-                encode_block(block, dst);
+                encode_range(range, dst);
             }
             Message::Port(port) => {
                 dst.put_u32(3);
@@ -96,10 +96,10 @@ impl Encoder<Message> for MessageCodec {
     }
 }
 
-fn encode_block(block: WireRange, dst: &mut BytesMut) {
-    dst.put_u32(block.piece as u32);
-    dst.put_u32(block.offset as u32);
-    dst.put_u32(block.length as u32);
+fn encode_range(range: WireRange, dst: &mut BytesMut) {
+    dst.put_u32(range.piece as u32);
+    dst.put_u32(range.offset as u32);
+    dst.put_u32(range.length as u32);
 }
 
 impl Decoder for MessageCodec {
@@ -152,24 +152,25 @@ impl Decoder for MessageCodec {
                 Ok(Some(Message::Bitfield(bitset)))
             }
             (ID_REQUEST, 13) => {
-                let block = decode_block(src);
-                Ok(Some(Message::Request(block)))
+                let range = decode_range(src);
+                Ok(Some(Message::Request(range)))
             }
-            (ID_PIECE, 9..) => {
+            (ID_BLOCK, 9..) => {
                 let piece = src.get_u32() as usize;
                 let offset = src.get_u32() as usize;
                 let data_length = length - 9;
-                let data = src[0..data_length].to_vec();
+                // A copy: a part of `src` would keep all of its buffer in memory
+                let data = Bytes::copy_from_slice(&src[0..data_length]);
                 src.advance(data_length);
-                Ok(Some(Message::Piece(BlockData {
+                Ok(Some(Message::Block {
                     piece,
                     offset,
                     data,
-                })))
+                }))
             }
             (ID_CANCEL, 13) => {
-                let block = decode_block(src);
-                Ok(Some(Message::Cancel(block)))
+                let range = decode_range(src);
+                Ok(Some(Message::Cancel(range)))
             }
             (ID_PORT, 3) => {
                 let port = src.get_u16();
@@ -181,9 +182,15 @@ impl Decoder for MessageCodec {
             )),
         }
     }
+
+    /// A peer can hang up halfway through a message. That ends the stream as
+    /// anywhere else, without an error.
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
+        self.decode(src)
+    }
 }
 
-fn decode_block(src: &mut BytesMut) -> WireRange {
+fn decode_range(src: &mut BytesMut) -> WireRange {
     let piece = src.get_u32() as usize;
     let offset = src.get_u32() as usize;
     let length = src.get_u32() as usize;
@@ -200,9 +207,18 @@ impl std::fmt::Debug for Message {
             Message::NotInterested => write!(f, "NotInterested"),
             Message::Have(piece) => write!(f, "Have {{ piece: {} }}", piece),
             Message::Bitfield(bitset) => write!(f, "Bitfield(<{} pieces>)", bitset.len()),
-            Message::Request(block) => write!(f, "Request({:?})", block),
-            Message::Piece(block) => write!(f, "Piece({:?})", block),
-            Message::Cancel(block) => write!(f, "Cancel({:?})", block),
+            Message::Request(range) => write!(f, "Request({:?})", range),
+            Message::Block {
+                piece,
+                offset,
+                data,
+            } => f
+                .debug_struct("Block")
+                .field("piece", piece)
+                .field("offset", offset)
+                .field("data", &format_args!("<{} bytes>", data.len()))
+                .finish(),
+            Message::Cancel(range) => write!(f, "Cancel({:?})", range),
             Message::Port(port) => write!(f, "Port({})", port),
         }
     }
@@ -219,7 +235,7 @@ impl TransportMessage for Message {
             Self::Have(_) => 5,
             Self::Bitfield(bitset) => 1 + bitset.get_ref().to_bytes().len(),
             Self::Request(_) => 13,
-            Self::Piece(block) => 9 + block.data.len(),
+            Self::Block { data, .. } => 9 + data.len(),
             Self::Cancel(_) => 13,
             Self::Port(_) => 3,
         };

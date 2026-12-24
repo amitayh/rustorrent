@@ -1,3 +1,5 @@
+use crate::message::Message;
+
 /// A piece, offset and length as sent on the wire, not checked yet.
 #[derive(Debug, PartialEq, Clone, Copy, Eq, Hash)]
 pub struct WireRange {
@@ -30,6 +32,16 @@ impl std::fmt::Debug for BlockData {
             .field("offset", &self.offset)
             .field("data", &format_args!("<{} bytes>", self.data.len()))
             .finish()
+    }
+}
+
+impl From<BlockData> for Message {
+    fn from(value: BlockData) -> Self {
+        Self::Block {
+            piece: value.piece,
+            offset: value.offset,
+            data: value.data.into(),
+        }
     }
 }
 
