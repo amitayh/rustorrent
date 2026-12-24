@@ -107,7 +107,8 @@ The client follows an **event-driven architecture** where all operations flow th
   - Starts sessions, closes them, and routes messages to them
 - **PeerSession** (`peer/session.rs`): Handle to the task that owns one peer
   - Connects, does the handshake, then reads and writes messages and reports traffic
-  - Keeps the peer's open requests (`OpenRequests`): a block read from disk is sent only if the peer has not cancelled it and we have not choked the peer since
+  - Keeps the peer's open requests (`OpenRequests`), at most `max_requests_from_peer`; a request past that, or one already open, is ignored and never reaches the handler
+  - Uploads blocks itself: once the handler approves a request, the session reads it from disk (a few blocks ahead) and writes it straight to the socket, so uploads never fill the message queue. A block is sent only if the peer has not cancelled it and we have not choked the peer since
   - Closing cancels its token; the task always reports `Disconnected` as its last event, even after a panic
 - **Transport** (`peer/transport.rs`): `PeerStream`, `PeerConnector` and `PeerListener` abstract TCP for tests
 - **Choker** (`peer/choke.rs`): Implements BitTorrent choking/unchoking algorithm
@@ -135,7 +136,7 @@ The client follows an **event-driven architecture** where all operations flow th
 - **PieceWriter** (`storage/writer.rs`): Assembles blocks into pieces; each finished piece is verified and written to disk on its own blocking task, at most `max_concurrent_piece_writes` at once
 - **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces; a finished `AssembledPiece` checks itself against its SHA-1
 - **Storage** (`storage/files.rs`): Keeps every file of the torrent open and splits reads and writes across file boundaries; used by `FileReader` and `PieceWriter`
-- **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers
+- **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers; each peer session holds a copy
 - The torrent's files are pre-allocated (sparse) at start
 
 #### 9. **Announcer** (`src/announcer/`)
@@ -244,4 +245,5 @@ Edit `client/config.rs` to adjust:
 - `connect_timeout`: Time allowed to connect and complete the handshake
 - `optimistic_choking_cycle`: How often to optimistically unchoke a random peer
 - `end_game_max_requesters`: In end game, the most peers one block is requested from at once (default: 2)
+- `max_requests_from_peer`: The most block requests one peer may have open with us; more are ignored (default: 250)
 - `max_concurrent_piece_writes`: The most pieces hashed and written to disk at once (default: one per core)

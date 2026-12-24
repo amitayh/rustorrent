@@ -19,7 +19,7 @@ pub struct PeerSessions<C> {
     context: Arc<TorrentContext>,
     events: Sender<Event>,
     connector: Arc<C>,
-    /// Reads the blocks peers request, to upload them
+    /// Reads the blocks peers request; each session gets a copy
     reader: FileReader,
     cancellation_token: CancellationToken,
 }
@@ -52,6 +52,7 @@ impl<C: PeerConnector> PeerSessions<C> {
             Arc::clone(&self.connector),
             self.events.clone(),
             Arc::clone(&self.context),
+            self.reader.clone(),
             self.cancellation_token.child_token(),
         );
         self.peers.insert(addr, session);
@@ -70,7 +71,7 @@ impl<C: PeerConnector> PeerSessions<C> {
     }
 
     pub fn upload(&self, addr: &SocketAddr, block: Block) {
-        self.peer(addr).upload(block, self.reader.clone());
+        self.peer(addr).upload(block);
     }
 
     pub fn send(&self, addr: &SocketAddr, message: Message) {

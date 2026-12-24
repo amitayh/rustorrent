@@ -23,6 +23,11 @@ pub struct Config {
     /// In end game, the most peers one block is requested from at once
     pub end_game_max_requesters: usize,
 
+    // Upload Settings
+    /// The most block requests one peer may have open with us. Requests past
+    /// it are ignored until some close.
+    pub max_requests_from_peer: usize,
+
     // Storage Settings
     /// The most pieces hashed and written to disk at once. Must be at least 1
     pub max_concurrent_piece_writes: usize,
@@ -120,6 +125,8 @@ impl Config {
             // One extra copy of each last block: enough to route around a
             // slow peer, at most one wasted block of download per block left
             end_game_max_requesters: 2,
+            // What most clients allow (their advertised `reqq`)
+            max_requests_from_peer: 250,
             // Hashing is CPU-bound, so more than one piece per core gains nothing
             max_concurrent_piece_writes: available_parallelism().map_or(1, NonZero::get),
         }
