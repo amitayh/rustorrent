@@ -9,7 +9,7 @@ use tokio_util::task::TaskTracker;
 use crate::client::TorrentContext;
 use crate::event::Event;
 use crate::message::BlockData;
-use crate::storage::{AssembledPiece, PieceAssembler, Storage};
+use crate::storage::{AssembledPiece, PieceAssembler, TorrentFiles};
 
 /// Assembles downloaded blocks into pieces, and writes verified pieces to disk.
 ///
@@ -21,7 +21,7 @@ use crate::storage::{AssembledPiece, PieceAssembler, Storage};
 /// limit: the picker keeps requesting blocks no matter how far behind we are.
 pub struct PieceWriter {
     assembler: PieceAssembler,
-    storage: Arc<Storage>,
+    storage: Arc<TorrentFiles>,
     events: Sender<Event>,
     /// One task per piece being hashed and written
     tasks: TaskTracker,
@@ -30,7 +30,11 @@ pub struct PieceWriter {
 }
 
 impl PieceWriter {
-    pub fn new(context: Arc<TorrentContext>, storage: Arc<Storage>, events: Sender<Event>) -> Self {
+    pub fn new(
+        context: Arc<TorrentContext>,
+        storage: Arc<TorrentFiles>,
+        events: Sender<Event>,
+    ) -> Self {
         let max_concurrent = context.config.max_concurrent_piece_writes;
         Self {
             assembler: PieceAssembler::new(context),
@@ -74,7 +78,7 @@ impl PieceWriter {
     }
 }
 
-fn verify_and_write(piece: AssembledPiece, storage: &Storage) -> Event {
+fn verify_and_write(piece: AssembledPiece, storage: &TorrentFiles) -> Event {
     if !piece.verify() {
         warn!("piece {} sha1 mismatch", piece.index);
         return Event::PieceVerificationFailed(piece.index);
@@ -107,9 +111,9 @@ mod tests {
     }
 
     impl TempStorage {
-        fn new(name: &str, info: &Info) -> (Self, Arc<Storage>) {
+        fn new(name: &str, info: &Info) -> (Self, Arc<TorrentFiles>) {
             let dir = TempDir::new(name);
-            let storage = Arc::new(Storage::create(info, dir.path()).unwrap());
+            let storage = Arc::new(TorrentFiles::create(info, dir.path()).unwrap());
             (Self { dir }, storage)
         }
 
@@ -248,7 +252,7 @@ mod tests {
         let block_size = context.config.block_size.bytes() as usize;
         let source = std::fs::read(SOURCE).unwrap();
         // Writing fails, because the files are only open for reading
-        let storage = Arc::new(Storage::open(info, Path::new("assets")).unwrap());
+        let storage = Arc::new(TorrentFiles::open(info, Path::new("assets")).unwrap());
         let (events_tx, mut events_rx) = mpsc::channel(8);
         let mut writer = PieceWriter::new(Arc::clone(&context), storage, events_tx);
 

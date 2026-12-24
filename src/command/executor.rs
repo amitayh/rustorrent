@@ -15,7 +15,7 @@ use crate::peer::sessions::PeerSessions;
 use crate::peer::transport::PeerConnector;
 use crate::storage::FileReader;
 use crate::storage::PieceWriter;
-use crate::storage::Storage;
+use crate::storage::TorrentFiles;
 
 /// Executes commands for managing peer connections, file I/O, and tracker communication
 /// in a BitTorrent download.
@@ -41,7 +41,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
         events: Sender<Event>,
         notifications: Sender<Notification>,
         connector: C,
-        storage: Arc<Storage>,
+        storage: Arc<TorrentFiles>,
         cancellation_token: CancellationToken,
     ) -> Self {
         let reader = FileReader::new(Arc::clone(&storage), context.metainfo.info.piece_length);

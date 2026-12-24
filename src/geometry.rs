@@ -264,7 +264,7 @@ impl Geometry {
     }
 
     /// Where `piece` starts in the whole torrent. Always less than `total_size`.
-    fn piece_position(&self, piece: PieceIndex) -> u64 {
+    pub fn piece_position(&self, piece: PieceIndex) -> u64 {
         u64::from(piece.0) * u64::from(self.piece_length.get())
     }
 

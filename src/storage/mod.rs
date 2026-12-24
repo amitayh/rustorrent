@@ -1,9 +1,13 @@
 mod assembler;
-mod files;
+#[allow(dead_code)]
+mod piece_store;
 mod reader;
+mod torrent_files;
 mod writer;
 
 pub use assembler::*;
-pub use files::*;
+#[allow(unused_imports)]
+pub use piece_store::*;
 pub use reader::*;
+pub use torrent_files::*;
 pub use writer::*;

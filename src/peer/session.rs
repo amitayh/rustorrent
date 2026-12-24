@@ -419,14 +419,14 @@ mod tests {
     use crate::client::tests::create_context;
     use crate::message::BlockData;
     use crate::peer::transport::TcpConnector;
-    use crate::storage::Storage;
+    use crate::storage::TorrentFiles;
 
     const ADDR: &str = "127.0.0.1:6881";
 
     /// Reads the test torrent's file, which is in the assets folder
     fn test_reader(context: &TorrentContext) -> FileReader {
         let info = &context.metainfo.info;
-        let storage = Storage::open(info, Path::new("assets")).unwrap();
+        let storage = TorrentFiles::open(info, Path::new("assets")).unwrap();
         FileReader::new(Arc::new(storage), info.piece_length)
     }
 

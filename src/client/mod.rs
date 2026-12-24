@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::command::CommandExecutor;
 use crate::event::{Event, EventHandler};
 use crate::peer::transport::{PeerConnector, PeerListener};
-use crate::storage::Storage;
+use crate::storage::TorrentFiles;
 
 pub struct Client {
     pub notifications: Receiver<Notification>,
@@ -51,9 +51,9 @@ impl Client {
         let folder = &context.config.download_path;
         let info = &context.metainfo.info;
         let storage = if seeding {
-            Storage::open(info, folder)
+            TorrentFiles::open(info, folder)
         } else {
-            Storage::create(info, folder)
+            TorrentFiles::create(info, folder)
         }
         .with_context(|| format!("failed to open storage in {}", folder.display()))?;
         let storage = Arc::new(storage);
@@ -88,7 +88,7 @@ async fn run<L, C>(
     listener: L,
     connector: C,
     context: Arc<TorrentContext>,
-    storage: Arc<Storage>,
+    storage: Arc<TorrentFiles>,
     has_pieces: BitSet,
     notifications: Sender<Notification>,
     cancellation_token: CancellationToken,

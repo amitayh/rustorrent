@@ -1,17 +1,17 @@
 use std::sync::Arc;
 
 use crate::message::{BlockData, WireRange};
-use crate::storage::Storage;
+use crate::storage::TorrentFiles;
 
 /// Reads blocks from the torrent's storage to upload them to peers.
 #[derive(Clone)]
 pub struct FileReader {
-    storage: Arc<Storage>,
+    storage: Arc<TorrentFiles>,
     piece_size: usize,
 }
 
 impl FileReader {
-    pub fn new(storage: Arc<Storage>, piece_size: usize) -> Self {
+    pub fn new(storage: Arc<TorrentFiles>, piece_size: usize) -> Self {
         Self {
             storage,
             piece_size,
@@ -60,7 +60,7 @@ mod tests {
                 }],
             },
         };
-        let storage = Arc::new(Storage::open(&info, dir.path()).unwrap());
+        let storage = Arc::new(TorrentFiles::open(&info, dir.path()).unwrap());
         let reader = FileReader::new(storage, 16);
 
         let result = reader.read(WireRange::new(2, 4, 8)).await;

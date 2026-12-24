@@ -135,7 +135,7 @@ The client follows an **event-driven architecture** where all operations flow th
 #### 8. **Storage** (`src/storage/`)
 - **PieceWriter** (`storage/writer.rs`): Assembles blocks into pieces; each finished piece is verified and written to disk on its own blocking task, at most `max_concurrent_piece_writes` at once
 - **PieceAssembler** (`storage/assembler.rs`): Collects blocks into pieces; a finished `AssembledPiece` checks itself against its SHA-1
-- **Storage** (`storage/files.rs`): Keeps every file of the torrent open and splits reads and writes across file boundaries; used by `FileReader` and `PieceWriter`
+- **TorrentFiles** (`storage/torrent_files.rs`): Keeps every file of the torrent open and splits reads and writes across file boundaries; used by `FileReader` and `PieceWriter`
 - **FileReader** (`storage/reader.rs`): Reads blocks from disk to upload to peers; each peer session holds a copy
 - The torrent's files are pre-allocated (sparse) at start
 
