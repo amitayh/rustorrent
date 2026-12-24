@@ -27,7 +27,7 @@ pub struct AvailablePieces {
 #[derive(Debug, Default)]
 struct PeerPieces {
     pieces: BitSet,
-    len: u32,
+    len: usize,
 }
 
 impl PeerPieces {
