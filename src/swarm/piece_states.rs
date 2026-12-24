@@ -111,7 +111,8 @@ impl PieceStates {
             .active
             .entry(piece)
             .or_insert_with(|| ActivePiece::start(self.geometry.blocks(piece).count()))
-            .downloading_mut()?;
+            .downloading_mut()
+            .expect("a piece being stored is never chosen");
         let (block, _) = self
             .geometry
             .blocks(piece)
@@ -119,7 +120,8 @@ impl PieceStates {
             .find(|(_, state)| match state {
                 BlockState::Unrequested => true,
                 BlockState::Requested(_) | BlockState::Received(_) => false,
-            })?;
+            })
+            .expect("a chosen piece has an unrequested block");
         let requesters = Requesters {
             first: from,
             others: Vec::new(),
@@ -881,5 +883,9 @@ mod tests {
         assert_eq!(download.deliver(b, (2, 0)), Delivery::Unexpected);
         assert_eq!(download.deliver(a, LAST_PIECE), Delivery::Unexpected);
         assert_eq!(download.release(b), [(2, 2)]);
+        assert_eq!(
+            download.deliver(a, (2, 2)),
+            completed(&[c], &[(2, 0), (2, 1), (2, 2)])
+        );
     }
 }
