@@ -30,7 +30,7 @@ pub struct Stats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     /// Some piece is not completed
-    Downloading,
+    Leeching,
     Seeding,
 }
 
@@ -39,7 +39,7 @@ impl Stats {
         if self.completed_pieces == self.total_pieces {
             Phase::Seeding
         } else {
-            Phase::Downloading
+            Phase::Leeching
         }
     }
 

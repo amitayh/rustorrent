@@ -51,7 +51,7 @@ impl UiState {
         } else if self.stats.download_complete() {
             "Seeding"
         } else {
-            "Downloading"
+            "Leeching"
         }
     }
 }
@@ -144,11 +144,11 @@ mod tests {
         assert_eq!(
             table,
             "\
-┌───────────┬─────────┬────────────┬───────────┬───────────┬───────┬─────────────┐
-│ Name      ┆ Size    ┆ Progress   ┆ Down      ┆ Up        ┆ Peers ┆ Status      │
-╞═══════════╪═════════╪════════════╪═══════════╪═══════════╪═══════╪═════════════╡
-│ alice.txt ┆ 192 KiB ┆ 0/6 (0.0%) ┆ 0 bytes/s ┆ 0 bytes/s ┆     0 ┆ Downloading │
-└───────────┴─────────┴────────────┴───────────┴───────────┴───────┴─────────────┘"
+┌───────────┬─────────┬────────────┬───────────┬───────────┬───────┬──────────┐
+│ Name      ┆ Size    ┆ Progress   ┆ Down      ┆ Up        ┆ Peers ┆ Status   │
+╞═══════════╪═════════╪════════════╪═══════════╪═══════════╪═══════╪══════════╡
+│ alice.txt ┆ 192 KiB ┆ 0/6 (0.0%) ┆ 0 bytes/s ┆ 0 bytes/s ┆     0 ┆ Leeching │
+└───────────┴─────────┴────────────┴───────────┴───────────┴───────┴──────────┘"
         );
     }
 
@@ -157,7 +157,7 @@ mod tests {
         let mut state = state("alice.txt");
         state.update(stats(3));
         let table = render(&state, None);
-        assert!(table.contains("│ alice.txt ┆ 192 KiB ┆ 3/6 (50.0%) ┆ 2.00 KiB/s ┆ 512 bytes/s ┆     3 ┆ Downloading │"), "{table}");
+        assert!(table.contains("│ alice.txt ┆ 192 KiB ┆ 3/6 (50.0%) ┆ 2.00 KiB/s ┆ 512 bytes/s ┆     3 ┆ Leeching │"), "{table}");
     }
 
     #[test]
@@ -201,7 +201,7 @@ mod tests {
         state.update(stats(3));
         assert_eq!(
             render_line(&state),
-            "alice.txt | 3/6 (50.0%) | Down: 2.00 KiB/s | Up: 512 bytes/s | Peers: 3 | Downloading"
+            "alice.txt | 3/6 (50.0%) | Down: 2.00 KiB/s | Up: 512 bytes/s | Peers: 3 | Leeching"
         );
     }
 }

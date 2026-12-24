@@ -338,7 +338,7 @@ impl Swarm {
         let mut interested = Vec::new();
         for (id, peer) in &self.peers {
             let meter = match phase {
-                Phase::Downloading => &peer.download,
+                Phase::Leeching => &peer.download,
                 // Nobody gives us anything now, so serve those that take the most
                 Phase::Seeding => &peer.upload,
             };

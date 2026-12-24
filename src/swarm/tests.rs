@@ -1019,7 +1019,7 @@ fn stats_start_with_the_pieces_we_had() {
             upload_rate: TransferRate::from_bps(0.0),
         }
     );
-    assert_eq!(stats.phase(), Phase::Downloading);
+    assert_eq!(stats.phase(), Phase::Leeching);
     assert_eq!(stats.completed_percentage(), 25.0);
 }
 
@@ -1032,7 +1032,7 @@ fn nothing_is_left_once_the_last_piece_is_stored() {
     client.deliver(a, (3, 0));
     let stats = client.swarm.stats();
     assert_eq!((stats.completed_pieces, stats.left), (3, 10));
-    assert_eq!(stats.phase(), Phase::Downloading);
+    assert_eq!(stats.phase(), Phase::Leeching);
 
     client.stored(3);
     let stats = client.swarm.stats();

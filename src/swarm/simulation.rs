@@ -156,7 +156,7 @@ impl Simulation {
                 self.step();
             }
         }
-        while self.swarm.stats().phase() == Phase::Downloading {
+        while self.swarm.stats().phase() == Phase::Leeching {
             assert!(self.elapsed() < TIME_LIMIT, "the download never finishes");
             self.step();
         }
