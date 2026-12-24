@@ -28,15 +28,17 @@ pub struct Stats {
     pub upload_rate: TransferRate,
 }
 
+/// Whether there is anything left to download. We upload in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     /// Some piece is not completed
     Leeching,
+    /// We have every piece
     Seeding,
 }
 
 impl Phase {
-    pub fn new(completed_pieces: usize, total_pieces: usize) -> Self {
+    pub(crate) fn new(completed_pieces: usize, total_pieces: usize) -> Self {
         if completed_pieces == total_pieces {
             Self::Seeding
         } else {
@@ -47,7 +49,7 @@ impl Phase {
 
 impl Stats {
     /// How things are when we have the pieces in `have`, and no peers yet.
-    pub fn new(geometry: &Geometry, have: &PieceSet) -> Self {
+    pub(crate) fn new(geometry: &Geometry, have: &PieceSet) -> Self {
         let left = geometry
             .pieces()
             .filter(|piece| !have.contains(*piece))

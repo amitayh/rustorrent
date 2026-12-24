@@ -160,40 +160,13 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::client::tests::{TempDir, test_metainfo};
+    use crate::fixtures::{ALICE, TempDir, alice, test_metainfo, three_files};
     use crate::geometry::BLOCK_SIZE;
     use crate::message::WireRange;
-    use crate::metainfo::{FileEntry, FileLayout};
+    use crate::metainfo::FileLayout;
 
-    const NAME: &str = "alice_in_wonderland.txt";
     const PIECE_LENGTH: usize = 32 * 1024;
     const ALL_PIECES: [usize; 6] = [0, 1, 2, 3, 4, 5];
-
-    /// The whole Alice text: 170,597 bytes in 6 pieces
-    fn alice() -> Vec<u8> {
-        std::fs::read(Path::new("assets").join(NAME)).unwrap()
-    }
-
-    /// The Alice text as files of 40,000, 100,000 and 30,597 bytes, so pieces
-    /// 1 and 4 cross from one file to the next
-    fn three_files() -> Info {
-        let entry = |path: &str, size| FileEntry {
-            path: path.into(),
-            size,
-            md5sum: None,
-        };
-        Info {
-            file_layout: FileLayout::MultiFile {
-                directory_name: "alice".into(),
-                files: vec![
-                    entry("part1.txt", 40_000),
-                    entry("chapters/part2.txt", 100_000),
-                    entry("part3.txt", 30_597),
-                ],
-            },
-            ..test_metainfo().info
-        }
-    }
 
     /// One file, with a piece length of our choice
     fn one_file(data: &[u8], piece_length: usize) -> Info {
@@ -205,7 +178,7 @@ mod tests {
                 .map(|piece| Sha1(sha1::Sha1::digest(piece).into()))
                 .collect(),
             file_layout: FileLayout::SingleFile {
-                name: NAME.into(),
+                name: ALICE.into(),
                 size: data.len(),
                 md5sum: None,
             },
@@ -250,7 +223,7 @@ mod tests {
     /// A folder with one file, holding `contents`
     fn folder_with(name: &str, contents: &[u8]) -> (TempDir, PathBuf) {
         let folder = TempDir::new(name);
-        let path = folder.path().join(NAME);
+        let path = folder.path().join(ALICE);
         std::fs::write(&path, contents).unwrap();
         (folder, path)
     }
@@ -260,7 +233,7 @@ mod tests {
         let folder = TempDir::new("store-new");
         let have = open(&test_metainfo().info, folder.path()).have;
         assert_eq!(have, [0; 0]);
-        let contents = std::fs::read(folder.path().join(NAME)).unwrap();
+        let contents = std::fs::read(folder.path().join(ALICE)).unwrap();
         assert_eq!(contents, vec![0; 170_597]);
     }
 
@@ -301,7 +274,7 @@ mod tests {
     #[test]
     fn an_interrupted_download_keeps_the_pieces_it_has() {
         let folder = TempDir::new("store-interrupted");
-        for info in [test_metainfo().info, three_files()] {
+        for info in [test_metainfo().info, three_files().info] {
             let first = open(&info, folder.path());
             for index in [1, 5] {
                 assert_eq!(first.store(index, &alice()).unwrap(), Verdict::Stored);
@@ -339,7 +312,7 @@ mod tests {
     #[test]
     fn a_missing_file_costs_only_the_pieces_in_it() {
         let folder = TempDir::new("store-missing");
-        let info = three_files();
+        let info = three_files().info;
         let first = open(&info, folder.path());
         for index in ALL_PIECES {
             first.store(index, &alice()).unwrap();
@@ -352,7 +325,7 @@ mod tests {
     #[test]
     fn stores_and_reads_across_files() {
         let folder = TempDir::new("store-files");
-        let pieces = open(&three_files(), folder.path());
+        let pieces = open(&three_files().info, folder.path());
         let source = alice();
         for index in ALL_PIECES.into_iter().rev() {
             assert_eq!(pieces.store(index, &source).unwrap(), Verdict::Stored);
@@ -405,7 +378,7 @@ mod tests {
         for index in [2, 0, 1] {
             assert_eq!(pieces.store(index, &source).unwrap(), Verdict::Stored);
         }
-        assert!(std::fs::read(folder.path().join(NAME)).unwrap() == source);
+        assert!(std::fs::read(folder.path().join(ALICE)).unwrap() == source);
         assert_eq!(open(&info, folder.path()).have, [0, 1, 2]);
     }
 
@@ -425,7 +398,7 @@ mod tests {
     #[test]
     fn stores_and_reads_at_the_same_time() {
         let folder = TempDir::new("store-parallel");
-        let pieces = open(&three_files(), folder.path());
+        let pieces = open(&three_files().info, folder.path());
         let source = alice();
         pieces.store(0, &source).unwrap();
         std::thread::scope(|scope| {
@@ -439,7 +412,7 @@ mod tests {
                 assert_eq!(pieces.read(0, 100, 16_384).unwrap(), source[100..16_484]);
             }
         });
-        assert_eq!(open(&three_files(), folder.path()).have, ALL_PIECES);
+        assert_eq!(open(&three_files().info, folder.path()).have, ALL_PIECES);
     }
 
     #[test]

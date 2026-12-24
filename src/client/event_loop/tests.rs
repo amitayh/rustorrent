@@ -1,8 +1,5 @@
-use std::fs::Permissions;
 use std::io::{self, Cursor};
 use std::num::NonZeroUsize;
-use std::ops::Range;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -12,17 +9,20 @@ use std::task::{Context, Poll};
 use bit_set::BitSet;
 use futures::SinkExt;
 use futures::future::BoxFuture;
+use log::Level;
 use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf, duplex, join, sink};
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 
 use super::*;
-use crate::client::tests::{TempDir, test_metainfo};
 use crate::core::{AsyncEncoder, PeerId, Sha1};
+use crate::fixtures::{
+    ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, test_metainfo as one_file, three_files,
+    with_one_blocking_thread,
+};
 use crate::message::{Message, MessageCodec, WireRange};
-use crate::metainfo::{FileEntry, FileLayout};
+use crate::metainfo::FileLayout;
 use crate::swarm::settings::SwarmSettings;
 use crate::transport::Tcp;
 
@@ -38,54 +38,18 @@ const SECOND: Duration = Duration::from_secs(1);
 const NEVER: Duration = Duration::from_secs(60 * 60);
 
 /// The Alice torrent: 6 pieces of 2 blocks, but the last one has a single block
-const ALICE: &str = "alice_in_wonderland.txt";
 const ALICE_SIZE: usize = 170_597;
 const PIECE_LENGTH: usize = 32 * 1024;
 const TOTAL_BLOCKS: usize = 11;
 
-/// The Alice text as three files, so that pieces 1 and 4 are in two of them
-const PARTS: [(&str, Range<usize>); 3] = [
-    ("part1.txt", 0..40_000),
-    ("chapters/part2.txt", 40_000..140_000),
-    ("part3.txt", 140_000..ALICE_SIZE),
-];
-
-fn alice() -> Vec<u8> {
-    std::fs::read(Path::new("assets").join(ALICE)).unwrap()
-}
-
-fn one_file() -> Metainfo {
-    test_metainfo()
-}
-
-fn three_files() -> Metainfo {
-    let mut metainfo = test_metainfo();
-    metainfo.info.file_layout = FileLayout::MultiFile {
-        directory_name: "alice".into(),
-        files: PARTS
-            .iter()
-            .map(|(path, range)| FileEntry {
-                path: path.into(),
-                size: range.len(),
-                md5sum: None,
-            })
-            .collect(),
-    };
-    metainfo
-}
-
-/// An empty folder, with a name of its own
+/// An empty folder
 fn folder() -> TempDir {
-    static FOLDERS: AtomicUsize = AtomicUsize::new(0);
-    let number = FOLDERS.fetch_add(1, Ordering::Relaxed);
-    TempDir::new(&format!("event-loop-{number}"))
+    TempDir::new("event-loop")
 }
 
 /// A folder with the whole text in one file
 fn folder_with_alice() -> TempDir {
-    let folder = folder();
-    std::fs::write(folder.path().join(ALICE), alice()).unwrap();
-    folder
+    TempDir::with_alice("event-loop")
 }
 
 /// Ticks and unchokes often
@@ -128,8 +92,8 @@ async fn soon<R>(what: impl Future<Output = R>) -> R {
     timeout(PATIENCE, what).await.expect("it takes too long")
 }
 
-/// A client that runs in a task
-struct Client<T> {
+/// The event loop of a client, in a task
+struct RunningLoop<T> {
     transport: Arc<T>,
     found: mpsc::Sender<SocketAddr>,
     stats: watch::Receiver<Stats>,
@@ -137,7 +101,7 @@ struct Client<T> {
     running: JoinHandle<Result<()>>,
 }
 
-impl<T: Transport> Client<T> {
+impl<T: Transport> RunningLoop<T> {
     fn start(torrent: OpenTorrent, transport: T) -> Self {
         let transport = Arc::new(transport);
         let (found, found_rx) = mpsc::channel(8);
@@ -326,15 +290,19 @@ impl Peer {
 }
 
 /// A client on loopback, and the address to dial it at
-async fn tcp_client(metainfo: &Metainfo, folder: &TempDir) -> (Client<Tcp>, SocketAddr) {
+async fn tcp_client(metainfo: &Metainfo, folder: &TempDir) -> (RunningLoop<Tcp>, SocketAddr) {
     let transport = Tcp::bind(0).await.unwrap();
-    let addr = SocketAddr::from(([127, 0, 0, 1], transport.port().unwrap()));
-    let client = Client::start(open(metainfo, config(folder)), transport);
+    let addr = SocketAddr::from((LOOPBACK, transport.port().unwrap()));
+    let client = RunningLoop::start(open(metainfo, config(folder)), transport);
     (client, addr)
 }
 
 /// `leecher` finds `seeder` at `addr`, and gets everything from it.
-async fn download<T: Transport>(seeder: Client<T>, addr: SocketAddr, mut leecher: Client<T>) {
+async fn download<T: Transport>(
+    seeder: RunningLoop<T>,
+    addr: SocketAddr,
+    mut leecher: RunningLoop<T>,
+) {
     leecher.find(addr).await;
     leecher.completes().await;
 
@@ -379,8 +347,8 @@ async fn downloads_one_file_over_another_transport() {
     let network = Network::default();
     let (seeder, leecher) = (network.join(1), network.join(2));
     let addr = seeder.addr;
-    let seeder = Client::start(open(&one_file(), config(&seeder_folder)), seeder);
-    let leecher = Client::start(open(&one_file(), config(&leecher_folder)), leecher);
+    let seeder = RunningLoop::start(open(&one_file(), config(&seeder_folder)), seeder);
+    let leecher = RunningLoop::start(open(&one_file(), config(&leecher_folder)), leecher);
     download(seeder, addr, leecher).await;
     assert_same_md5(&leecher_folder.path().join(ALICE), &alice());
 }
@@ -391,8 +359,8 @@ async fn downloads_from_a_peer_that_dials_us() {
     let network = Network::default();
     let (seeder, leecher) = (network.join(1), network.join(2));
     let leecher_addr = leecher.addr;
-    let seeder = Client::start(open(&one_file(), config(&seeder_folder)), seeder);
-    let mut leecher = Client::start(open(&one_file(), config(&leecher_folder)), leecher);
+    let seeder = RunningLoop::start(open(&one_file(), config(&seeder_folder)), seeder);
+    let mut leecher = RunningLoop::start(open(&one_file(), config(&leecher_folder)), leecher);
 
     // This one says nothing, and that holds nobody up
     let silent = network.join(3);
@@ -415,7 +383,7 @@ async fn the_first_stats_are_what_is_on_disk() {
     assert_eq!(first.completed_pieces, 3);
     assert_eq!(first.left, (ALICE_SIZE - 3 * PIECE_LENGTH) as u64);
 
-    let mut client = Client::start(torrent, Network::default().join(1));
+    let mut client = RunningLoop::start(torrent, Network::default().join(1));
     soon(client.stats.changed()).await.unwrap();
     assert_eq!(*client.stats.borrow(), first);
     client.stop().await;
@@ -427,7 +395,7 @@ async fn a_finished_download_seeds_without_peers() {
     let torrent = open(&one_file(), config(&folder));
     assert_eq!(torrent.stats().phase(), Phase::Seeding);
 
-    let mut client = Client::start(torrent, Network::default().join(1));
+    let mut client = RunningLoop::start(torrent, Network::default().join(1));
     soon(client.stats.changed()).await.unwrap();
     let stats = client.stats.borrow().clone();
     assert_eq!(stats.phase(), Phase::Seeding);
@@ -441,7 +409,7 @@ async fn seeding_is_published_without_a_tick() {
     let network = Network::default();
     let node = network.join(1);
     let config = config(&folder).with_tick_interval(NEVER);
-    let mut client = Client::start(open(&one_file(), config), network.join(2));
+    let mut client = RunningLoop::start(open(&one_file(), config), network.join(2));
 
     client.find(node.addr).await;
     let mut peer = Peer::accept(&node).await;
@@ -457,7 +425,7 @@ async fn the_last_blocks_of_a_peer_that_hangs_up_count() {
     let folder = folder();
     let network = Network::default();
     let node = network.join(1);
-    let mut client = Client::start(open(&one_file(), config(&folder)), network.join(2));
+    let mut client = RunningLoop::start(open(&one_file(), config(&folder)), network.join(2));
 
     client.find(node.addr).await;
     let mut peer = Peer::accept(&node).await;
@@ -475,7 +443,7 @@ async fn a_corrupt_piece_is_downloaded_again() {
     let folder = folder();
     let network = Network::default();
     let node = network.join(1);
-    let mut client = Client::start(open(&one_file(), config(&folder)), network.join(2));
+    let mut client = RunningLoop::start(open(&one_file(), config(&folder)), network.join(2));
 
     client.find(node.addr).await;
     let mut peer = Peer::accept(&node).await;
@@ -506,7 +474,7 @@ async fn a_peer_that_dials_us_has_to_shake_hands_in_time() {
     let addr = node.addr;
     let config = config(&folder);
     let limit = config.connect_timeout;
-    let client = Client::start(open(&one_file(), config), node);
+    let client = RunningLoop::start(open(&one_file(), config), node);
 
     let mut silent = network.join(2).dial(addr).await.unwrap();
     let dialed = Instant::now();
@@ -554,7 +522,7 @@ where
     let folder = folder();
     let (dialed, mut dials) = mpsc::unbounded_channel();
     let config = config(&folder).with_tick_interval(SECOND);
-    let client = Client::start(open(&one_file(), config), Dialer { connect, dialed });
+    let client = RunningLoop::start(open(&one_file(), config), Dialer { connect, dialed });
     let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
 
     for _ in 0..3 {
@@ -672,7 +640,7 @@ async fn accepts_after(fail: fn() -> io::Error) {
         failures_left: AtomicUsize::new(3),
         calls: Arc::clone(&calls),
     };
-    let client = Client::start(open(&one_file(), config(&folder)), transport);
+    let client = RunningLoop::start(open(&one_file(), config(&folder)), transport);
 
     let mut peer = Peer::dial(&network.join(2), addr).await;
 
@@ -787,7 +755,7 @@ async fn ticks_go_on_while_events_never_stop() {
     let network = Network::default();
     let node = network.join(1);
     let addr = node.addr;
-    let mut client = Client::start(open(&metainfo, config(&folder)), node);
+    let mut client = RunningLoop::start(open(&metainfo, config(&folder)), node);
 
     let mut flood = JoinSet::new();
     for number in 2..6 {
@@ -806,36 +774,13 @@ async fn ticks_go_on_while_events_never_stop() {
     client.stop().await;
 }
 
-/// Occupies the only thread for blocking work, as a slow disk would.
-struct SlowDisk {
-    /// Dropping this gives the thread back
-    _busy: std::sync::mpsc::Sender<()>,
-}
-
 impl SlowDisk {
-    /// Returns when all the work before this is done, and the thread is occupied.
-    async fn occupy() -> Self {
-        Self::queue().await.unwrap()
-    }
-
-    /// Goes behind the work that is waiting now.
-    fn queue() -> oneshot::Receiver<Self> {
-        let (started, has_started) = oneshot::channel();
-        spawn_blocking(move || {
-            let (busy, wait) = std::sync::mpsc::channel();
-            if started.send(Self { _busy: busy }).is_ok() {
-                let _ = wait.recv();
-            }
-        });
-        has_started
-    }
-
     /// A client that got every block from a peer, and that waits for this disk with
     /// all of its pieces. The peer stays connected.
-    async fn holds_up(&self, metainfo: &Metainfo, config: Config) -> (Client<Node>, Peer) {
+    async fn holds_up(&self, metainfo: &Metainfo, config: Config) -> (RunningLoop<Node>, Peer) {
         let network = Network::default();
         let node = network.join(1);
-        let mut client = Client::start(open(metainfo, config), network.join(2));
+        let mut client = RunningLoop::start(open(metainfo, config), network.join(2));
         client.find(node.addr).await;
         let mut peer = Peer::accept(&node).await;
         let requests = peer.offer_all().await;
@@ -846,16 +791,6 @@ impl SlowDisk {
         assert_eq!(client.stats.borrow().completed_pieces, 0);
         (client, peer)
     }
-}
-
-/// Runs a test with a single thread for blocking work.
-fn with_one_blocking_thread(test: impl Future<Output = ()>) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-        .block_on(test);
 }
 
 #[test]
@@ -898,47 +833,50 @@ fn only_so_many_pieces_are_stored_at_the_same_time() {
     });
 }
 
-/// A folder for the three files, where the first has other contents and is
-/// read-only. Pieces 0 and 1 can't be written.
-fn folder_with_read_only_part() -> TempDir {
-    let folder = folder();
+/// How an error starts for a piece that is in the read-only file
+fn cant_store(piece: usize, folder: &TempDir) -> String {
     let part1 = folder.path().join("alice/part1.txt");
-    std::fs::create_dir_all(part1.parent().unwrap()).unwrap();
-    std::fs::write(&part1, vec![b'x'; 40_000]).unwrap();
-    std::fs::set_permissions(&part1, Permissions::from_mode(0o444)).unwrap();
-    folder
+    format!("failed to store piece {piece}: {}", part1.display())
 }
 
-/// The client ends because of the read-only file, but the pieces that are not in it
-/// are written.
-async fn ends_with_the_failed_write(client: Client<Node>, folder: &TempDir) {
-    let (result, stats) = client.ends().await;
+/// The client ended because it can't write piece 0.
+fn assert_failed(result: Result<()>, folder: &TempDir) {
     let err = format!("{:#}", result.unwrap_err());
-    let part1 = folder.path().join("alice/part1.txt");
-    assert!(err.contains("failed to store piece 0"), "{err}");
-    assert!(err.contains(part1.to_str().unwrap()), "{err}");
-    assert_eq!(stats.completed_pieces, 4);
-    let part3 = folder.path().join("alice/part3.txt");
-    assert_same_md5(&part3, &alice()[140_000..]);
+    assert!(err.starts_with(&cant_store(0, folder)), "{err}");
 }
 
 #[test]
 fn a_piece_that_cant_be_written_ends_the_client() {
     with_one_blocking_thread(async {
-        let folder = folder_with_read_only_part();
+        let log = Log::start();
+        let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
         let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
-        let (client, _peer) = disk.holds_up(&three_files(), config).await;
+        let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
+        // The disk gets to one piece, and then it hangs
+        let hanging = SlowDisk::queue();
         drop(disk);
-        ends_with_the_failed_write(client, &folder).await;
+        let (result, stats) = client.ends().await;
+
+        assert_failed(result, &folder);
+        assert_eq!(log.levels_of(&cant_store(0, &folder)), [Level::Error]);
+        assert_eq!(stats.completed_pieces, 0);
+        peer.is_left().await;
+
+        // The pieces that waited are not written later either
+        drop(hanging);
+        sleep(5 * TICK).await;
+        let part3 = std::fs::read(folder.path().join("alice/part3.txt")).unwrap();
+        assert!(part3.iter().all(|byte| *byte == 0), "a piece was written");
     });
 }
 
 #[test]
 fn a_write_that_fails_after_the_stop_is_returned() {
     with_one_blocking_thread(async {
-        let folder = folder_with_read_only_part();
+        let log = Log::start();
+        let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
         let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
@@ -947,7 +885,17 @@ fn a_write_that_fails_after_the_stop_is_returned() {
         // So the client has noticed
         peer.is_left().await;
         drop(disk);
-        ends_with_the_failed_write(client, &folder).await;
+        let (result, stats) = client.ends().await;
+
+        assert_failed(result, &folder);
+        for piece in [0, 1] {
+            let levels = log.levels_of(&cant_store(piece, &folder));
+            assert_eq!(levels, [Level::Error], "piece {piece}");
+        }
+        // The pieces that are not in that file are written
+        assert_eq!(stats.completed_pieces, 4);
+        let part3 = folder.path().join("alice/part3.txt");
+        assert_same_md5(&part3, &alice()[140_000..]);
     });
 }
 
@@ -1059,13 +1007,13 @@ async fn stopping_doesnt_wait_for_busy_peers() {
 
 /// A client with a session and with two unfinished handshakes: one with a peer that
 /// it dialed, and one with a peer that dialed it. Also returns the peers' ends.
-async fn busy_client(folder: &TempDir) -> (Client<Node>, Peer, [DuplexStream; 2]) {
+async fn busy_client(folder: &TempDir) -> (RunningLoop<Node>, Peer, [DuplexStream; 2]) {
     let network = Network::default();
     let node = network.join(1);
     let addr = node.addr;
     let mut config = config(folder);
     config.connect_timeout = NEVER;
-    let mut client = Client::start(open(&one_file(), config), node);
+    let mut client = RunningLoop::start(open(&one_file(), config), node);
 
     let (other, silent) = (network.join(2), network.join(3));
     let dialed_us = silent.dial(addr).await.unwrap();

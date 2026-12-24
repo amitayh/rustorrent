@@ -2,7 +2,6 @@ mod uploads;
 
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -18,8 +17,8 @@ use tokio_util::codec::Framed;
 
 use super::handshake::{initiate, respond};
 use super::*;
-use crate::client::tests::{TempDir, test_metainfo};
 use crate::core::PeerId;
+use crate::fixtures::{ALICE, TempDir, alice, test_metainfo};
 use crate::geometry::tests::pieces_at;
 use crate::geometry::{BlockId, PieceIndex};
 use crate::message::{Handshake, MessageCodec, WireRange};
@@ -33,8 +32,6 @@ const FOREVER: Duration = Duration::from_secs(100 * 60);
 
 /// Room for everything a test sends
 const ROOMY: usize = 1024 * 1024;
-
-const ALICE: &str = "alice_in_wonderland.txt";
 
 /// A session for the Alice torrent: 6 pieces of 2 blocks, but the last one is
 /// a single block of 6757 bytes. All of it is on disk. The test plays both the
@@ -69,10 +66,7 @@ impl Session {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        static SESSIONS: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("session-{}", SESSIONS.fetch_add(1, Ordering::Relaxed));
-        let folder = TempDir::new(&name);
-        std::fs::write(folder.path().join(ALICE), alice()).unwrap();
+        let folder = TempDir::with_alice("session");
         let info = test_metainfo().info;
         let geometry = Arc::new(Geometry::new(&info).unwrap());
         let (store, _) = PieceStore::open(&info, Arc::clone(&geometry), folder.path()).unwrap();
@@ -150,10 +144,6 @@ impl Session {
         let end = end.expect("the session goes on").unwrap();
         (end, self.started.elapsed())
     }
-}
-
-fn alice() -> Vec<u8> {
-    std::fs::read(std::path::Path::new("assets").join(ALICE)).unwrap()
 }
 
 /// A block message with zeros

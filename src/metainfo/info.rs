@@ -28,16 +28,6 @@ impl Info {
         self.piece_hashes.len()
     }
 
-    pub fn piece_size(&self, piece: usize) -> usize {
-        let piece_start = self.piece_offset(piece);
-        let piece_end = (piece_start + self.piece_length).min(self.total_size());
-        piece_end - piece_start
-    }
-
-    pub fn piece_offset(&self, piece: usize) -> usize {
-        self.piece_length * piece
-    }
-
     /// The torrent's name: the file name, or the directory name for many files.
     pub fn name(&self) -> &str {
         match &self.file_layout {
@@ -115,7 +105,7 @@ mod tests {
 
     #[test]
     fn files_of_single_file_torrent() {
-        let info = crate::client::tests::test_metainfo().info;
+        let info = crate::fixtures::test_metainfo().info;
         assert_eq!(
             info.files(),
             vec![TorrentFile {

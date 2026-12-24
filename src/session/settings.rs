@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+/// The limits of the connection to one peer.
 #[derive(Debug, Clone)]
 pub struct SessionSettings {
     /// A session ends when the peer sends nothing for this long, or takes nothing

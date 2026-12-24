@@ -285,6 +285,22 @@ async fn at_most_250_upload_requests_wait() {
     session.assert_nothing_else_sent().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cancel_makes_room_for_another_upload_request() {
+    let ranges = small_ranges(257);
+    let mut session = stuck_uploading(&ranges[..5]).await;
+    // As many as can wait
+    session.peer_requests(&ranges[5..255]).await;
+    session.peer_sends(Message::Cancel(ranges[100])).await;
+    // There is room for the first of these
+    session.peer_requests(&ranges[255..]).await;
+    sleep(SECOND).await;
+
+    session.assert_blocks_sent(&ranges[..100]).await;
+    session.assert_blocks_sent(&ranges[101..256]).await;
+    session.assert_nothing_else_sent().await;
+}
+
 /// Also when it asks for all of it at once
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_asks_for_250_blocks_gets_them() {

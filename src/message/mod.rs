@@ -1,13 +1,13 @@
-mod block;
 mod codec;
 mod handshake;
+mod wire_range;
 
 use bit_set::BitSet;
 use tokio_util::bytes::Bytes;
 
-pub use block::*;
 pub use codec::*;
 pub use handshake::*;
+pub use wire_range::*;
 
 /// All of the remaining messages in the protocol take the form of <length prefix><message
 /// ID><payload>. The length prefix is a four byte big-endian value. The message ID is a single

@@ -18,13 +18,6 @@ impl Availability {
         }
     }
 
-    /// A peer has `pieces`.
-    pub fn add(&mut self, pieces: &PieceSet) {
-        for piece in pieces.iter() {
-            self.add_piece(piece);
-        }
-    }
-
     /// A peer has one more piece.
     pub fn add_piece(&mut self, piece: PieceIndex) {
         self.peers_with[usize::from(piece)] += 1;
@@ -61,9 +54,10 @@ mod tests {
         assert_eq!(counts(&availability, &geometry), [0, 0, 0, 0]);
 
         let mut first = pieces_at(&geometry, &[0, 1]);
-        availability.add(&first);
         let second = pieces_at(&geometry, &[1, 3]);
-        availability.add(&second);
+        for piece in first.iter().chain(second.iter()) {
+            availability.add_piece(piece);
+        }
         assert_eq!(counts(&availability, &geometry), [1, 2, 0, 1]);
 
         let piece = geometry.piece(3).unwrap();

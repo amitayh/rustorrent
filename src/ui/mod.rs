@@ -1,14 +1,14 @@
 //! The terminal UI: a progress table, redrawn in place.
 //!
 //! It knows only the library's public API: what the `.torrent` file says and
-//! the `TorrentStats` the client publishes.
+//! the `Stats` the client publishes.
 
 mod terminal;
 
 pub use terminal::Screen;
 
 use comfy_table::{CellAlignment, ContentArrangement, Table, presets};
-use rustorrent::{Metainfo, TorrentStats};
+use rustorrent::{Metainfo, Phase, Stats, TransferRate};
 use size::Size;
 
 /// Longer names are cut short, ending in an ellipsis.
@@ -17,13 +17,22 @@ const MAX_NAME_WIDTH: usize = 40;
 const HEADER: [&str; 7] = ["Name", "Size", "Progress", "Down", "Up", "Peers", "Status"];
 const PEERS_COLUMN: usize = 5;
 
-/// What the UI shows: the torrent, its latest stats, and whether it is stopping.
+/// What the UI shows: the torrent, its latest stats, and what the client is doing.
 #[derive(Debug, Clone)]
 pub struct UiState {
     name: String,
     total_size: usize,
-    stats: TorrentStats,
-    shutting_down: bool,
+    stats: Stats,
+    stage: Stage,
+}
+
+/// What the client is doing.
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    /// It is finding the pieces that are on disk already, and has no stats yet
+    Checking,
+    Running,
+    Stopping,
 }
 
 impl UiState {
@@ -32,26 +41,42 @@ impl UiState {
         Self {
             name: info.name().to_string(),
             total_size: info.total_size(),
-            stats: TorrentStats::new(info.total_pieces(), 0),
-            shutting_down: false,
+            stats: Stats {
+                total_pieces: info.total_pieces(),
+                completed_pieces: 0,
+                connected_peers: 0,
+                left: info.total_size() as u64,
+                downloaded: 0,
+                uploaded: 0,
+                download_rate: TransferRate::EMPTY,
+                upload_rate: TransferRate::EMPTY,
+            },
+            stage: Stage::Checking,
         }
     }
 
-    pub fn update(&mut self, stats: TorrentStats) {
+    /// The client has checked the files, and these are its latest stats.
+    pub fn update(&mut self, stats: Stats) {
         self.stats = stats;
+        self.stage = match self.stage {
+            Stage::Checking | Stage::Running => Stage::Running,
+            Stage::Stopping => Stage::Stopping,
+        };
     }
 
-    pub fn shut_down(&mut self) {
-        self.shutting_down = true;
+    /// The client is told to stop, or stopped by itself.
+    pub fn stop(&mut self) {
+        self.stage = Stage::Stopping;
     }
 
     fn status(&self) -> &'static str {
-        if self.shutting_down {
-            "Shutting down"
-        } else if self.stats.download_complete() {
-            "Seeding"
-        } else {
-            "Leeching"
+        match self.stage {
+            Stage::Checking => "Checking",
+            Stage::Running => match self.stats.phase() {
+                Phase::Leeching => "Leeching",
+                Phase::Seeding => "Seeding",
+            },
+            Stage::Stopping => "Shutting down",
         }
     }
 }
@@ -96,7 +121,7 @@ pub fn render_line(state: &UiState) -> String {
     )
 }
 
-fn progress(stats: &TorrentStats) -> String {
+fn progress(stats: &Stats) -> String {
     format!(
         "{}/{} ({:.1}%)",
         stats.completed_pieces,
@@ -116,30 +141,38 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rustorrent::TransferRate;
-
     use super::*;
 
+    /// Before the files are checked
     fn state(name: &str) -> UiState {
         UiState {
             name: name.to_string(),
             total_size: 6 * 32 * 1024,
-            stats: TorrentStats::new(6, 0),
-            shutting_down: false,
+            stats: Stats {
+                connected_peers: 0,
+                download_rate: TransferRate::EMPTY,
+                upload_rate: TransferRate::EMPTY,
+                ..stats(0)
+            },
+            stage: Stage::Checking,
         }
     }
 
-    fn stats(completed_pieces: usize) -> TorrentStats {
-        TorrentStats {
+    fn stats(completed_pieces: usize) -> Stats {
+        Stats {
+            total_pieces: 6,
+            completed_pieces,
             connected_peers: 3,
+            left: (6 - completed_pieces as u64) * 32 * 1024,
+            downloaded: 0,
+            uploaded: 0,
             download_rate: TransferRate::from_bps(2048.0),
             upload_rate: TransferRate::from_bps(512.0),
-            ..TorrentStats::new(6, completed_pieces)
         }
     }
 
     #[test]
-    fn before_the_first_stats() {
+    fn while_the_files_are_checked() {
         let table = render(&state("alice.txt"), None);
         assert_eq!(
             table,
@@ -147,7 +180,7 @@ mod tests {
 ┌───────────┬─────────┬────────────┬───────────┬───────────┬───────┬──────────┐
 │ Name      ┆ Size    ┆ Progress   ┆ Down      ┆ Up        ┆ Peers ┆ Status   │
 ╞═══════════╪═════════╪════════════╪═══════════╪═══════════╪═══════╪══════════╡
-│ alice.txt ┆ 192 KiB ┆ 0/6 (0.0%) ┆ 0 bytes/s ┆ 0 bytes/s ┆     0 ┆ Leeching │
+│ alice.txt ┆ 192 KiB ┆ 0/6 (0.0%) ┆ 0 bytes/s ┆ 0 bytes/s ┆     0 ┆ Checking │
 └───────────┴─────────┴────────────┴───────────┴───────────┴───────┴──────────┘"
         );
     }
@@ -171,7 +204,16 @@ mod tests {
     fn shutting_down_wins_over_seeding() {
         let mut state = state("alice.txt");
         state.update(stats(6));
-        state.shut_down();
+        state.stop();
+        assert!(render(&state, None).contains("┆ Shutting down "));
+        state.update(stats(6));
+        assert!(render(&state, None).contains("┆ Shutting down "));
+    }
+
+    #[test]
+    fn shutting_down_while_the_files_are_checked() {
+        let mut state = state("alice.txt");
+        state.stop();
         assert!(render(&state, None).contains("┆ Shutting down "));
     }
 

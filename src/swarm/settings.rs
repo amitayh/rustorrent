@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::geometry::Geometry;
 use crate::swarm::order::PieceOrder;
 
+/// What to ask of all the peers together, and whom to serve.
 #[derive(Debug, Clone)]
 pub struct SwarmSettings {
     /// The most blocks one peer is asked for at a time
@@ -47,7 +48,7 @@ impl Default for SwarmSettings {
 
 impl SwarmSettings {
     /// `max_storing_bytes` as a number of pieces.
-    pub fn max_storing(&self, geometry: &Geometry) -> NonZeroUsize {
+    pub(crate) fn max_storing(&self, geometry: &Geometry) -> NonZeroUsize {
         let first = geometry.piece(0).expect("a torrent has a piece");
         // The first piece has the full length, unless it is the only one
         let pieces = self.max_storing_bytes / geometry.piece_size(first);

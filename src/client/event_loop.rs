@@ -82,13 +82,18 @@ impl OpenTorrent {
 /// to disk, which is an error. `found` are addresses where a peer may be.
 ///
 /// Publishes the stats on every tick and when the phase changes. When this returns,
-/// the pieces that were complete are on disk, the last stats are published, and all
-/// the tasks it started have ended. Dropping it ends them too, but then the pieces
-/// that wait for the disk are lost.
+/// the last stats are published, and all the tasks it started have ended. Dropping it
+/// ends them too.
+///
+/// After `stop`, this first writes the pieces that are complete. If some can't be
+/// written, it still tries the others, and returns the first error. But when a write
+/// fails before `stop`, this returns the error at once, because the disk may take
+/// forever for the rest. The pieces that wait for it are lost then, and so they are
+/// after a drop. They are downloaded again the next time.
 ///
 /// Reading and writing files can't be stopped halfway. So after this has returned,
-/// a block for a peer may still be read. After a drop, pieces may still be written
-/// too, if that had started.
+/// a block for a peer may still be read. After an error or a drop, pieces may still be
+/// written too, if that had started.
 pub async fn run<T: Transport>(
     torrent: OpenTorrent,
     transport: Arc<T>,
@@ -97,8 +102,15 @@ pub async fn run<T: Transport>(
     stop: CancellationToken,
 ) -> Result<()> {
     let mut event_loop = EventLoop::start(torrent, transport, stats);
-    let served = event_loop.serve(found, stop).await;
-    event_loop.finish(served).await
+    let result = match event_loop.serve(found, stop).await {
+        Ok(()) => event_loop.finish().await,
+        Err(err) => {
+            event_loop.give_up().await;
+            Err(err)
+        }
+    };
+    event_loop.publish();
+    result
 }
 
 /// Dropping this aborts all the tasks in it.
@@ -208,9 +220,28 @@ impl<T: Transport> EventLoop<T> {
         }
     }
 
-    /// Ends everything, and waits for that. Returns the first error: the one in
-    /// `served`, or else that of the first piece that can't be written.
-    async fn finish(&mut self, served: Result<()>) -> Result<()> {
+    /// Ends everything after `stop`, and writes the pieces that are complete. Returns
+    /// the error of the first that can't be written.
+    async fn finish(&mut self) -> Result<()> {
+        self.hang_up().await;
+        // Only now, because the last events can complete a piece
+        let mut result = Ok(());
+        while let Some(stored) = self.stores.join_next().await {
+            result = result.and(self.stored(stored));
+        }
+        result
+    }
+
+    /// Ends everything after a write failed, without waiting for the disk.
+    async fn give_up(&mut self) {
+        self.stores.shutdown().await;
+        self.hang_up().await;
+        // The last events can have completed a piece
+        self.stores.shutdown().await;
+    }
+
+    /// Ends all connections, and handles the last events of the sessions.
+    async fn hang_up(&mut self) {
         self.accepting.shutdown().await;
         self.handshakes.shutdown().await;
         // The sessions end now, but may first need room in `events`
@@ -224,18 +255,6 @@ impl<T: Transport> EventLoop<T> {
         while let Ok(event) = self.events.try_recv() {
             self.handle(event);
         }
-        // Only now, because the last events can complete a piece
-        let mut result = served;
-        while let Some(stored) = self.stores.join_next().await {
-            if let Err(err) = self.stored(stored) {
-                match result {
-                    Ok(()) => result = Err(err),
-                    Err(_) => warn!("another error while stopping: {err:#}"),
-                }
-            }
-        }
-        self.publish();
-        result
     }
 
     fn tick(&mut self) {
@@ -277,6 +296,7 @@ impl<T: Transport> EventLoop<T> {
     }
 
     fn dial(&mut self, addr: SocketAddr) {
+        info!("connecting to {addr}...");
         let transport = Arc::clone(&self.transport);
         let ours = self.handshake.clone();
         let shaking_hands = attempt(self.connect_timeout, async move {
@@ -336,7 +356,8 @@ impl<T: Transport> EventLoop<T> {
         ));
     }
 
-    /// Verifies a piece and writes it to disk, when it is its turn.
+    /// Verifies a piece and writes it to disk, when it is its turn. An error is in the
+    /// log at once.
     fn store(&mut self, piece: PieceIndex, data: PieceData) {
         let store = Arc::clone(&self.session_context.store);
         let permits = Arc::clone(&self.store_permits);
@@ -348,7 +369,8 @@ impl<T: Transport> EventLoop<T> {
                 .await
                 // A panic is an error like any other
                 .unwrap_or_else(|err| Err(io::Error::other(err)))
-                .with_context(|| format!("failed to store piece {piece}"))?;
+                .with_context(|| format!("failed to store piece {piece}"))
+                .inspect_err(|err| error!("{err:#}"))?;
             Ok(match verdict {
                 Verdict::Stored => Event::PieceStored(piece),
                 Verdict::Corrupt => {
@@ -404,10 +426,14 @@ async fn attempt<P>(limit: Duration, connecting: impl Future<Output = Result<P>>
     catch_panic(limited).await?
 }
 
-/// Fails if `task` panics.
-async fn catch_panic<R>(task: impl Future<Output = R>) -> Result<R> {
+/// Fails if `task` panics, and says with what message.
+pub async fn catch_panic<R>(task: impl Future<Output = R>) -> Result<R> {
     let caught = AssertUnwindSafe(task).catch_unwind().await;
-    caught.map_err(|_| anyhow!("it panicked"))
+    caught.map_err(|panic| {
+        let literal = panic.downcast_ref::<&str>().copied();
+        let message = literal.or(panic.downcast_ref::<String>().map(String::as_str));
+        anyhow!("it panicked: {}", message.unwrap_or("(no message)"))
+    })
 }
 
 /// Runs a session, and always reports its end.
@@ -422,7 +448,7 @@ async fn run_session<S>(
 {
     let session = session::run(id, peer, to_peer, events.clone(), context);
     match catch_panic(session).await {
-        Ok(end) => info!("{id:?} ended: {end:?}"),
+        Ok(end) => info!("{id:?} ended: {end}"),
         Err(err) => error!("{id:?} ended: {err}"),
     }
     // Through the same channel as the peer's last blocks, so it can't overtake them.

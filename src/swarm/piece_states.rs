@@ -493,7 +493,9 @@ pub mod tests {
 
         /// A peer that has `pieces` connects
         fn announce(&mut self, pieces: &[usize]) {
-            self.rarity.add(&pieces_at(&self.geometry, pieces));
+            for piece in pieces {
+                self.rarity.add_piece(self.piece(*piece));
+            }
         }
     }
 

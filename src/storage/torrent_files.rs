@@ -66,7 +66,6 @@ impl StoredFile {
 }
 
 /// What [`TorrentFiles::open_or_create`] found in the folder.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Contents {
     /// Every file was created just now, so there is nothing in them
@@ -91,7 +90,6 @@ impl TorrentFiles {
     ///
     /// Never truncates: a file longer than the torrent says is an error. After
     /// an error, every file that was there before still has the same contents.
-    #[allow(dead_code)]
     pub fn open_or_create(info: &Info, folder: &Path) -> Result<(Self, Contents)> {
         // Check all the files that are there before changing anything
         let mut found = Vec::new();
@@ -166,78 +164,6 @@ impl TorrentFiles {
             stored.extend(extended)?;
         }
         Ok(())
-    }
-
-    /// Create (or truncate) every file of the torrent under `folder`, for downloading.
-    pub fn create(info: &Info, folder: &Path) -> Result<Self> {
-        let storage = Self::build(info, folder, |path, size| {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create directory for {}", path.display())
-                })?;
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(true)
-                .open(path)
-                .with_context(|| format!("failed to create {}", path.display()))?;
-            file.set_len(size)
-                .with_context(|| format!("failed to allocate {}", path.display()))?;
-            Ok(file)
-        })?;
-        storage.ensure_distinct()?;
-        Ok(storage)
-    }
-
-    /// Open the existing files of the torrent under `folder`, read-only, for seeding.
-    pub fn open(info: &Info, folder: &Path) -> Result<Self> {
-        let storage = Self::build(info, folder, |path, size| {
-            let file =
-                File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-            let metadata = file
-                .metadata()
-                .with_context(|| format!("failed to stat {}", path.display()))?;
-            if !metadata.is_file() {
-                return Err(anyhow!("{} is not a file", path.display()));
-            }
-            if metadata.len() != size {
-                return Err(anyhow!(
-                    "{} is {} bytes, expected {size}",
-                    path.display(),
-                    metadata.len()
-                ));
-            }
-            Ok(file)
-        })?;
-        storage.ensure_distinct()?;
-        Ok(storage)
-    }
-
-    fn build(
-        info: &Info,
-        folder: &Path,
-        mut open: impl FnMut(&Path, u64) -> Result<File>,
-    ) -> Result<Self> {
-        let mut files = Vec::new();
-        let mut start = 0;
-        for entry in info.files() {
-            let path = folder.join(&entry.path);
-            let size = entry.size as u64;
-            let file = open(&path, size)?;
-            files.push(StoredFile {
-                file,
-                path,
-                start,
-                size,
-            });
-            start += size;
-        }
-        Ok(Self {
-            files,
-            total_size: start,
-        })
     }
 
     /// Fail if two entries of the torrent resolve to the same file on disk.
@@ -411,8 +337,8 @@ fn stat(path: &Path, file: &File) -> Result<Metadata> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::tests::TempDir;
     use crate::core::Sha1;
+    use crate::fixtures::TempDir;
     use crate::metainfo::{FileEntry, FileLayout, Info};
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
@@ -714,19 +640,5 @@ mod tests {
         folder.assert_names(&message, &["a"]);
         assert_eq!(folder.contents("a"), b"abc");
         assert_eq!(folder.contents("b"), b"def");
-    }
-
-    #[test]
-    fn open_fails_naming_a_missing_file() {
-        let folder = Folder::with("files-open-missing", &[("a", b"1")]);
-        let err = TorrentFiles::open(&info_with(&[("a", 1), ("b", 1)]), folder.0.path());
-        folder.assert_names(&format!("{:#}", err.err().unwrap()), &["b"]);
-    }
-
-    #[test]
-    fn open_fails_on_size_mismatch() {
-        let folder = Folder::with("files-open-size", &[("a", b"1234")]);
-        let err = TorrentFiles::open(&info_with(&[("a", 5)]), folder.0.path());
-        folder.assert_names(&format!("{:#}", err.err().unwrap()), &["a"]);
     }
 }

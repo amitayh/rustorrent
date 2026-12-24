@@ -608,6 +608,23 @@ fn peer_that_leaves_in_end_game_makes_room_for_another_copy() {
     assert_eq!(client.deliver(c, (0, 0)), [client.store(0)]);
 }
 
+#[test]
+fn piece_that_is_corrupt_after_its_peers_left_goes_on_with_a_new_one() {
+    let mut client = Client::with_default_settings((1, 2));
+    let a = client.connect(&[0]);
+    // All of it, so this is end game
+    let both = |id, client: &Client| [client.request(id, (0, 0)), client.request(id, (0, 1))];
+    assert_eq!(client.unchoke(a), both(a, &client));
+    client.deliver(a, (0, 0));
+    assert_eq!(client.deliver(a, (0, 1)), [client.store(0)]);
+    client.disconnect(a);
+    assert_eq!(client.corrupt(0), []);
+
+    let b = client.connect(&[]);
+    assert_eq!(client.have(b, 0), [interested(b)]);
+    assert_eq!(client.unchoke(b), both(b, &client));
+}
+
 // Stalls
 
 #[test]
@@ -648,6 +665,24 @@ fn blocks_of_a_stalled_peer_go_to_another() {
     assert_eq!(client.deliver(a, (0, 0)), []);
     assert_eq!(client.deliver(b, (0, 0)), []);
     assert_eq!(client.deliver(b, (0, 1)), [client.store(0)]);
+}
+
+#[test]
+fn stalled_peer_that_leaves_takes_no_block_from_another() {
+    // Nobody has piece 1, so there is no end game
+    let mut client = Client::with_default_settings((2, 1));
+    let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
+    client.unchoke(a);
+    client.unchoke(b);
+    assert_eq!(
+        client.wait(30),
+        [client.cancel(a, (0, 0)), client.request(b, (0, 0))]
+    );
+
+    // It is still up to `b` alone
+    assert_eq!(client.disconnect(a), []);
+    assert_eq!(client.unchoke(c), []);
+    assert_eq!(client.deliver(b, (0, 0)), [client.store(0)]);
 }
 
 #[test]
@@ -1141,4 +1176,14 @@ fn late_events_of_an_ended_session_return_no_commands() {
     // Nor do they count. Otherwise piece 1 would be the rarest.
     let b = client.connect(&[0, 1]);
     assert_eq!(client.unchoke(b), [client.request(b, (0, 0))]);
+}
+
+#[test]
+fn late_interest_of_an_ended_session_gets_no_upload_slot() {
+    let mut client = Client::with_default_settings((1, 1));
+    let a = client.connect(&[]);
+    client.disconnect(a);
+    assert_eq!(client.interested(a), []);
+    // One choking round
+    assert_eq!(client.wait(10), []);
 }

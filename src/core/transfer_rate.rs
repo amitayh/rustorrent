@@ -3,7 +3,7 @@ use std::{cmp::Ordering, collections::VecDeque, fmt::Display, time::Duration};
 use size::Size;
 
 /// An amount of data transferred over a span of time.
-#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct TransferRate(pub Size, pub Duration);
 
 impl Display for TransferRate {

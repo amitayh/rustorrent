@@ -1,8 +1,8 @@
 use std::fmt::{Debug, Formatter};
 
-use anyhow::{Error, Result, anyhow};
 use rand::RngCore;
 
+/// What a client calls itself, to its peers and to the tracker.
 #[derive(PartialEq, Clone)]
 pub struct PeerId(pub [u8; 20]);
 
@@ -11,17 +11,6 @@ impl PeerId {
         let mut data = [0; 20];
         rand::rng().fill_bytes(&mut data);
         Self(data)
-    }
-}
-
-impl TryFrom<Vec<u8>> for PeerId {
-    type Error = Error;
-
-    fn try_from(value: Vec<u8>) -> Result<Self> {
-        let bytes = value
-            .try_into()
-            .map_err(|err| anyhow!("invalid peer id {:?}", err))?;
-        Ok(PeerId(bytes))
     }
 }
 
@@ -37,13 +26,6 @@ impl Debug for PeerId {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn has_exactly_20_bytes() {
-        assert_eq!(PeerId::try_from(vec![7; 20]).unwrap(), PeerId([7; 20]));
-        assert!(PeerId::try_from(vec![7; 19]).is_err());
-        assert!(PeerId::try_from(vec![7; 21]).is_err());
-    }
 
     #[test]
     fn prints_as_text_when_it_is_text_and_as_hex_otherwise() {

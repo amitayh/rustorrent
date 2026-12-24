@@ -18,7 +18,7 @@ pub enum PieceOrder {
 pub struct Rank(u32, PieceIndex);
 
 impl PieceOrder {
-    pub fn rank(self, piece: PieceIndex, peers_with_it: u32) -> Rank {
+    pub(crate) fn rank(self, piece: PieceIndex, peers_with_it: u32) -> Rank {
         match self {
             Self::RarestFirst => Rank(peers_with_it, piece),
             Self::InOrder => Rank(0, piece),

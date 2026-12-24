@@ -8,8 +8,8 @@ mod tests;
 mod uploads;
 mod writer;
 
-use std::io;
 use std::sync::Arc;
+use std::{fmt, io};
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -47,6 +47,25 @@ pub enum SessionEnd {
     Io(io::Error),
     /// The client stopped listening to the session, or dropped its end of `to_peer`
     ClientGone,
+}
+
+/// For the log
+impl fmt::Display for SessionEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PeerClosed => write!(f, "the peer closed the connection"),
+            Self::Idle => write!(f, "the peer was silent for too long"),
+            Self::NotReading => write!(f, "the peer doesn't read what we send"),
+            Self::Invalid(message) => {
+                write!(
+                    f,
+                    "the peer sent {message:?}, which can't be about the torrent"
+                )
+            }
+            Self::Io(err) => write!(f, "{err}"),
+            Self::ClientGone => write!(f, "we closed the connection"),
+        }
+    }
 }
 
 /// Exchanges messages with the peer until something ends the session.

@@ -9,6 +9,7 @@ use crate::core::PeerId;
 use crate::session::settings::SessionSettings;
 use crate::swarm::settings::SwarmSettings;
 
+/// How a client behaves. [`Self::new`] has defaults for everything but the folder.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The folder that the torrent's files are in, or will be
@@ -18,7 +19,7 @@ pub struct Config {
     /// What we call ourselves to peers and to the tracker
     pub peer_id: PeerId,
     /// How often the stats are published. The times in `swarm` are only as exact
-    /// as this. More than 0.
+    /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
     pub tick_interval: Duration,
     /// The time to connect to a peer and shake hands, both together
     pub connect_timeout: Duration,

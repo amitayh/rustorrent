@@ -1,0 +1,202 @@
+//! What the tests of several modules use: the Alice torrent, folders for its files, a
+//! disk that hangs, and the log.
+
+use std::fs::Permissions;
+use std::net::{IpAddr, Ipv6Addr};
+use std::ops::Range;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+
+use log::{Level, LevelFilter, Metadata, Record};
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
+
+use crate::core::{Md5, Sha1};
+use crate::metainfo::{FileEntry, FileLayout, Info, Metainfo};
+
+/// Where a test dials another client that listens on all addresses.
+///
+/// Not 127.0.0.1: macOS can give the same port to a server that listens only there,
+/// like the mock tracker of another test. The dial would end up at that one.
+pub const LOOPBACK: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+/// The file with the text of "Alice in Wonderland"
+pub const ALICE: &str = "alice_in_wonderland.txt";
+
+/// The text as three files, so that pieces 1 and 4 are in two of them
+pub const PARTS: [(&str, Range<usize>); 3] = [
+    ("part1.txt", 0..40_000),
+    ("chapters/part2.txt", 40_000..140_000),
+    ("part3.txt", 140_000..170_597),
+];
+
+/// The whole text: 170,597 bytes
+pub fn alice() -> Vec<u8> {
+    std::fs::read(Path::new("assets").join(ALICE)).unwrap()
+}
+
+/// The text as one file, in 6 pieces of 32 KiB. The last one is shorter.
+///
+/// The tracker is on this machine and doesn't answer, so no test can reach another
+/// machine by mistake.
+pub fn test_metainfo() -> Metainfo {
+    Metainfo {
+        announce: "http://127.0.0.1:1/announce".parse().unwrap(),
+        info: Info {
+            info_hash: Sha1::from_hex("e90cf5ec83e174d7dcb94821560dac201ae1f663").unwrap(),
+            piece_length: 1024 * 32,
+            piece_hashes: vec![
+                Sha1::from_hex("35d2d43083c603e8afdf9762a6bb29ad6e12d216").unwrap(),
+                Sha1::from_hex("e0abb4bae6a0bd01fa554138a83450371d552917").unwrap(),
+                Sha1::from_hex("6bf99993625de463dd7c2c584c7c590767762058").unwrap(),
+                Sha1::from_hex("0656e1ab2f59bf11f0c11fcbd3c0cab87326ab53").unwrap(),
+                Sha1::from_hex("5be107ddea900b7710f619beafe81a14164d3dee").unwrap(),
+                Sha1::from_hex("08a840f1713e297bf07c077fd76e5476ed9b9edd").unwrap(),
+            ],
+            file_layout: FileLayout::SingleFile {
+                name: ALICE.to_string(),
+                size: 170597,
+                md5sum: Some(Md5::from_hex("1399df3245f0d70f4b25d4ae748f008e").unwrap()),
+            },
+        },
+    }
+}
+
+/// The same pieces as in [`test_metainfo`], but the files are [`PARTS`].
+pub fn three_files() -> Metainfo {
+    let mut metainfo = test_metainfo();
+    metainfo.info.file_layout = FileLayout::MultiFile {
+        directory_name: "alice".into(),
+        files: PARTS
+            .iter()
+            .map(|(path, range)| FileEntry {
+                path: path.into(),
+                size: range.len(),
+                md5sum: None,
+            })
+            .collect(),
+    };
+    metainfo
+}
+
+/// An empty folder in the system's temp folder, removed on drop.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    /// `name` is part of the path. Several folders can have the same.
+    pub fn new(name: &str) -> Self {
+        static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+        let number = FOLDERS.fetch_add(1, Ordering::Relaxed);
+        let process = std::process::id();
+        let path = std::env::temp_dir().join(format!("rustorrent-{name}-{process}-{number}"));
+        // An earlier process can have had the same id
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    /// Has the whole text in one file.
+    pub fn with_alice(name: &str) -> Self {
+        let folder = Self::new(name);
+        std::fs::write(folder.path().join(ALICE), alice()).unwrap();
+        folder
+    }
+
+    /// For [`three_files`], where the first has other contents and is read-only.
+    /// Pieces 0 and 1 can't be written.
+    pub fn with_read_only_part(name: &str) -> Self {
+        let folder = Self::new(name);
+        let part1 = folder.path().join("alice/part1.txt");
+        std::fs::create_dir_all(part1.parent().unwrap()).unwrap();
+        std::fs::write(&part1, vec![b'x'; 40_000]).unwrap();
+        std::fs::set_permissions(&part1, Permissions::from_mode(0o444)).unwrap();
+        folder
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs a test with a single thread for blocking work.
+pub fn with_one_blocking_thread(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+/// Occupies the only thread for blocking work, as a disk that is slow or hangs would.
+pub struct SlowDisk {
+    /// Dropping this gives the thread back
+    _busy: mpsc::Sender<()>,
+}
+
+impl SlowDisk {
+    /// Returns when all the work before this is done, and the thread is occupied.
+    pub async fn occupy() -> Self {
+        Self::queue().await.unwrap()
+    }
+
+    /// Goes behind the work that is waiting now.
+    pub fn queue() -> oneshot::Receiver<Self> {
+        let (started, has_started) = oneshot::channel();
+        spawn_blocking(move || {
+            let (busy, wait) = mpsc::channel();
+            if started.send(Self { _busy: busy }).is_ok() {
+                let _ = wait.recv();
+            }
+        });
+        has_started
+    }
+}
+
+/// What all tests log together. A test looks for words that are only in its own lines,
+/// such as the path of its folder.
+pub struct Log {
+    lines: Mutex<Vec<(Level, String)>>,
+}
+
+static LOG: Log = Log {
+    lines: Mutex::new(Vec::new()),
+};
+
+impl Log {
+    /// From here on, every line is kept.
+    pub fn start() -> &'static Self {
+        // An error means that another test was first
+        let _ = log::set_logger(&LOG);
+        log::set_max_level(LevelFilter::Info);
+        &LOG
+    }
+
+    /// The level of each line that has `words` in it
+    pub fn levels_of(&self, words: &str) -> Vec<Level> {
+        let lines = self.lines.lock().unwrap();
+        let found = lines.iter().filter(|(_, line)| line.contains(words));
+        found.map(|(level, _)| *level).collect()
+    }
+}
+
+impl log::Log for Log {
+    fn enabled(&self, _: &Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &Record) {
+        let line = (record.level(), record.args().to_string());
+        self.lines.lock().unwrap().push(line);
+    }
+
+    fn flush(&self) {}
+}

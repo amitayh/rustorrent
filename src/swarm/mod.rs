@@ -19,6 +19,7 @@ use std::iter;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use log::warn;
 use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
@@ -368,6 +369,7 @@ impl Swarm {
             if waiting.is_none_or(|time| time < self.settings.stall_timeout) {
                 continue;
             }
+            warn!("{id:?} has stalled, taking back its requests");
             *pace = Pace::Probe { stalled: now };
             *in_flight = InFlight::Nothing;
             for block in self.states.release(*id) {
