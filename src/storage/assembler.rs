@@ -55,7 +55,7 @@ impl PieceAssembler {
             index,
             offset: info.piece_offset(index) as u64,
             data,
-            sha1: sha1.clone(),
+            expected_hash: sha1.clone(),
         })
     }
 }
@@ -68,14 +68,14 @@ pub struct AssembledPiece {
     pub offset: u64,
     pub data: Vec<u8>,
     /// Expected hash, from the metainfo
-    sha1: Sha1,
+    expected_hash: Sha1,
 }
 
 impl AssembledPiece {
     /// Whether the data matches the expected SHA-1. Hashes the whole piece, so
     /// call it off the async workers.
     pub fn verify(&self) -> bool {
-        Sha1(sha1::Sha1::digest(&self.data).into()) == self.sha1
+        Sha1(sha1::Sha1::digest(&self.data).into()) == self.expected_hash
     }
 }
 
