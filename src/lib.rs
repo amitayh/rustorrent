@@ -11,6 +11,8 @@ mod client;
 mod command;
 mod core;
 mod dht;
+#[allow(dead_code)]
+mod discovery;
 mod event;
 #[allow(dead_code)]
 mod geometry;

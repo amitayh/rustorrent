@@ -50,10 +50,7 @@ impl Value {
     pub fn try_remove_entry(&mut self, key: &str) -> Result<Option<Value>> {
         match self {
             Value::Dictionary(entries) => Ok(entries.remove(key)),
-            _ => Err(Error::new(TypeMismatch::new(
-                ValueType::Dictionary,
-                self.clone(),
-            ))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::Dictionary, self))),
         }
     }
 
@@ -86,7 +83,7 @@ impl TryFrom<Value> for Vec<u8> {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::String(bytes) => Ok(bytes),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::String, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
         }
     }
 }
@@ -97,7 +94,7 @@ impl TryFrom<Value> for String {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::String(bytes) => String::from_utf8(bytes).map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::String, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
         }
     }
 }
@@ -108,7 +105,7 @@ impl TryFrom<Value> for u16 {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::Integer(integer) => Self::try_from(integer).map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, &value))),
         }
     }
 }
@@ -119,7 +116,7 @@ impl TryFrom<Value> for usize {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::Integer(integer) => Self::try_from(integer).map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, &value))),
         }
     }
 }
@@ -132,7 +129,7 @@ impl TryFrom<Value> for Duration {
             Value::Integer(seconds) => u64::try_from(seconds)
                 .map(Duration::from_secs)
                 .map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, &value))),
         }
     }
 }
@@ -143,7 +140,7 @@ impl TryFrom<Value> for Vec<Value> {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::List(list) => Ok(list),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::List, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::List, &value))),
         }
     }
 }
@@ -160,7 +157,7 @@ impl TryFrom<Value> for Md5 {
                     Err(_) => Err(anyhow!("invalid md5")),
                 }
             }
-            _ => Err(Error::new(TypeMismatch::new(ValueType::String, value))),
+            _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
         }
     }
 }
@@ -187,12 +184,17 @@ impl From<&Value> for ValueType {
 #[derive(Debug)]
 pub struct TypeMismatch {
     pub expected: ValueType,
-    pub got: Value,
+    pub got: ValueType,
 }
 
 impl TypeMismatch {
-    pub fn new(expected: ValueType, got: Value) -> Self {
-        Self { expected, got }
+    /// Keeps only the type of `got`: the value may be huge, and errors are
+    /// logged.
+    pub fn new(expected: ValueType, got: &Value) -> Self {
+        Self {
+            expected,
+            got: ValueType::from(got),
+        }
     }
 }
 
@@ -207,3 +209,26 @@ impl Display for TypeMismatch {
 }
 
 impl std::error::Error for TypeMismatch {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type_mismatch_names_the_types_and_not_the_value() {
+        let big = Value::List(vec![Value::string("secret"); 1000]);
+
+        let as_text = String::try_from(big.clone()).unwrap_err();
+        let as_dictionary = big.clone().remove_entry("key").unwrap_err();
+
+        assert_eq!(
+            as_text.to_string(),
+            "type mismatch. expected String, got List"
+        );
+        assert_eq!(
+            as_dictionary.to_string(),
+            "type mismatch. expected Dictionary, got List"
+        );
+        assert!(format!("{as_text:?}").len() < 1000);
+    }
+}

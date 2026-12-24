@@ -1,5 +1,4 @@
 use std::{
-    fmt::{Debug, Formatter},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -107,26 +106,6 @@ impl From<[u8; 6]> for PeerInfo {
         PeerInfo {
             peer_id: None,
             address,
-        }
-    }
-}
-
-impl TryFrom<Vec<u8>> for PeerId {
-    type Error = Error;
-
-    fn try_from(value: Vec<u8>) -> Result<Self> {
-        let bytes = value
-            .try_into()
-            .map_err(|err| anyhow!("invalid peer id {:?}", err))?;
-        Ok(PeerId(bytes))
-    }
-}
-
-impl Debug for PeerId {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match String::from_utf8(self.0.to_vec()) {
-            Ok(string) => write!(f, "{:?}", string),
-            Err(_) => write!(f, "<peer id={}>", hex::encode(self.0)),
         }
     }
 }
