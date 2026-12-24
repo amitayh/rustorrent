@@ -83,8 +83,8 @@ mod tests {
             metainfo.announce.to_string(),
             "udp://tracker.opentrackr.org:1337/announce".to_string()
         );
-        assert_eq!(metainfo.info.piece_size, 1234);
-        assert_eq!(metainfo.info.pieces, vec![Sha1(piece1), Sha1(piece2)]);
+        assert_eq!(metainfo.info.piece_length, 1234);
+        assert_eq!(metainfo.info.piece_hashes, vec![Sha1(piece1), Sha1(piece2)]);
         if let FileLayout::SingleFile {
             name,
             size: length,
@@ -176,8 +176,8 @@ mod tests {
             info,
             Info {
                 info_hash: Sha1::from_hex("612e6bd378170e5e94936647f22ead901a84c730").unwrap(),
-                piece_size: 1024 * 32,
-                pieces: vec![
+                piece_length: 1024 * 32,
+                piece_hashes: vec![
                     Sha1::from_hex("35d2d43083c603e8afdf9762a6bb29ad6e12d216").unwrap(),
                     Sha1::from_hex("e0abb4bae6a0bd01fa554138a83450371d552917").unwrap(),
                     Sha1::from_hex("6bf99993625de463dd7c2c584c7c590767762058").unwrap(),

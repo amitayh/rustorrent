@@ -6,7 +6,7 @@ use std::{collections::HashSet, net::SocketAddr};
 use bit_set::BitSet;
 
 use crate::client::TorrentContext;
-use crate::message::Block;
+use crate::message::WireRange;
 use crate::picker::active_pieces::ActivePieces;
 
 pub use end_game::EndGame;
@@ -42,7 +42,7 @@ pub trait PickStrategy {
         active: &mut ActivePieces,
         addr: &SocketAddr,
         n: usize,
-        picked: &mut Vec<Block>,
+        picked: &mut Vec<WireRange>,
     );
 }
 
@@ -115,7 +115,7 @@ impl PickStrategy for Strategy {
         active: &mut ActivePieces,
         addr: &SocketAddr,
         n: usize,
-        picked: &mut Vec<Block>,
+        picked: &mut Vec<WireRange>,
     ) {
         match self {
             Strategy::RarestFirst(strategy) => strategy.pick(active, addr, n, picked),

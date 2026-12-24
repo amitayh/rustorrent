@@ -1,11 +1,12 @@
+/// A piece, offset and length as sent on the wire, not checked yet.
 #[derive(Debug, PartialEq, Clone, Copy, Eq, Hash)]
-pub struct Block {
+pub struct WireRange {
     pub piece: usize,
     pub offset: usize,
     pub length: usize,
 }
 
-impl Block {
+impl WireRange {
     pub fn new(piece: usize, offset: usize, length: usize) -> Self {
         Self {
             piece,
@@ -32,7 +33,7 @@ impl std::fmt::Debug for BlockData {
     }
 }
 
-impl From<&BlockData> for Block {
+impl From<&BlockData> for WireRange {
     fn from(value: &BlockData) -> Self {
         Self::new(value.piece, value.offset, value.data.len())
     }

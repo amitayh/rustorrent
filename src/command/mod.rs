@@ -3,7 +3,7 @@ mod executor;
 use std::net::SocketAddr;
 
 use crate::client::TorrentStats;
-use crate::message::{Block, BlockData, Message};
+use crate::message::{BlockData, Message, WireRange};
 use crate::peer::transport::BoxedStream;
 
 pub use executor::*;
@@ -13,7 +13,7 @@ pub enum Command {
     EstablishConnection(SocketAddr, Option<BoxedStream>),
     Send(SocketAddr, Message),
     Broadcast(Message),
-    Upload(SocketAddr, Block),
+    Upload(SocketAddr, WireRange),
     IntegrateBlock(BlockData),
     /// Ask a peer's session to close; it reports `Event::Disconnected` once it has
     Disconnect(SocketAddr),

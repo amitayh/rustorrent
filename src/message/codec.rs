@@ -6,7 +6,7 @@ use tokio_util::bytes::{Buf, BufMut, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::core::TransportMessage;
-use crate::message::{Block, BlockData, Message};
+use crate::message::{BlockData, Message, WireRange};
 
 const ID_CHOKE: u8 = 0;
 const ID_UNCHOKE: u8 = 1;
@@ -96,7 +96,7 @@ impl Encoder<Message> for MessageCodec {
     }
 }
 
-fn encode_block(block: Block, dst: &mut BytesMut) {
+fn encode_block(block: WireRange, dst: &mut BytesMut) {
     dst.put_u32(block.piece as u32);
     dst.put_u32(block.offset as u32);
     dst.put_u32(block.length as u32);
@@ -183,11 +183,11 @@ impl Decoder for MessageCodec {
     }
 }
 
-fn decode_block(src: &mut BytesMut) -> Block {
+fn decode_block(src: &mut BytesMut) -> WireRange {
     let piece = src.get_u32() as usize;
     let offset = src.get_u32() as usize;
     let length = src.get_u32() as usize;
-    Block::new(piece, offset, length)
+    WireRange::new(piece, offset, length)
 }
 
 impl std::fmt::Debug for Message {

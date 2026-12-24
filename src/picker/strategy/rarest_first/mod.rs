@@ -5,7 +5,7 @@ use std::{collections::HashSet, net::SocketAddr};
 use bit_set::BitSet;
 
 use crate::client::TorrentContext;
-use crate::message::Block;
+use crate::message::WireRange;
 use crate::picker::active_pieces::ActivePieces;
 use crate::picker::strategy::PickStrategy;
 use available_pieces::{AvailablePiece, AvailablePieces};
@@ -77,7 +77,7 @@ impl PickStrategy for RarestFirst {
         active: &mut ActivePieces,
         addr: &SocketAddr,
         n: usize,
-        picked: &mut Vec<Block>,
+        picked: &mut Vec<WireRange>,
     ) {
         let mut left = n - active.take_pending(addr, n, picked);
         while left > 0 {

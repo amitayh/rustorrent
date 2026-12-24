@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::message::{Block, BlockData};
+use crate::message::{BlockData, WireRange};
 use crate::storage::Storage;
 
 /// Reads blocks from the torrent's storage to upload them to peers.
@@ -18,7 +18,7 @@ impl FileReader {
         }
     }
 
-    pub async fn read(&self, block: Block) -> anyhow::Result<BlockData> {
+    pub async fn read(&self, block: WireRange) -> anyhow::Result<BlockData> {
         let global_offset = ((block.piece * self.piece_size) + block.offset) as u64;
         let storage = Arc::clone(&self.storage);
         let data = tokio::task::spawn_blocking(move || {
@@ -49,8 +49,8 @@ mod tests {
         std::fs::write(dir.path().join("t/a"), &contents).unwrap();
         let info = Info {
             info_hash: Sha1([0; 20]),
-            piece_size: 16,
-            pieces: Vec::new(),
+            piece_length: 16,
+            piece_hashes: Vec::new(),
             file_layout: FileLayout::MultiFile {
                 directory_name: "t".into(),
                 files: vec![FileEntry {
@@ -63,7 +63,7 @@ mod tests {
         let storage = Arc::new(Storage::open(&info, dir.path()).unwrap());
         let reader = FileReader::new(storage, 16);
 
-        let result = reader.read(Block::new(2, 4, 8)).await;
+        let result = reader.read(WireRange::new(2, 4, 8)).await;
 
         assert_eq!(
             result.unwrap(),

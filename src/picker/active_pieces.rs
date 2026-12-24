@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::client::TorrentContext;
-use crate::message::Block;
+use crate::message::WireRange;
 use crate::picker::block_iter::BlockIter;
 
 /// The peers a block is requested from: one, or a few in end game.
@@ -78,7 +78,12 @@ impl ActivePieces {
         piece
     }
 
-    pub fn take_pending(&mut self, addr: &SocketAddr, n: usize, blocks: &mut Vec<Block>) -> usize {
+    pub fn take_pending(
+        &mut self,
+        addr: &SocketAddr,
+        n: usize,
+        blocks: &mut Vec<WireRange>,
+    ) -> usize {
         let mut assigned = 0;
         for piece in self.peer_pieces(addr) {
             assigned += piece.take_pending(n - assigned, blocks);
@@ -120,9 +125,9 @@ pub struct ActivePiece {
     unassigned_blocks: BlockIter,
     /// Blocks handed out and then let go by every peer they were requested from.
     /// They are handed out again before any unassigned block.
-    released_blocks: Vec<Block>,
+    released_blocks: Vec<WireRange>,
     /// Blocks requested and not yet downloaded, with the peers they were requested from
-    in_flight: HashMap<Block, Requesters>,
+    in_flight: HashMap<WireRange, Requesters>,
 }
 
 impl ActivePiece {
@@ -141,12 +146,12 @@ impl ActivePiece {
     }
 
     /// The blocks in flight, and the peers each is requested from.
-    pub fn in_flight(&self) -> impl Iterator<Item = (&Block, &Requesters)> {
+    pub fn in_flight(&self) -> impl Iterator<Item = (&WireRange, &Requesters)> {
         self.in_flight.iter()
     }
 
     /// `block` was requested from `addr`.
-    pub fn add_requester(&mut self, block: Block, addr: SocketAddr) {
+    pub fn add_requester(&mut self, block: WireRange, addr: SocketAddr) {
         assert_eq!(block.piece, self.index, "piece mismatch");
         let requesters = self.in_flight.entry(block).or_default();
         assert!(
@@ -158,7 +163,7 @@ impl ActivePiece {
 
     /// `addr` will not deliver `block` after all. Once no peer is left to
     /// deliver it, the block is released, to be handed out again.
-    pub fn remove_requester(&mut self, block: Block, addr: &SocketAddr) {
+    pub fn remove_requester(&mut self, block: WireRange, addr: &SocketAddr) {
         let requesters = self.in_flight.get_mut(&block).expect("block not in flight");
         let position = requesters
             .iter()
@@ -173,7 +178,7 @@ impl ActivePiece {
 
     /// `block` arrived, so it is no longer in flight. Returns every peer it was
     /// requested from.
-    pub fn block_arrived(&mut self, block: &Block) -> Requesters {
+    pub fn block_arrived(&mut self, block: &WireRange) -> Requesters {
         self.in_flight.remove(block).expect("block not in flight")
     }
 
@@ -182,7 +187,7 @@ impl ActivePiece {
         !self.released_blocks.is_empty() || self.unassigned_blocks.len() > 0
     }
 
-    pub fn take_pending(&mut self, n: usize, dest: &mut Vec<Block>) -> usize {
+    pub fn take_pending(&mut self, n: usize, dest: &mut Vec<WireRange>) -> usize {
         let mut assigned = 0;
 
         // Use released blocks first
@@ -241,7 +246,7 @@ mod tests {
         let assigned = pieces.take_pending(&addr, 1, &mut blocks);
 
         assert_eq!(assigned, 1);
-        assert_eq!(blocks, vec![Block::new(0, 0, 8)]);
+        assert_eq!(blocks, vec![WireRange::new(0, 0, 8)]);
     }
 
     #[test]
@@ -255,7 +260,10 @@ mod tests {
         let assigned = pieces.take_pending(&addr, 2, &mut blocks);
 
         assert_eq!(assigned, 2);
-        assert_eq!(blocks, vec![Block::new(0, 0, 8), Block::new(0, 8, 8)]);
+        assert_eq!(
+            blocks,
+            vec![WireRange::new(0, 0, 8), WireRange::new(0, 8, 8)]
+        );
     }
 
     #[test]
@@ -269,7 +277,10 @@ mod tests {
         let assigned = pieces.take_pending(&addr, 3, &mut blocks);
 
         assert_eq!(assigned, 2);
-        assert_eq!(blocks, vec![Block::new(0, 0, 8), Block::new(0, 8, 8)]);
+        assert_eq!(
+            blocks,
+            vec![WireRange::new(0, 0, 8), WireRange::new(0, 8, 8)]
+        );
     }
 
     #[test]
@@ -295,25 +306,25 @@ mod tests {
 
         let mut blocks = Vec::new();
         assert_eq!(piece.take_pending(1, &mut blocks), 1);
-        assert_eq!(blocks, vec![Block::new(0, 0, 8)]);
+        assert_eq!(blocks, vec![WireRange::new(0, 0, 8)]);
 
-        piece.add_requester(Block::new(0, 0, 8), addr);
-        piece.remove_requester(Block::new(0, 0, 8), &addr);
-
-        let mut blocks = Vec::new();
-        assert_eq!(piece.take_pending(1, &mut blocks), 1);
-        assert_eq!(blocks, vec![Block::new(0, 0, 8)]);
+        piece.add_requester(WireRange::new(0, 0, 8), addr);
+        piece.remove_requester(WireRange::new(0, 0, 8), &addr);
 
         let mut blocks = Vec::new();
         assert_eq!(piece.take_pending(1, &mut blocks), 1);
-        assert_eq!(blocks, vec![Block::new(0, 8, 8)]);
+        assert_eq!(blocks, vec![WireRange::new(0, 0, 8)]);
+
+        let mut blocks = Vec::new();
+        assert_eq!(piece.take_pending(1, &mut blocks), 1);
+        assert_eq!(blocks, vec![WireRange::new(0, 8, 8)]);
     }
 
     #[test]
     fn block_is_released_only_once_its_last_requester_lets_go() {
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         let mut piece = piece(0, addr1, BlockIter::new(0, 8, 8));
         assert_eq!(piece.take_pending(1, &mut Vec::new()), 1);
         piece.add_requester(block, addr1);
@@ -332,7 +343,7 @@ mod tests {
     fn arrived_block_returns_every_requester() {
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         let mut piece = piece(0, addr1, BlockIter::new(0, 8, 8));
         piece.add_requester(block, addr1);
         piece.add_requester(block, addr2);

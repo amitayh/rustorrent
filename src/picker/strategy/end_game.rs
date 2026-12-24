@@ -1,6 +1,6 @@
 use std::{collections::HashSet, net::SocketAddr};
 
-use crate::message::Block;
+use crate::message::WireRange;
 use crate::picker::active_pieces::ActivePieces;
 use crate::picker::strategy::PickStrategy;
 
@@ -48,7 +48,7 @@ impl PickStrategy for EndGame {
         active: &mut ActivePieces,
         addr: &SocketAddr,
         n: usize,
-        picked: &mut Vec<Block>,
+        picked: &mut Vec<WireRange>,
     ) {
         let left = n - active.take_pending(addr, n, picked);
         if left == 0 {
@@ -56,7 +56,7 @@ impl PickStrategy for EndGame {
         }
 
         // Blocks just picked are not in flight yet, so none of them is a candidate
-        let mut candidates: Vec<(usize, Block)> = active
+        let mut candidates: Vec<(usize, WireRange)> = active
             .pieces_of(addr)
             .flat_map(|piece| piece.in_flight())
             .filter(|(_, requesters)| {

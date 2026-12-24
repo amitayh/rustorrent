@@ -34,7 +34,7 @@ impl PieceAssembler {
             data,
         } = block_data;
         assert_eq!(offset % block_size, 0, "invalid offset");
-        let sha1 = info.pieces.get(index).expect("invalid piece");
+        let sha1 = info.piece_hashes.get(index).expect("invalid piece");
 
         let piece = self.pieces.entry(index).or_insert_with(|| PartialPiece {
             data: vec![0; info.piece_size(index)],

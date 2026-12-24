@@ -180,8 +180,8 @@ mod tests {
     fn info_with(files: &[(&str, usize)]) -> Info {
         Info {
             info_hash: Sha1([0; 20]),
-            piece_size: 16,
-            pieces: Vec::new(),
+            piece_length: 16,
+            piece_hashes: Vec::new(),
             file_layout: FileLayout::MultiFile {
                 directory_name: "t".into(),
                 files: files

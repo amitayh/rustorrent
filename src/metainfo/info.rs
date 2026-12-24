@@ -17,24 +17,25 @@ pub struct TorrentFile {
 #[derive(Debug, PartialEq, Clone)]
 pub struct Info {
     pub info_hash: Sha1,
-    pub piece_size: usize,
-    pub pieces: Vec<Sha1>,
+    /// The size of every piece but the last, which may be smaller
+    pub piece_length: usize,
+    pub piece_hashes: Vec<Sha1>,
     pub file_layout: FileLayout,
 }
 
 impl Info {
     pub fn total_pieces(&self) -> usize {
-        self.pieces.len()
+        self.piece_hashes.len()
     }
 
     pub fn piece_size(&self, piece: usize) -> usize {
         let piece_start = self.piece_offset(piece);
-        let piece_end = (piece_start + self.piece_size).min(self.total_size());
+        let piece_end = (piece_start + self.piece_length).min(self.total_size());
         piece_end - piece_start
     }
 
     pub fn piece_offset(&self, piece: usize) -> usize {
-        self.piece_size * piece
+        self.piece_length * piece
     }
 
     /// The torrent's name: the file name, or the directory name for many files.
@@ -80,18 +81,18 @@ impl TryFrom<Value> for Info {
         let info_hash = Sha1::from(&value);
         let piece_length = value.remove_entry("piece length")?.try_into()?;
         let pieces: Vec<_> = value.remove_entry("pieces")?.try_into()?;
-        let pieces = build_pieces(&pieces)?;
+        let piece_hashes = build_piece_hashes(&pieces)?;
         let file_layout = value.try_into()?;
         Ok(Info {
             info_hash,
-            piece_size: piece_length,
-            pieces,
+            piece_length,
+            piece_hashes,
             file_layout,
         })
     }
 }
 
-fn build_pieces(pieces: &[u8]) -> Result<Vec<Sha1>> {
+fn build_piece_hashes(pieces: &[u8]) -> Result<Vec<Sha1>> {
     if pieces.len() % SHA1_LEN != 0 {
         return Err(anyhow!(
             "invalid length {}. must be a multiple of SHA1_LEN",
@@ -133,8 +134,8 @@ mod tests {
         };
         let info = Info {
             info_hash: Sha1([0; 20]),
-            piece_size: 16,
-            pieces: Vec::new(),
+            piece_length: 16,
+            piece_hashes: Vec::new(),
             file_layout: FileLayout::MultiFile {
                 directory_name: "root".into(),
                 files: vec![entry("dir/file1", 12), entry("dir/file2", 34)],

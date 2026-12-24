@@ -217,8 +217,8 @@ pub mod tests {
             announce: announce_url,
             info: Info {
                 info_hash: Sha1::from_hex("e90cf5ec83e174d7dcb94821560dac201ae1f663").unwrap(),
-                piece_size: 1024 * 32,
-                pieces: vec![
+                piece_length: 1024 * 32,
+                piece_hashes: vec![
                     Sha1::from_hex("35d2d43083c603e8afdf9762a6bb29ad6e12d216").unwrap(),
                     Sha1::from_hex("e0abb4bae6a0bd01fa554138a83450371d552917").unwrap(),
                     Sha1::from_hex("6bf99993625de463dd7c2c584c7c590767762058").unwrap(),
@@ -439,8 +439,8 @@ pub mod tests {
             announce,
             info: Info {
                 info_hash: Sha1([1; 20]),
-                piece_size: PIECE_SIZE,
-                pieces: pieces.clone(),
+                piece_length: PIECE_SIZE,
+                piece_hashes: pieces.clone(),
                 file_layout: FileLayout::SingleFile {
                     name: NAME.to_string(),
                     size: SIZE,

@@ -3,7 +3,7 @@ use std::{cmp::Reverse, net::SocketAddr, time::Duration};
 use priority_queue::PriorityQueue;
 use tokio::time::Instant;
 
-use crate::message::Block;
+use crate::message::WireRange;
 
 /// Watches two kinds of deadline and reports what has expired:
 /// 1. Peers that haven't shown activity within the idle timeout
@@ -16,7 +16,7 @@ pub struct Watchdog {
     /// Priority queue tracking the last activity timestamp for each peer
     peer_activity: PriorityQueue<SocketAddr, Reverse<Instant>>,
     /// Priority queue tracking ongoing block download requests and their start times
-    blocks_in_flight: PriorityQueue<(SocketAddr, Block), Reverse<Instant>>,
+    blocks_in_flight: PriorityQueue<(SocketAddr, WireRange), Reverse<Instant>>,
 }
 
 impl Watchdog {
@@ -33,18 +33,18 @@ impl Watchdog {
         self.peer_activity.push_decrease(addr, Reverse(instant));
     }
 
-    pub fn block_requested(&mut self, addr: SocketAddr, block: Block, instant: Instant) {
+    pub fn block_requested(&mut self, addr: SocketAddr, block: WireRange, instant: Instant) {
         self.blocks_in_flight.push((addr, block), Reverse(instant));
     }
 
-    pub fn block_downloaded(&mut self, addr: SocketAddr, block: Block) {
+    pub fn block_downloaded(&mut self, addr: SocketAddr, block: WireRange) {
         self.blocks_in_flight
             .remove(&(addr, block))
             .expect("block not found");
     }
 
     /// The request was withdrawn: the block arrived from another peer.
-    pub fn request_cancelled(&mut self, addr: SocketAddr, block: Block) {
+    pub fn request_cancelled(&mut self, addr: SocketAddr, block: WireRange) {
         let removed = self.blocks_in_flight.remove(&(addr, block));
         debug_assert!(removed.is_some(), "cancelled block not in flight");
     }
@@ -73,7 +73,7 @@ impl Watchdog {
             .map(|(addr, _)| addr)
     }
 
-    fn pop_abandoned_block(&mut self, now: Instant) -> Option<(SocketAddr, Block)> {
+    fn pop_abandoned_block(&mut self, now: Instant) -> Option<(SocketAddr, WireRange)> {
         self.blocks_in_flight
             .pop_if(|_, Reverse(block_request_time)| {
                 *block_request_time + self.block_timeout <= now
@@ -85,7 +85,7 @@ impl Watchdog {
 /// What the watchdog found past its deadline.
 pub struct Expired {
     pub peers: Vec<SocketAddr>,
-    pub blocks: Vec<(SocketAddr, Block)>,
+    pub blocks: Vec<(SocketAddr, WireRange)>,
 }
 
 #[cfg(test)]
@@ -131,7 +131,7 @@ mod tests {
         let now = Instant::now();
 
         let addr = "127.0.0.1:6881".parse().unwrap();
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         watchdog.block_requested(addr, block, now);
 
         assert!(watchdog.expired(now).blocks.is_empty());
@@ -143,11 +143,11 @@ mod tests {
         let now = Instant::now();
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
-        let block1 = Block::new(0, 0, 8);
+        let block1 = WireRange::new(0, 0, 8);
         watchdog.block_requested(addr1, block1, now);
 
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        let block2 = Block::new(0, 8, 8);
+        let block2 = WireRange::new(0, 8, 8);
         watchdog.block_requested(addr2, block2, now + Duration::from_secs(1));
 
         assert_eq!(
@@ -162,7 +162,7 @@ mod tests {
         let now = Instant::now();
 
         let addr = "127.0.0.1:6881".parse().unwrap();
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         watchdog.block_requested(addr, block, now);
 
         watchdog.block_downloaded(addr, block);
@@ -182,7 +182,7 @@ mod tests {
 
         let addr1 = "127.0.0.1:6881".parse().unwrap();
         let addr2 = "127.0.0.2:6881".parse().unwrap();
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         watchdog.block_requested(addr1, block, now);
         watchdog.block_requested(addr2, block, now);
 

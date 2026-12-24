@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::TorrentContext;
 use crate::core::{AsyncDecoder, AsyncEncoder, TransferRate, TransportMessage};
 use crate::event::Event;
-use crate::message::{Block, Handshake, Message, MessageCodec};
+use crate::message::{Handshake, Message, MessageCodec, WireRange};
 use crate::peer::stats::PeerTraffic;
 use crate::storage::FileReader;
 
@@ -38,7 +38,7 @@ pub struct PeerSession {
     tx: Sender<Message>,
     /// Requests the handler approved for upload. Unbounded, but it holds at
     /// most one block for each request the session reported.
-    uploads: UnboundedSender<Block>,
+    uploads: UnboundedSender<WireRange>,
     cancellation_token: CancellationToken,
     join_handle: tokio::task::JoinHandle<()>,
     addr: SocketAddr,
@@ -118,7 +118,7 @@ impl PeerSession {
     ///
     /// The session reads the block itself, a few at a time, and writes it
     /// straight to the socket: uploads never take room in the message queue.
-    pub fn upload(&self, block: Block) {
+    pub fn upload(&self, block: WireRange) {
         if self.cancellation_token.is_cancelled() {
             return;
         }
@@ -154,7 +154,7 @@ struct OpenRequests {
     /// The most requests open at once
     max_open: usize,
     /// Each open request, and how far its upload got
-    blocks: HashMap<Block, Upload>,
+    blocks: HashMap<WireRange, Upload>,
     /// Numbers the approved uploads, to read them in order
     next_ticket: u64,
 }
@@ -199,7 +199,7 @@ impl OpenRequests {
 
     /// The handler approved uploading `block`. Ignored if the request has
     /// closed since.
-    fn approved(&mut self, block: Block) {
+    fn approved(&mut self, block: WireRange) {
         if let Some(upload @ Upload::Requested) = self.blocks.get_mut(&block) {
             *upload = Upload::Approved(self.next_ticket);
             self.next_ticket += 1;
@@ -207,7 +207,7 @@ impl OpenRequests {
     }
 
     /// The approved request to read next, if any. It is marked as being read.
-    fn next_to_read(&mut self) -> Option<Block> {
+    fn next_to_read(&mut self) -> Option<WireRange> {
         let (block, upload) = self
             .blocks
             .iter_mut()
@@ -222,7 +222,7 @@ impl OpenRequests {
     }
 
     /// Reading `block` failed: the peer won't get it.
-    fn read_failed(&mut self, block: &Block) {
+    fn read_failed(&mut self, block: &WireRange) {
         self.blocks.remove(block);
     }
 
@@ -235,7 +235,7 @@ impl OpenRequests {
                 self.blocks.clear();
             }
             Message::Unchoke => self.choking = false,
-            Message::Piece(data) => return self.blocks.remove(&Block::from(data)).is_some(),
+            Message::Piece(data) => return self.blocks.remove(&WireRange::from(data)).is_some(),
             _ => (),
         }
         true
@@ -266,7 +266,7 @@ async fn send(
 struct Outgoing {
     messages: Receiver<Message>,
     /// Requests approved for upload
-    uploads: UnboundedReceiver<Block>,
+    uploads: UnboundedReceiver<WireRange>,
 }
 
 async fn run<C: PeerConnector>(
@@ -427,7 +427,7 @@ mod tests {
     fn test_reader(context: &TorrentContext) -> FileReader {
         let info = &context.metainfo.info;
         let storage = Storage::open(info, Path::new("assets")).unwrap();
-        FileReader::new(Arc::new(storage), info.piece_size)
+        FileReader::new(Arc::new(storage), info.piece_length)
     }
 
     fn spawn(
@@ -567,13 +567,13 @@ mod tests {
     }
 
     /// The peer is unchoked and has requested `block`
-    async fn requested(block: Block) -> (PeerSession, Receiver<Event>, Peer) {
+    async fn requested(block: WireRange) -> (PeerSession, Receiver<Event>, Peer) {
         requested_with_buffer(64 * 1024, block).await
     }
 
     async fn requested_with_buffer(
         buffer: usize,
-        block: Block,
+        block: WireRange,
     ) -> (PeerSession, Receiver<Event>, Peer) {
         let (session, mut events, mut peer) = connected_with_buffer(buffer).await;
         session.send(Message::Unchoke);
@@ -584,7 +584,7 @@ mod tests {
 
     #[tokio::test]
     async fn requested_block_is_uploaded() {
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         let (session, _events, mut peer) = requested(block).await;
 
         session.upload(block);
@@ -602,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn block_cancelled_by_the_peer_is_not_uploaded() {
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         let (session, mut events, mut peer) = requested(block).await;
 
         peer_sends(&mut peer, &mut events, Message::Cancel(block)).await;
@@ -614,7 +614,7 @@ mod tests {
 
     #[tokio::test]
     async fn choking_the_peer_drops_its_requests() {
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         let (session, _events, mut peer) = requested(block).await;
 
         session.send(Message::Choke);
@@ -627,7 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_while_choked_is_not_uploaded() {
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
         let (session, mut events, mut peer) = connected().await;
 
         // A session starts out choking the peer
@@ -654,8 +654,8 @@ mod tests {
         let mut peer = Framed::new(theirs, MessageCodec::new(64 * 1024));
         session.send(Message::Unchoke);
         assert_eq!(next_message(&mut peer).await, Message::Unchoke);
-        let blocks: Vec<Block> = (0..4)
-            .map(|i| Block::new(i / 2, (i % 2) * 16384, 16384))
+        let blocks: Vec<WireRange> = (0..4)
+            .map(|i| WireRange::new(i / 2, (i % 2) * 16384, 16384))
             .collect();
         for block in &blocks {
             peer_sends(&mut peer, &mut events, Message::Request(*block)).await;
@@ -672,7 +672,7 @@ mod tests {
         let mut have = false;
         for _ in 0..=blocks.len() {
             match next_message(&mut peer).await {
-                Message::Piece(data) => uploaded.push(Block::from(&data)),
+                Message::Piece(data) => uploaded.push(WireRange::from(&data)),
                 Message::Have(0) => have = true,
                 other => panic!("unexpected {:?}", other),
             }
@@ -721,7 +721,7 @@ mod tests {
     #[tokio::test]
     async fn requests_past_the_limit_are_ignored() {
         let (_session, mut events, mut peer) = unchoked(2).await;
-        let blocks: Vec<Block> = (0..3).map(|i| Block::new(0, i * 8, 8)).collect();
+        let blocks: Vec<WireRange> = (0..3).map(|i| WireRange::new(0, i * 8, 8)).collect();
 
         for block in &blocks {
             peer.send(Message::Request(*block)).await.unwrap();
@@ -742,8 +742,8 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_request_makes_room_for_another() {
         let (_session, mut events, mut peer) = unchoked(1).await;
-        let first = Block::new(0, 0, 8);
-        let second = Block::new(0, 8, 8);
+        let first = WireRange::new(0, 0, 8);
+        let second = WireRange::new(0, 8, 8);
 
         peer.send(Message::Request(first)).await.unwrap();
         peer.send(Message::Cancel(first)).await.unwrap();
@@ -757,7 +757,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_request_is_reported_once() {
         let (_session, mut events, mut peer) = unchoked(250).await;
-        let block = Block::new(0, 0, 8);
+        let block = WireRange::new(0, 0, 8);
 
         peer.send(Message::Request(block)).await.unwrap();
         peer.send(Message::Request(block)).await.unwrap();
@@ -814,7 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_while_blocked_on_a_write_reports_disconnected() {
-        let block = Block::new(0, 0, 16384);
+        let block = WireRange::new(0, 0, 16384);
         let (session, mut events, _peer) = requested_with_buffer(64, block).await;
 
         // The peer stops reading, so writing a 16 KiB block blocks

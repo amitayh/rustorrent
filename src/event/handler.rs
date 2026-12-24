@@ -12,7 +12,7 @@ use crate::command::Command;
 use crate::core::{RollingRate, TransferRate};
 use crate::event::Event;
 use crate::event::watchdog::Watchdog;
-use crate::message::{Block, Message};
+use crate::message::{Message, WireRange};
 use crate::peer::choke::Choker;
 use crate::peer::stats::PeerTraffic;
 use crate::picker::{PiecePicker, Requests};
@@ -53,7 +53,7 @@ pub struct EventHandler {
 impl EventHandler {
     pub fn new(context: Arc<TorrentContext>, has_pieces: BitSet) -> Self {
         let config = &context.config;
-        let stats = TorrentStats::new(context.metainfo.info.pieces.len(), has_pieces.len());
+        let stats = TorrentStats::new(context.metainfo.info.piece_hashes.len(), has_pieces.len());
         let choker = Choker::new(config.optimistic_choking_cycle);
         let picker = PiecePicker::new(Arc::clone(&context), &has_pieces);
         let watchdog = Watchdog::new(config.idle_peer_timeout, config.block_timeout);
@@ -321,7 +321,7 @@ impl EventHandler {
             }
 
             Message::Piece(block_data) => {
-                let block = Block::from(&block_data);
+                let block = WireRange::from(&block_data);
                 if !self.picker.block_in_flight(&addr, &block) {
                     // Expected in end game: another peer delivered it first, and
                     // this copy crossed our cancel
@@ -354,7 +354,7 @@ const MAX_REQUEST_LENGTH: usize = 128 * 1024;
 
 /// Whether a requested block is of a sensible length and within its piece. The
 /// numbers come from the peer, and we allocate `length` bytes to serve it.
-fn is_valid_request(block: &Block, piece_size: usize) -> bool {
+fn is_valid_request(block: &WireRange, piece_size: usize) -> bool {
     (1..=MAX_REQUEST_LENGTH).contains(&block.length)
         && block
             .offset
@@ -432,8 +432,8 @@ mod tests {
         assert_eq!(
             handler.handle(Event::MessageReceived(addr, Message::Unchoke)),
             vec![
-                Command::Send(addr, Message::Request(Block::new(0, 0, 16384))),
-                Command::Send(addr, Message::Request(Block::new(0, 16384, 16384))),
+                Command::Send(addr, Message::Request(WireRange::new(0, 0, 16384))),
+                Command::Send(addr, Message::Request(WireRange::new(0, 16384, 16384))),
             ]
         );
 
@@ -453,7 +453,7 @@ mod tests {
         #[rustfmt::skip]
         assert_eq!(
             handler.handle(Event::MessageReceived(addr, Message::Have(5))),
-            vec![Command::Send(addr, Message::Request(Block::new(5, 0, 6757)))]
+            vec![Command::Send(addr, Message::Request(WireRange::new(5, 0, 6757)))]
         );
 
         assert_eq!(
@@ -620,7 +620,8 @@ mod tests {
     #[test]
     fn only_requests_within_a_piece_and_of_sensible_length_are_valid() {
         let piece_size = 2 * MAX_REQUEST_LENGTH;
-        let valid = |offset, length| is_valid_request(&Block::new(0, offset, length), piece_size);
+        let valid =
+            |offset, length| is_valid_request(&WireRange::new(0, offset, length), piece_size);
 
         assert!(valid(0, 16384));
         assert!(valid(piece_size - 16384, 16384));
@@ -645,21 +646,21 @@ mod tests {
                 .contains(&Command::Send(peer, Message::Unchoke))
         );
 
-        let oversized = Block::new(0, 0, u32::MAX as usize);
+        let oversized = WireRange::new(0, 0, u32::MAX as usize);
         assert_eq!(
             handler.handle(Event::MessageReceived(peer, Message::Request(oversized))),
             vec![]
         );
         assert_eq!(reported_stats(&mut handler).uploaded, 0);
 
-        let block = Block::new(0, 0, 16384);
+        let block = WireRange::new(0, 0, 16384);
         assert_eq!(
             handler.handle(Event::MessageReceived(peer, Message::Request(block))),
             vec![Command::Upload(peer, block)]
         );
     }
 
-    fn requested_blocks(commands: Vec<Command>) -> Vec<Block> {
+    fn requested_blocks(commands: Vec<Command>) -> Vec<WireRange> {
         commands
             .into_iter()
             .filter_map(|command| match command {
@@ -807,7 +808,7 @@ mod tests {
         let total_pieces = handler.context.metainfo.info.total_pieces();
         let seeder = "127.0.0.1:6881".parse().unwrap();
         let other = "127.0.0.2:6881".parse().unwrap();
-        let block = Block::new(0, 0, 16384);
+        let block = WireRange::new(0, 0, 16384);
 
         // The seeder is asked for every block, which starts end game
         handler.handle(Event::ConnectionRequested(seeder));

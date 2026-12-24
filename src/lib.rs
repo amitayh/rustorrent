@@ -12,10 +12,14 @@ mod command;
 mod core;
 mod dht;
 mod event;
+#[allow(dead_code)]
+mod geometry;
 mod message;
 mod metainfo;
 mod peer;
 mod picker;
+#[allow(dead_code)]
+mod piece_data;
 mod storage;
 
 pub use client::{Client, Config, Notification, TorrentContext, TorrentStats};

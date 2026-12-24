@@ -44,7 +44,7 @@ impl<C: PeerConnector> CommandExecutor<C> {
         storage: Arc<Storage>,
         cancellation_token: CancellationToken,
     ) -> Self {
-        let reader = FileReader::new(Arc::clone(&storage), context.metainfo.info.piece_size);
+        let reader = FileReader::new(Arc::clone(&storage), context.metainfo.info.piece_length);
         let writer = PieceWriter::new(Arc::clone(&context), storage, events.clone());
         let announcer = Announcer::spawn(
             Arc::clone(&context),

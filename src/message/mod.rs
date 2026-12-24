@@ -77,7 +77,7 @@ pub enum Message {
     /// * **index**: integer specifying the zero-based piece index
     /// * **begin**: integer specifying the zero-based byte offset within the piece
     /// * **length**: integer specifying the requested length.
-    Request(Block),
+    Request(WireRange),
 
     /// # piece: <len=0009+X><id=7><index><begin><block>
     ///
@@ -94,7 +94,7 @@ pub enum Message {
     /// The **cancel** message is fixed length, and is used to cancel block requests. The payload
     /// is identical to that of the "request" message. It is typically used during "End Game" (see
     /// the Algorithms section below).
-    Cancel(Block),
+    Cancel(WireRange),
 
     /// # port: <len=0003><id=9><listen-port>
     ///
@@ -187,7 +187,7 @@ mod tests {
 
     #[tokio::test]
     async fn request() {
-        verify_encode_decode(Message::Request(Block::new(1, 2, 3))).await;
+        verify_encode_decode(Message::Request(WireRange::new(1, 2, 3))).await;
     }
 
     #[tokio::test]
@@ -219,7 +219,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel() {
-        verify_encode_decode(Message::Cancel(Block::new(1, 2, 3))).await;
+        verify_encode_decode(Message::Cancel(WireRange::new(1, 2, 3))).await;
     }
 
     #[tokio::test]

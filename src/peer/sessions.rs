@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::TorrentContext;
 use crate::event::Event;
-use crate::message::{Block, Message};
+use crate::message::{Message, WireRange};
 use crate::peer::session::PeerSession;
 use crate::peer::transport::{BoxedStream, PeerConnector};
 use crate::storage::FileReader;
@@ -70,7 +70,7 @@ impl<C: PeerConnector> PeerSessions<C> {
         self.peers.remove(addr).expect("invalid peer");
     }
 
-    pub fn upload(&self, addr: &SocketAddr, block: Block) {
+    pub fn upload(&self, addr: &SocketAddr, block: WireRange) {
         self.peer(addr).upload(block);
     }
 
