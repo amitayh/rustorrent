@@ -131,23 +131,19 @@ impl Swarm {
     /// How things are now, with the rates as of the last tick. This goes over every
     /// piece, so it is not for every event.
     pub fn stats(&self) -> Stats {
-        let have = self.states.have();
-        let left = self
-            .geometry
-            .pieces()
-            .filter(|piece| !have.contains(*piece))
-            .map(|piece| self.geometry.piece_size(piece) as u64)
-            .sum();
         Stats {
-            total_pieces: self.geometry.total_pieces(),
-            completed_pieces: have.len(),
             connected_peers: self.peers.len(),
-            left,
             downloaded: self.downloaded,
             uploaded: self.uploaded,
             download_rate: RateMeter::total(self.peers.values().map(|peer| &peer.download)),
             upload_rate: RateMeter::total(self.peers.values().map(|peer| &peer.upload)),
+            ..Stats::new(&self.geometry, self.states.have())
         }
+    }
+
+    /// The same as in [`Self::stats`], but fast enough to ask after every piece.
+    pub fn phase(&self) -> Phase {
+        Phase::new(self.states.have().len(), self.geometry.total_pieces())
     }
 
     fn found(&mut self, addr: SocketAddr, commands: &mut Vec<Command>) -> Refill {
@@ -334,7 +330,7 @@ impl Swarm {
 
     /// One choking round: chooses anew whom to serve.
     fn rechoke(&mut self, commands: &mut Vec<Command>) {
-        let phase = self.stats().phase();
+        let phase = self.phase();
         let mut interested = Vec::new();
         for (id, peer) in &self.peers {
             let meter = match phase {

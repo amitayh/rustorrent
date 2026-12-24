@@ -1,0 +1,1109 @@
+use std::fs::Permissions;
+use std::io::{self, Cursor};
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+use bit_set::BitSet;
+use futures::SinkExt;
+use futures::future::BoxFuture;
+use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf, duplex, join, sink};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
+use tokio_util::codec::Framed;
+
+use super::*;
+use crate::client::tests::{TempDir, test_metainfo};
+use crate::core::{AsyncEncoder, PeerId, Sha1};
+use crate::message::{Message, MessageCodec, WireRange};
+use crate::metainfo::{FileEntry, FileLayout};
+use crate::swarm::settings::SwarmSettings;
+use crate::transport::Tcp;
+
+/// For what should happen: long, so that a slow machine passes too
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Short, so that no test waits long for a tick
+const TICK: Duration = Duration::from_millis(20);
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// Longer than any test takes
+const NEVER: Duration = Duration::from_secs(60 * 60);
+
+/// The Alice torrent: 6 pieces of 2 blocks, but the last one has a single block
+const ALICE: &str = "alice_in_wonderland.txt";
+const ALICE_SIZE: usize = 170_597;
+const PIECE_LENGTH: usize = 32 * 1024;
+const TOTAL_BLOCKS: usize = 11;
+
+/// The Alice text as three files, so that pieces 1 and 4 are in two of them
+const PARTS: [(&str, Range<usize>); 3] = [
+    ("part1.txt", 0..40_000),
+    ("chapters/part2.txt", 40_000..140_000),
+    ("part3.txt", 140_000..ALICE_SIZE),
+];
+
+fn alice() -> Vec<u8> {
+    std::fs::read(Path::new("assets").join(ALICE)).unwrap()
+}
+
+fn one_file() -> Metainfo {
+    test_metainfo()
+}
+
+fn three_files() -> Metainfo {
+    let mut metainfo = test_metainfo();
+    metainfo.info.file_layout = FileLayout::MultiFile {
+        directory_name: "alice".into(),
+        files: PARTS
+            .iter()
+            .map(|(path, range)| FileEntry {
+                path: path.into(),
+                size: range.len(),
+                md5sum: None,
+            })
+            .collect(),
+    };
+    metainfo
+}
+
+/// An empty folder, with a name of its own
+fn folder() -> TempDir {
+    static FOLDERS: AtomicUsize = AtomicUsize::new(0);
+    let number = FOLDERS.fetch_add(1, Ordering::Relaxed);
+    TempDir::new(&format!("event-loop-{number}"))
+}
+
+/// A folder with the whole text in one file
+fn folder_with_alice() -> TempDir {
+    let folder = folder();
+    std::fs::write(folder.path().join(ALICE), alice()).unwrap();
+    folder
+}
+
+/// Ticks and unchokes often
+fn config(folder: &TempDir) -> Config {
+    Config::new(folder.path().into())
+        .with_tick_interval(TICK)
+        .with_swarm(SwarmSettings {
+            choking_interval: TICK,
+            ..SwarmSettings::default()
+        })
+}
+
+fn open(metainfo: &Metainfo, config: Config) -> OpenTorrent {
+    OpenTorrent::open(metainfo, config).unwrap()
+}
+
+fn assert_same_md5(path: &Path, expected: &[u8]) {
+    let data = std::fs::read(path).unwrap();
+    assert_eq!(
+        md5::compute(data),
+        md5::compute(expected),
+        "{} differs",
+        path.display()
+    );
+}
+
+/// Which pieces of the text are in `folder`, as one file
+fn pieces_on_disk(folder: &TempDir) -> Vec<usize> {
+    let expected = alice();
+    let data = std::fs::read(folder.path().join(ALICE)).unwrap();
+    let pieces = data.chunks(PIECE_LENGTH).zip(expected.chunks(PIECE_LENGTH));
+    pieces
+        .enumerate()
+        .filter(|(_, (data, expected))| data == expected)
+        .map(|(piece, _)| piece)
+        .collect()
+}
+
+async fn soon<R>(what: impl Future<Output = R>) -> R {
+    timeout(PATIENCE, what).await.expect("it takes too long")
+}
+
+/// A client that runs in a task
+struct Client<T> {
+    transport: Arc<T>,
+    found: mpsc::Sender<SocketAddr>,
+    stats: watch::Receiver<Stats>,
+    stop: CancellationToken,
+    running: JoinHandle<Result<()>>,
+}
+
+impl<T: Transport> Client<T> {
+    fn start(torrent: OpenTorrent, transport: T) -> Self {
+        let transport = Arc::new(transport);
+        let (found, found_rx) = mpsc::channel(8);
+        let (stats_tx, stats) = watch::channel(torrent.stats());
+        let stop = CancellationToken::new();
+        let running = tokio::spawn({
+            let (transport, stop) = (Arc::clone(&transport), stop.clone());
+            async move {
+                let result = run(torrent, Arc::clone(&transport), found_rx, stats_tx, stop).await;
+                // The tasks that dial and accept have one too. This is the moment to
+                // look: any later, and those that were only told to end have ended.
+                assert_eq!(Arc::strong_count(&transport), 2, "a task goes on");
+                result
+            }
+        });
+        Self {
+            transport,
+            found,
+            stats,
+            stop,
+            running,
+        }
+    }
+
+    async fn find(&self, addr: SocketAddr) {
+        self.found.send(addr).await.unwrap();
+    }
+
+    async fn completes(&mut self) {
+        let seeding = self.stats.wait_for(|stats| stats.phase() == Phase::Seeding);
+        soon(seeding).await.expect("the client ended");
+    }
+
+    async fn has_downloaded(&mut self, bytes: usize) {
+        let done = self
+            .stats
+            .wait_for(|stats| stats.downloaded == bytes as u64);
+        soon(done).await.expect("the client ended");
+    }
+
+    /// Waits until the client ends. Returns why it did, and the last stats.
+    async fn ends(self) -> (Result<()>, Stats) {
+        let result = soon(self.running).await.unwrap();
+        let stats = self.stats.borrow().clone();
+        assert_eq!(stats.connected_peers, 0);
+        (result, stats)
+    }
+
+    async fn stop(self) -> Stats {
+        self.stop.cancel();
+        let (result, stats) = self.ends().await;
+        result.unwrap();
+        stats
+    }
+}
+
+/// The end of a connection for the node that is dialed, and who dialed it
+type Dialed = (DuplexStream, SocketAddr);
+
+/// What the clients and peers of a test have instead of the internet
+#[derive(Clone, Default)]
+struct Network {
+    nodes: Arc<Mutex<HashMap<SocketAddr, UnboundedSender<Dialed>>>>,
+}
+
+impl Network {
+    /// Adds a node, which the others can dial at an address ending in `number`.
+    fn join(&self, number: u8) -> Node {
+        let addr = SocketAddr::from(([10, 0, 0, number], 6881));
+        let (dialed, incoming) = mpsc::unbounded_channel();
+        self.nodes.lock().unwrap().insert(addr, dialed);
+        Node {
+            network: self.clone(),
+            addr,
+            incoming: tokio::sync::Mutex::new(incoming),
+        }
+    }
+}
+
+/// A transport without TCP
+struct Node {
+    network: Network,
+    addr: SocketAddr,
+    incoming: tokio::sync::Mutex<UnboundedReceiver<Dialed>>,
+}
+
+impl Transport for Node {
+    type Stream = DuplexStream;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
+        // Room for the whole text
+        let (ours, theirs) = duplex(256 * 1024);
+        let nodes = self.network.nodes.lock().unwrap();
+        nodes
+            .get(&addr)
+            .and_then(|node| node.send((theirs, self.addr)).ok())
+            .ok_or(io::ErrorKind::ConnectionRefused)?;
+        Ok(ours)
+    }
+
+    async fn accept(&self) -> io::Result<Dialed> {
+        let connection = self.incoming.lock().await.recv().await;
+        // As if it took another round trip. The connection is lost if the client
+        // gives up on this to do something else.
+        sleep(3 * TICK).await;
+        connection.ok_or(io::ErrorKind::NotConnected.into())
+    }
+}
+
+/// A peer that the test plays, after the handshake
+struct Peer {
+    messages: Framed<DuplexStream, MessageCodec>,
+}
+
+impl Peer {
+    fn handshake() -> Handshake {
+        Handshake::new(one_file().info.info_hash, PeerId::random())
+    }
+
+    fn new(peer: Handshaken<DuplexStream>) -> Self {
+        Self {
+            messages: Framed::new(peer.into_stream(), MessageCodec::new(64 * 1024)),
+        }
+    }
+
+    /// Waits for a client to dial `node`.
+    async fn accept(node: &Node) -> Self {
+        let (stream, _) = soon(node.accept()).await.unwrap();
+        Self::new(soon(respond(stream, &Self::handshake())).await.unwrap())
+    }
+
+    /// Dials the client at `addr` from `node`.
+    async fn dial(node: &Node, addr: SocketAddr) -> Self {
+        let stream = node.dial(addr).await.unwrap();
+        Self::new(soon(initiate(stream, &Self::handshake())).await.unwrap())
+    }
+
+    async fn send(&mut self, message: Message) {
+        soon(self.messages.send(message)).await.unwrap();
+    }
+
+    /// The next message from the client
+    async fn received(&mut self) -> Message {
+        let message = soon(self.messages.next()).await;
+        message.expect("the client hung up").unwrap()
+    }
+
+    /// Offers all pieces, and waits until the client asked for every block.
+    async fn offer_all(&mut self) -> Vec<WireRange> {
+        self.send(Message::Bitfield(BitSet::from_bytes(&[0b1111_1100])))
+            .await;
+        self.send(Message::Unchoke).await;
+        self.requests(TOTAL_BLOCKS).await
+    }
+
+    /// Waits until the client asked for `count` blocks more.
+    async fn requests(&mut self, count: usize) -> Vec<WireRange> {
+        let mut requests = Vec::new();
+        while requests.len() < count {
+            if let Message::Request(range) = self.received().await {
+                requests.push(range);
+            }
+        }
+        requests
+    }
+
+    /// Sends the blocks at `ranges`, all at once.
+    async fn deliver(&mut self, ranges: &[WireRange]) {
+        let text = alice();
+        for range in ranges {
+            let start = range.piece * PIECE_LENGTH + range.offset;
+            let block = Message::Block {
+                piece: range.piece,
+                offset: range.offset,
+                data: text[start..start + range.length].to_vec().into(),
+            };
+            soon(self.messages.feed(block)).await.unwrap();
+        }
+        soon(self.messages.flush()).await.unwrap();
+    }
+
+    /// Waits until the client hangs up.
+    async fn is_left(&mut self) {
+        soon(async { while let Some(Ok(_)) = self.messages.next().await {} }).await
+    }
+}
+
+/// A client on loopback, and the address to dial it at
+async fn tcp_client(metainfo: &Metainfo, folder: &TempDir) -> (Client<Tcp>, SocketAddr) {
+    let transport = Tcp::bind(0).await.unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], transport.port().unwrap()));
+    let client = Client::start(open(metainfo, config(folder)), transport);
+    (client, addr)
+}
+
+/// `leecher` finds `seeder` at `addr`, and gets everything from it.
+async fn download<T: Transport>(seeder: Client<T>, addr: SocketAddr, mut leecher: Client<T>) {
+    leecher.find(addr).await;
+    leecher.completes().await;
+
+    let stats = leecher.stop().await;
+    assert_eq!((stats.completed_pieces, stats.left), (6, 0));
+    assert_eq!(stats.downloaded, ALICE_SIZE as u64);
+    let stats = seeder.stop().await;
+    assert_eq!(stats.uploaded, ALICE_SIZE as u64);
+}
+
+#[tokio::test]
+async fn downloads_one_file_over_tcp() {
+    let (seeder_folder, leecher_folder) = (folder_with_alice(), folder());
+    let (seeder, addr) = tcp_client(&one_file(), &seeder_folder).await;
+    let (leecher, _) = tcp_client(&one_file(), &leecher_folder).await;
+    download(seeder, addr, leecher).await;
+    assert_same_md5(&leecher_folder.path().join(ALICE), &alice());
+}
+
+#[tokio::test]
+async fn downloads_several_files_over_tcp() {
+    let (seeder_folder, leecher_folder) = (folder(), folder());
+    let text = alice();
+    for (path, range) in PARTS {
+        let path = seeder_folder.path().join("alice").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &text[range]).unwrap();
+    }
+    let (seeder, addr) = tcp_client(&three_files(), &seeder_folder).await;
+    let (leecher, _) = tcp_client(&three_files(), &leecher_folder).await;
+    download(seeder, addr, leecher).await;
+    for (path, range) in PARTS {
+        let path = leecher_folder.path().join("alice").join(path);
+        assert_same_md5(&path, &text[range]);
+    }
+}
+
+/// So nothing outside of `Tcp` depends on TCP
+#[tokio::test]
+async fn downloads_one_file_over_another_transport() {
+    let (seeder_folder, leecher_folder) = (folder_with_alice(), folder());
+    let network = Network::default();
+    let (seeder, leecher) = (network.join(1), network.join(2));
+    let addr = seeder.addr;
+    let seeder = Client::start(open(&one_file(), config(&seeder_folder)), seeder);
+    let leecher = Client::start(open(&one_file(), config(&leecher_folder)), leecher);
+    download(seeder, addr, leecher).await;
+    assert_same_md5(&leecher_folder.path().join(ALICE), &alice());
+}
+
+#[tokio::test]
+async fn downloads_from_a_peer_that_dials_us() {
+    let (seeder_folder, leecher_folder) = (folder_with_alice(), folder());
+    let network = Network::default();
+    let (seeder, leecher) = (network.join(1), network.join(2));
+    let leecher_addr = leecher.addr;
+    let seeder = Client::start(open(&one_file(), config(&seeder_folder)), seeder);
+    let mut leecher = Client::start(open(&one_file(), config(&leecher_folder)), leecher);
+
+    // This one says nothing, and that holds nobody up
+    let silent = network.join(3);
+    let _silent = silent.dial(leecher_addr).await.unwrap();
+    seeder.find(leecher_addr).await;
+
+    leecher.completes().await;
+    leecher.stop().await;
+    seeder.stop().await;
+}
+
+#[tokio::test]
+async fn the_first_stats_are_what_is_on_disk() {
+    let folder = folder();
+    std::fs::write(folder.path().join(ALICE), &alice()[..100_000]).unwrap();
+    let torrent = open(&one_file(), config(&folder));
+
+    let first = torrent.stats();
+    assert_eq!(first.total_pieces, 6);
+    assert_eq!(first.completed_pieces, 3);
+    assert_eq!(first.left, (ALICE_SIZE - 3 * PIECE_LENGTH) as u64);
+
+    let mut client = Client::start(torrent, Network::default().join(1));
+    soon(client.stats.changed()).await.unwrap();
+    assert_eq!(*client.stats.borrow(), first);
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn a_finished_download_seeds_without_peers() {
+    let folder = folder_with_alice();
+    let torrent = open(&one_file(), config(&folder));
+    assert_eq!(torrent.stats().phase(), Phase::Seeding);
+
+    let mut client = Client::start(torrent, Network::default().join(1));
+    soon(client.stats.changed()).await.unwrap();
+    let stats = client.stats.borrow().clone();
+    assert_eq!(stats.phase(), Phase::Seeding);
+    assert_eq!((stats.connected_peers, stats.left), (0, 0));
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn seeding_is_published_without_a_tick() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let config = config(&folder).with_tick_interval(NEVER);
+    let mut client = Client::start(open(&one_file(), config), network.join(2));
+
+    client.find(node.addr).await;
+    let mut peer = Peer::accept(&node).await;
+    let requests = peer.offer_all().await;
+    peer.deliver(&requests).await;
+
+    client.completes().await;
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn the_last_blocks_of_a_peer_that_hangs_up_count() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let mut client = Client::start(open(&one_file(), config(&folder)), network.join(2));
+
+    client.find(node.addr).await;
+    let mut peer = Peer::accept(&node).await;
+    let requests = peer.offer_all().await;
+    peer.deliver(&requests).await;
+    drop(peer);
+
+    client.completes().await;
+    client.stop().await;
+    assert_same_md5(&folder.path().join(ALICE), &alice());
+}
+
+#[tokio::test]
+async fn a_corrupt_piece_is_downloaded_again() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let mut client = Client::start(open(&one_file(), config(&folder)), network.join(2));
+
+    client.find(node.addr).await;
+    let mut peer = Peer::accept(&node).await;
+    let requests = peer.offer_all().await;
+    let (first, others) = requests.split_first().unwrap();
+    peer.send(Message::Block {
+        piece: first.piece,
+        offset: first.offset,
+        data: vec![0; first.length].into(),
+    })
+    .await;
+    peer.deliver(others).await;
+    let again = peer.requests(1).await;
+    assert_eq!(again[0].piece, first.piece);
+    let rest = peer.requests(1).await;
+    peer.deliver(&[again, rest].concat()).await;
+
+    client.completes().await;
+    client.stop().await;
+    assert_same_md5(&folder.path().join(ALICE), &alice());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_dials_us_has_to_shake_hands_in_time() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let config = config(&folder);
+    let limit = config.connect_timeout;
+    let client = Client::start(open(&one_file(), config), node);
+
+    let mut silent = network.join(2).dial(addr).await.unwrap();
+    let dialed = Instant::now();
+    let mut received = Vec::new();
+    let hung_up = timeout(limit + SECOND, silent.read_to_end(&mut received));
+    hung_up.await.expect("the client still waits").unwrap();
+
+    assert!(dialed.elapsed() >= limit, "after {:?}", dialed.elapsed());
+    client.stop().await;
+}
+
+/// A transport on which nobody dials us, and that connects us to whatever the test
+/// likes, whenever it likes
+struct Dialer<F> {
+    connect: F,
+    dialed: UnboundedSender<SocketAddr>,
+}
+
+impl<S, F, Connecting> Transport for Dialer<F>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Connecting + Send + Sync + 'static,
+    Connecting: Future<Output = S> + Send,
+{
+    type Stream = S;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<S> {
+        self.dialed.send(addr).unwrap();
+        Ok((self.connect)().await)
+    }
+
+    async fn accept(&self) -> io::Result<(S, SocketAddr)> {
+        std::future::pending().await
+    }
+}
+
+/// The client dials an address again when it is found again, after a connection
+/// that `connect` makes has failed in less than `time`. Until then, it does not.
+async fn is_dialed_again<S, F, Connecting>(connect: F, time: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Connecting + Send + Sync + 'static,
+    Connecting: Future<Output = S> + Send + 'static,
+{
+    let folder = folder();
+    let (dialed, mut dials) = mpsc::unbounded_channel();
+    let config = config(&folder).with_tick_interval(SECOND);
+    let client = Client::start(open(&one_file(), config), Dialer { connect, dialed });
+    let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
+
+    for _ in 0..3 {
+        client.find(addr).await;
+        assert_eq!(soon(dials.recv()).await, Some(addr));
+        sleep(time).await;
+        assert!(dials.is_empty(), "dialed without being found");
+    }
+    let stats = client.stop().await;
+    assert_eq!(stats.connected_peers, 0);
+}
+
+/// Just over the time that connecting may take in all
+const TOO_LONG: Duration = Duration::from_secs(11);
+
+#[tokio::test(start_paused = true)]
+async fn an_address_is_dialed_again_when_a_dial_never_ends() {
+    let never = std::future::pending::<DuplexStream>;
+    is_dialed_again(never, TOO_LONG).await;
+}
+
+/// Connects after `time`, to a peer that says nothing
+fn silent_after(time: Duration) -> impl Fn() -> BoxFuture<'static, DuplexStream> {
+    let peers = Mutex::new(Vec::new());
+    move || {
+        let (ours, theirs) = duplex(1024);
+        peers.lock().unwrap().push(theirs);
+        Box::pin(async move {
+            sleep(time).await;
+            ours
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_that_never_answers_is_dialed_again() {
+    is_dialed_again(silent_after(Duration::ZERO), TOO_LONG).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_dial_and_the_handshake_share_one_time_limit() {
+    is_dialed_again(silent_after(6 * SECOND), TOO_LONG).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_is_dialed_again_after_a_panic_in_dial() {
+    async fn panics() -> DuplexStream {
+        panic!("this is part of the test")
+    }
+    is_dialed_again(panics, SECOND).await;
+}
+
+/// A connection that fails in the worst way
+struct PanicsOnRead;
+
+impl AsyncRead for PanicsOnRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        panic!("this is part of the test")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_address_is_dialed_again_after_a_panic_in_the_session() {
+    let mut handshake = Vec::new();
+    Peer::handshake().encode(&mut handshake).await.unwrap();
+    let connect = move || {
+        let reader = Cursor::new(handshake.clone()).chain(PanicsOnRead);
+        std::future::ready(join(reader, sink()))
+    };
+    is_dialed_again(connect, SECOND).await;
+}
+
+/// A node that can't accept at first
+struct Flaky {
+    node: Node,
+    /// Makes the error, or panics
+    fail: fn() -> io::Error,
+    failures_left: AtomicUsize,
+    /// When `accept` was called
+    calls: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Transport for Flaky {
+    type Stream = DuplexStream;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
+        self.node.dial(addr).await
+    }
+
+    async fn accept(&self) -> io::Result<Dialed> {
+        self.calls.lock().unwrap().push(Instant::now());
+        let one_less = |left: usize| left.checked_sub(1);
+        let order = Ordering::Relaxed;
+        match self.failures_left.fetch_update(order, order, one_less) {
+            Ok(_) => Err((self.fail)()),
+            Err(_) => self.node.accept().await,
+        }
+    }
+}
+
+/// Accepting goes on when it failed with `fail`, but not at once.
+async fn accepts_after(fail: fn() -> io::Error) {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let calls = Arc::default();
+    let transport = Flaky {
+        node,
+        fail,
+        failures_left: AtomicUsize::new(3),
+        calls: Arc::clone(&calls),
+    };
+    let client = Client::start(open(&one_file(), config(&folder)), transport);
+
+    let mut peer = Peer::dial(&network.join(2), addr).await;
+
+    assert!(matches!(peer.received().await, Message::Bitfield(_)));
+    let calls = std::mem::take(&mut *calls.lock().unwrap());
+    let waits: Vec<_> = calls.windows(2).map(|calls| calls[1] - calls[0]).collect();
+    assert!(waits.len() >= 3);
+    assert!(
+        waits[..3].iter().all(|wait| *wait >= SECOND),
+        "waited {waits:?}"
+    );
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepting_goes_on_after_an_error() {
+    accepts_after(|| io::Error::other("this is part of the test")).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepting_goes_on_after_a_panic() {
+    accepts_after(|| panic!("this is part of the test")).await;
+}
+
+/// Lets `running` go on until `what` is done. In between, it stands still.
+async fn meanwhile<R>(
+    running: Pin<&mut impl Future<Output = Result<()>>>,
+    what: impl Future<Output = R>,
+) -> R {
+    tokio::select! {
+        result = running => panic!("the client ended: {result:?}"),
+        done = what => done,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocks_that_wait_when_a_tick_is_late_came_in_time() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let mut config = Config::new(folder.path().into());
+    // So that the client has no other reason to send something
+    config.session.keep_alive_interval = NEVER;
+    let stall_timeout = config.swarm.stall_timeout;
+    let torrent = open(&one_file(), config);
+    let (stats, _) = watch::channel(torrent.stats());
+    let (found, found_rx) = mpsc::channel(1);
+    let transport = Arc::new(network.join(2));
+    let mut running = pin!(run(
+        torrent,
+        transport,
+        found_rx,
+        stats,
+        CancellationToken::new()
+    ));
+
+    found.send(node.addr).await.unwrap();
+    let (mut peer, requests) = meanwhile(running.as_mut(), async {
+        let mut peer = Peer::accept(&node).await;
+        let requests = peer.offer_all().await;
+        (peer, requests)
+    })
+    .await;
+
+    // Several times, because it may be luck. The last piece stays out of it: once
+    // a piece is stored, the client has something to say.
+    for block in requests.chunks(2).map(|piece| piece[0]).take(5) {
+        peer.deliver(&[block]).await;
+        sleep(stall_timeout + SECOND).await;
+        let answer = timeout(3 * SECOND, peer.messages.next());
+        let answer = meanwhile(running.as_mut(), answer).await;
+        assert!(answer.is_err(), "the client sent {answer:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_ticks_are_not_made_up_for() {
+    let folder = folder();
+    let torrent = open(&one_file(), Config::new(folder.path().into()));
+    let (stats, mut published) = watch::channel(torrent.stats());
+    // Nobody looks for peers any more, which is no reason to end
+    let (_, found) = mpsc::channel(1);
+    let transport = Arc::new(Network::default().join(1));
+    let stop = CancellationToken::new();
+    let mut running = pin!(run(torrent, transport, found, stats, stop));
+
+    let changed = meanwhile(running.as_mut(), published.changed());
+    changed.await.unwrap();
+    sleep(10 * SECOND + SECOND / 2).await;
+    let late = Instant::now();
+    let changed = meanwhile(running.as_mut(), published.changed());
+    changed.await.unwrap();
+    assert_eq!(late.elapsed(), Duration::ZERO);
+    let changed = meanwhile(running.as_mut(), published.changed());
+    changed.await.unwrap();
+    assert!(late.elapsed() >= SECOND, "after {:?}", late.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ticks_go_on_while_events_never_stop() {
+    // So many pieces that the client needs longer for a bitfield than the peers
+    const TOTAL_PIECES: usize = 10_000;
+    let mut metainfo = one_file();
+    metainfo.info.piece_length = 1;
+    metainfo.info.piece_hashes = vec![Sha1([0; 20]); TOTAL_PIECES];
+    metainfo.info.file_layout = FileLayout::SingleFile {
+        name: ALICE.into(),
+        size: TOTAL_PIECES,
+        md5sum: None,
+    };
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let mut client = Client::start(open(&metainfo, config(&folder)), node);
+
+    let mut flood = JoinSet::new();
+    for number in 2..6 {
+        let mut peer = Peer::dial(&network.join(number), addr).await;
+        flood.spawn(async move {
+            let bitfield = Message::Bitfield(BitSet::from_bytes(&[0xff; TOTAL_PIECES / 8]));
+            while peer.messages.send(bitfield.clone()).await.is_ok() {}
+        });
+    }
+    let connected = client.stats.wait_for(|stats| stats.connected_peers == 4);
+    soon(connected).await.unwrap();
+
+    for _ in 0..3 {
+        soon(client.stats.changed()).await.unwrap();
+    }
+    client.stop().await;
+}
+
+/// Occupies the only thread for blocking work, as a slow disk would.
+struct SlowDisk {
+    /// Dropping this gives the thread back
+    _busy: std::sync::mpsc::Sender<()>,
+}
+
+impl SlowDisk {
+    /// Returns when all the work before this is done, and the thread is occupied.
+    async fn occupy() -> Self {
+        Self::queue().await.unwrap()
+    }
+
+    /// Goes behind the work that is waiting now.
+    fn queue() -> oneshot::Receiver<Self> {
+        let (started, has_started) = oneshot::channel();
+        spawn_blocking(move || {
+            let (busy, wait) = std::sync::mpsc::channel();
+            if started.send(Self { _busy: busy }).is_ok() {
+                let _ = wait.recv();
+            }
+        });
+        has_started
+    }
+
+    /// A client that got every block from a peer, and that waits for this disk with
+    /// all of its pieces. The peer stays connected.
+    async fn holds_up(&self, metainfo: &Metainfo, config: Config) -> (Client<Node>, Peer) {
+        let network = Network::default();
+        let node = network.join(1);
+        let mut client = Client::start(open(metainfo, config), network.join(2));
+        client.find(node.addr).await;
+        let mut peer = Peer::accept(&node).await;
+        let requests = peer.offer_all().await;
+        peer.deliver(&requests).await;
+        client.has_downloaded(ALICE_SIZE).await;
+        // Until the client has done all it can
+        sleep(5 * TICK).await;
+        assert_eq!(client.stats.borrow().completed_pieces, 0);
+        (client, peer)
+    }
+}
+
+/// Runs a test with a single thread for blocking work.
+fn with_one_blocking_thread(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+#[test]
+fn stopping_waits_for_the_complete_pieces() {
+    with_one_blocking_thread(async {
+        let folder = folder();
+        let disk = SlowDisk::occupy().await;
+        let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
+        let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
+
+        client.stop.cancel();
+        let ended = timeout(10 * TICK, &mut client.running).await;
+        assert!(ended.is_err(), "ended before the pieces were written");
+
+        drop(disk);
+        let stats = client.stop().await;
+        assert_eq!((stats.completed_pieces, stats.left), (6, 0));
+        assert_same_md5(&folder.path().join(ALICE), &alice());
+    });
+}
+
+#[test]
+fn only_so_many_pieces_are_stored_at_the_same_time() {
+    with_one_blocking_thread(async {
+        let folder = folder();
+        let disk = SlowDisk::occupy().await;
+        let two = NonZeroUsize::new(2).unwrap();
+        let config = config(&folder).with_max_concurrent_stores(two);
+        let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
+
+        // Such as the read of an upload. It waits for no more than two pieces.
+        let read = SlowDisk::queue();
+        drop(disk);
+        let read = soon(read).await.unwrap();
+        assert_eq!(pieces_on_disk(&folder).len(), 2);
+
+        drop(read);
+        client.completes().await;
+        client.stop().await;
+    });
+}
+
+/// A folder for the three files, where the first has other contents and is
+/// read-only. Pieces 0 and 1 can't be written.
+fn folder_with_read_only_part() -> TempDir {
+    let folder = folder();
+    let part1 = folder.path().join("alice/part1.txt");
+    std::fs::create_dir_all(part1.parent().unwrap()).unwrap();
+    std::fs::write(&part1, vec![b'x'; 40_000]).unwrap();
+    std::fs::set_permissions(&part1, Permissions::from_mode(0o444)).unwrap();
+    folder
+}
+
+/// The client ends because of the read-only file, but the pieces that are not in it
+/// are written.
+async fn ends_with_the_failed_write(client: Client<Node>, folder: &TempDir) {
+    let (result, stats) = client.ends().await;
+    let err = format!("{:#}", result.unwrap_err());
+    let part1 = folder.path().join("alice/part1.txt");
+    assert!(err.contains("failed to store piece 0"), "{err}");
+    assert!(err.contains(part1.to_str().unwrap()), "{err}");
+    assert_eq!(stats.completed_pieces, 4);
+    let part3 = folder.path().join("alice/part3.txt");
+    assert_same_md5(&part3, &alice()[140_000..]);
+}
+
+#[test]
+fn a_piece_that_cant_be_written_ends_the_client() {
+    with_one_blocking_thread(async {
+        let folder = folder_with_read_only_part();
+        let disk = SlowDisk::occupy().await;
+        let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
+        let (client, _peer) = disk.holds_up(&three_files(), config).await;
+
+        drop(disk);
+        ends_with_the_failed_write(client, &folder).await;
+    });
+}
+
+#[test]
+fn a_write_that_fails_after_the_stop_is_returned() {
+    with_one_blocking_thread(async {
+        let folder = folder_with_read_only_part();
+        let disk = SlowDisk::occupy().await;
+        let config = config(&folder).with_max_concurrent_stores(NonZeroUsize::MIN);
+        let (client, mut peer) = disk.holds_up(&three_files(), config).await;
+
+        client.stop.cancel();
+        // So the client has noticed
+        peer.is_left().await;
+        drop(disk);
+        ends_with_the_failed_write(client, &folder).await;
+    });
+}
+
+#[test]
+fn dropping_it_leaves_no_piece_for_later() {
+    with_one_blocking_thread(async {
+        let folder = folder();
+        let disk = SlowDisk::occupy().await;
+        let two = NonZeroUsize::new(2).unwrap();
+        let config = config(&folder).with_max_concurrent_stores(two);
+        let (mut client, mut peer) = disk.holds_up(&one_file(), config).await;
+
+        client.running.abort();
+        assert!(soon(&mut client.running).await.unwrap_err().is_cancelled());
+        peer.is_left().await;
+        // Behind the two pieces that wait for the thread
+        let after = SlowDisk::queue();
+        drop(disk);
+        let _after = soon(after).await.unwrap();
+        assert_eq!(pieces_on_disk(&folder), Vec::<usize>::new());
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocks_that_wait_when_it_stops_are_stored() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    // A tick would handle all that waits, before the client looks at `stop`
+    let config = config(&folder).with_tick_interval(NEVER);
+    let torrent = open(&one_file(), config);
+    let (stats, published) = watch::channel(torrent.stats());
+    let (found, found_rx) = mpsc::channel(1);
+    let transport = Arc::new(network.join(2));
+    let stop = CancellationToken::new();
+    let mut running = pin!(run(torrent, transport, found_rx, stats, stop.clone()));
+
+    found.send(node.addr).await.unwrap();
+    let (mut peer, requests) = meanwhile(running.as_mut(), async {
+        let mut peer = Peer::accept(&node).await;
+        let requests = peer.offer_all().await;
+        (peer, requests)
+    })
+    .await;
+    // Enough before the blocks that the client looks at `stop` first
+    for _ in 0..100 {
+        peer.send(Message::Interested).await;
+    }
+    peer.deliver(&requests).await;
+    // The session is over by then, so waiting for its end is not what saves the blocks
+    drop(peer);
+    // Until all of it is in the queue
+    sleep(SECOND).await;
+    assert_eq!(published.borrow().downloaded, 0);
+
+    stop.cancel();
+    soon(running).await.unwrap();
+
+    assert_eq!(published.borrow().completed_pieces, 6);
+    assert_same_md5(&folder.path().join(ALICE), &alice());
+}
+
+#[tokio::test]
+async fn stopping_doesnt_wait_for_busy_peers() {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let torrent = open(&one_file(), config(&folder));
+    let (stats, published) = watch::channel(torrent.stats());
+    let (_found, found) = mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let mut running = pin!(run(torrent, Arc::new(node), found, stats, stop.clone()));
+
+    let mut peers = Vec::new();
+    for number in 2..5 {
+        let node = network.join(number);
+        let connecting = async {
+            let mut peer = Peer::dial(&node, addr).await;
+            peer.send(Message::Interested).await;
+            while peer.received().await != Message::Unchoke {}
+            peer
+        };
+        peers.push(meanwhile(running.as_mut(), connecting).await);
+    }
+    // From here on, nobody handles events. The first peer sends more than fit in
+    // the queue.
+    let (busy, uploading) = peers.split_first_mut().unwrap();
+    for _ in 0..2 * EVENTS_BUFFER {
+        busy.send(Message::Interested).await;
+    }
+    sleep(5 * TICK).await;
+    // The sessions of the others have uploads to report, and no room for that
+    for peer in uploading {
+        for piece in 0..5 {
+            let block = WireRange::new(piece, 0, 16 * 1024);
+            peer.send(Message::Request(block)).await;
+            assert!(matches!(peer.received().await, Message::Block { .. }));
+        }
+    }
+
+    stop.cancel();
+    soon(running).await.unwrap();
+
+    let stats = published.borrow();
+    assert_eq!(stats.connected_peers, 0);
+    assert_eq!(stats.uploaded, 2 * 5 * 16 * 1024);
+}
+
+/// A client with a session and with two unfinished handshakes: one with a peer that
+/// it dialed, and one with a peer that dialed it. Also returns the peers' ends.
+async fn busy_client(folder: &TempDir) -> (Client<Node>, Peer, [DuplexStream; 2]) {
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let mut config = config(folder);
+    config.connect_timeout = NEVER;
+    let mut client = Client::start(open(&one_file(), config), node);
+
+    let (other, silent) = (network.join(2), network.join(3));
+    let dialed_us = silent.dial(addr).await.unwrap();
+    client.find(silent.addr).await;
+    let (dialed, _) = soon(silent.accept()).await.unwrap();
+    let peer = Peer::dial(&other, addr).await;
+    let connected = client.stats.wait_for(|stats| stats.connected_peers == 1);
+    soon(connected).await.unwrap();
+    (client, peer, [dialed_us, dialed])
+}
+
+async fn assert_hung_up(mut peer: Peer, silent: [DuplexStream; 2]) {
+    peer.is_left().await;
+    for mut stream in silent {
+        let mut received = Vec::new();
+        soon(stream.read_to_end(&mut received)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stopping_ends_sessions_and_handshakes() {
+    let folder = folder();
+    let (client, peer, silent) = busy_client(&folder).await;
+    client.stop().await;
+    assert_hung_up(peer, silent).await;
+}
+
+#[tokio::test]
+async fn dropping_it_ends_everything() {
+    let folder = folder();
+    let (client, peer, silent) = busy_client(&folder).await;
+    client.running.abort();
+    assert_hung_up(peer, silent).await;
+    // The tasks that dial and accept have the others
+    soon(async {
+        while Arc::strong_count(&client.transport) > 1 {
+            sleep(TICK).await;
+        }
+    })
+    .await;
+}

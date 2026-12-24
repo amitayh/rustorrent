@@ -1,0 +1,105 @@
+//! How we reach peers, and how they reach us.
+
+use std::io;
+use std::net::{Ipv6Addr, SocketAddr};
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Makes connections to peers. The rest of the client only sees the byte streams.
+///
+/// Both ways are in one trait, because some transports use one socket for both.
+pub trait Transport: Send + Sync + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// Connects to the peer at `addr`. The caller limits the time, and drops this
+    /// when it is up.
+    fn dial(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+
+    /// Waits for the next peer that connects to us. Returns its address too. The
+    /// caller waits for one after the other, and doesn't give up on one halfway.
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
+}
+
+pub struct Tcp {
+    listener: TcpListener,
+}
+
+impl Tcp {
+    /// Listens on `port` of all our addresses, IPv6 and IPv4. If it is 0, on a port
+    /// that is free: [`Self::port`] says which.
+    pub async fn bind(port: u16) -> io::Result<Self> {
+        let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await?;
+        Ok(Self { listener })
+    }
+
+    /// The port that peers can connect to.
+    pub fn port(&self) -> io::Result<u16> {
+        Ok(self.listener.local_addr()?.port())
+    }
+}
+
+impl Transport for Tcp {
+    type Stream = TcpStream;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        TcpStream::connect(addr).await
+    }
+
+    async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        let (stream, addr) = self.listener.accept().await?;
+        // An IPv4 peer shows up here as `::ffff:1.2.3.4`, but trackers and the DHT
+        // call it `1.2.3.4`
+        let ipv4 = match addr {
+            SocketAddr::V4(_) => None,
+            SocketAddr::V6(addr) => addr.ip().to_ipv4_mapped(),
+        };
+        let addr = ipv4.map_or(addr, |ip| (ip, addr.port()).into());
+        Ok((stream, addr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV6};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// Each side has the same address for the side that dials.
+    async fn connects_over(loopback: impl Into<SocketAddr>) {
+        let ours = Tcp::bind(0).await.unwrap();
+        let theirs = Tcp::bind(0).await.unwrap();
+
+        let mut addr = loopback.into();
+        addr.set_port(theirs.port().unwrap());
+        let mut dialed = ours.dial(addr).await.unwrap();
+        let (mut accepted, from) = theirs.accept().await.unwrap();
+        assert_eq!(from, dialed.local_addr().unwrap());
+
+        dialed.write_all(b"ping").await.unwrap();
+        let mut received = [0; 4];
+        accepted.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"ping");
+    }
+
+    #[tokio::test]
+    async fn connects_over_ipv4() {
+        connects_over((Ipv4Addr::LOCALHOST, 0)).await;
+    }
+
+    #[tokio::test]
+    async fn connects_over_ipv6() {
+        connects_over((Ipv6Addr::LOCALHOST, 0)).await;
+    }
+
+    /// Such an address means nothing without its scope id. macOS has one on loopback,
+    /// `fe80::1%lo0`, but Linux does not.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn connects_over_a_link_local_address() {
+        let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        connects_over(SocketAddrV6::new(ip, 0, 0, 1)).await;
+    }
+}

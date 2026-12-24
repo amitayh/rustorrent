@@ -3,6 +3,7 @@ use std::time::Duration;
 use size::Size;
 
 use crate::core::{RollingRate, TransferRate};
+use crate::geometry::{Geometry, PieceSet};
 
 /// Rates are averages over this long, so that they follow a peer's speed but not
 /// every pause.
@@ -34,13 +35,38 @@ pub enum Phase {
     Seeding,
 }
 
-impl Stats {
-    pub fn phase(&self) -> Phase {
-        if self.completed_pieces == self.total_pieces {
-            Phase::Seeding
+impl Phase {
+    pub fn new(completed_pieces: usize, total_pieces: usize) -> Self {
+        if completed_pieces == total_pieces {
+            Self::Seeding
         } else {
-            Phase::Leeching
+            Self::Leeching
         }
+    }
+}
+
+impl Stats {
+    /// How things are when we have the pieces in `have`, and no peers yet.
+    pub fn new(geometry: &Geometry, have: &PieceSet) -> Self {
+        let left = geometry
+            .pieces()
+            .filter(|piece| !have.contains(*piece))
+            .map(|piece| geometry.piece_size(piece) as u64)
+            .sum();
+        Self {
+            total_pieces: geometry.total_pieces(),
+            completed_pieces: have.len(),
+            connected_peers: 0,
+            left,
+            downloaded: 0,
+            uploaded: 0,
+            download_rate: TransferRate::from_bps(0.0),
+            upload_rate: TransferRate::from_bps(0.0),
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        Phase::new(self.completed_pieces, self.total_pieces)
     }
 
     pub fn completed_percentage(&self) -> f64 {

@@ -1,5 +1,7 @@
 mod config;
 mod context;
+#[allow(dead_code)]
+mod event_loop;
 mod notification;
 mod stats;
 mod timers;
