@@ -59,12 +59,12 @@ impl ActivePieces {
         self.get_mut(piece).peers_with_piece.insert(addr);
     }
 
-    pub fn peer_disconnected(&mut self, index: usize, addr: &SocketAddr) {
-        let piece = self.get_mut(index);
-        assert!(
-            piece.peers_with_piece.remove(addr),
-            "peer should have piece"
-        );
+    /// `addr` disconnected: no piece being downloaded has it any more. A piece
+    /// stays active even with no peers left, so its progress is kept.
+    pub fn peer_disconnected(&mut self, addr: &SocketAddr) {
+        for piece in self.pieces.values_mut() {
+            piece.peers_with_piece.remove(addr);
+        }
     }
 
     pub fn contains(&self, piece: usize) -> bool {

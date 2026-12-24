@@ -30,8 +30,8 @@ impl PickStrategy for EndGame {
         false
     }
 
-    fn peer_lost_piece(&mut self, piece: usize, _addr: &SocketAddr) {
-        unreachable!("in end game, piece {piece} we still need must be active");
+    fn peer_disconnected(&mut self, _addr: &SocketAddr) {
+        // Every piece we still need is active, and the picker handles those
     }
 
     fn piece_failed(

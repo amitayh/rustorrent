@@ -184,17 +184,9 @@ impl PiecePicker {
 
     pub fn peer_disconnected(&mut self, addr: &SocketAddr) {
         self.drop_all_requests(addr);
-        if let Some(peer) = self.peers.remove(addr) {
-            // Remove peer association form its pieces
-            for piece in &peer.has_pieces {
-                if self.active.contains(piece) {
-                    // Active pieces stay active even with no peers left, so download
-                    // progress is kept and a peer announcing the piece later resumes it.
-                    self.active.peer_disconnected(piece, addr);
-                } else {
-                    self.strategy.peer_lost_piece(piece, addr);
-                }
-            }
+        if self.peers.remove(addr).is_some() {
+            self.active.peer_disconnected(addr);
+            self.strategy.peer_disconnected(addr);
         }
     }
 

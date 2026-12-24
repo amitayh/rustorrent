@@ -22,8 +22,8 @@ pub trait PickStrategy {
     /// if we do not need it (we have it already).
     fn peer_has_piece(&mut self, piece: usize, addr: SocketAddr) -> bool;
 
-    /// A peer that had `piece`, which is not being downloaded, disconnected.
-    fn peer_lost_piece(&mut self, piece: usize, addr: &SocketAddr);
+    /// A peer disconnected: it no longer has any of the pieces not started yet.
+    fn peer_disconnected(&mut self, addr: &SocketAddr);
 
     /// `piece` failed verification, and the peers in `peers_with_piece` have
     /// it: it is to be downloaded again from scratch, either queued or started
@@ -89,10 +89,10 @@ impl PickStrategy for Strategy {
         }
     }
 
-    fn peer_lost_piece(&mut self, piece: usize, addr: &SocketAddr) {
+    fn peer_disconnected(&mut self, addr: &SocketAddr) {
         match self {
-            Strategy::RarestFirst(strategy) => strategy.peer_lost_piece(piece, addr),
-            Strategy::EndGame(strategy) => strategy.peer_lost_piece(piece, addr),
+            Strategy::RarestFirst(strategy) => strategy.peer_disconnected(addr),
+            Strategy::EndGame(strategy) => strategy.peer_disconnected(addr),
         }
     }
 

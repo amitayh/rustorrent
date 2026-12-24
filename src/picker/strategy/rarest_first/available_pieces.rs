@@ -5,8 +5,6 @@ use std::{
 
 use bit_set::BitSet;
 
-use super::availability::Availability;
-
 /// Tracks pieces that are available from peers but not yet selected for download.
 ///
 /// A piece's rarity is the count of peers that have it, kept next to each
@@ -23,7 +21,8 @@ pub struct AvailablePieces {
 }
 
 /// The pieces one peer has, with their number: `BitSet::is_empty` and `len` scan
-/// the words, and a peer losing its pieces in order would make that quadratic.
+/// the words, and `take_next` removing a peer's pieces one at a time would make
+/// that quadratic.
 #[derive(Debug, Default)]
 struct PeerPieces {
     pieces: BitSet,
@@ -102,25 +101,24 @@ impl AvailablePieces {
         }
     }
 
-    pub fn peer_disconnected(&mut self, index: usize, addr: &SocketAddr) -> Availability {
-        let pieces = self
-            .peers
-            .get_mut(addr)
-            .unwrap_or_else(|| panic!("unknown peer {addr} lost piece {index}"));
-        assert!(pieces.remove(index), "{addr} should have piece {index}");
-        if pieces.is_empty() {
-            self.peers.remove(addr);
+    /// `addr` disconnected: it no longer counts toward the rarity of its pieces.
+    /// Returns, in index order, the pieces no peer has any more. A peer with no
+    /// available pieces (all started, or none announced) changes nothing.
+    pub fn peer_disconnected(&mut self, addr: &SocketAddr) -> Vec<usize> {
+        let Some(pieces) = self.peers.remove(addr) else {
+            return Vec::new();
+        };
+        let mut orphans = Vec::new();
+        for index in &pieces.pieces {
+            let count = &mut self.counts[index];
+            *count = count
+                .checked_sub(1)
+                .expect("peer count below zero for piece");
+            if *count == 0 {
+                orphans.push(index);
+            }
         }
-        let count = &mut self.counts[index];
-        *count = count
-            .checked_sub(1)
-            .expect("peer count below zero for piece");
-        if *count == 0 {
-            // No more peers have this piece, it should no longer be considered "available"
-            Availability::Orphan
-        } else {
-            Availability::Available
-        }
+        orphans
     }
 
     /// Remove the rarest piece that `addr` has, and return it with the peers that
@@ -224,10 +222,8 @@ mod tests {
         // Peer #3 has piece 1
         pieces.peer_has_piece(1, peer(3));
 
-        // Peer #1 loses everything
-        pieces.peer_disconnected(0, &peer(1));
-        pieces.peer_disconnected(1, &peer(1));
-        pieces.peer_disconnected(2, &peer(1));
+        // Peer #1 disconnects: only piece 2 was its alone
+        assert_eq!(pieces.peer_disconnected(&peer(1)), vec![2]);
 
         // Piece 0 is now the rarest: one peer has it, two have piece 1
         assert_eq!(next_index(&mut pieces, &peer(2)), Some(0));
@@ -293,7 +289,7 @@ mod tests {
         let mut pieces = AvailablePieces::new(16);
         pieces.peer_has_piece(0, peer(1));
 
-        assert_eq!(pieces.peer_disconnected(0, &peer(1)), Availability::Orphan);
+        assert_eq!(pieces.peer_disconnected(&peer(1)), vec![0]);
         assert!(pieces.is_empty());
         assert_eq!(pieces.take_next(&peer(1)), None);
     }
@@ -323,40 +319,34 @@ mod tests {
         pieces.peer_has_piece(0, peer(1));
         pieces.peer_has_piece(0, peer(2));
 
-        assert_eq!(
-            pieces.peer_disconnected(0, &peer(1)),
-            Availability::Available
-        );
-        assert_eq!(pieces.peer_disconnected(0, &peer(2)), Availability::Orphan);
+        assert_eq!(pieces.peer_disconnected(&peer(1)), Vec::<usize>::new());
+        assert_eq!(pieces.peer_disconnected(&peer(2)), vec![0]);
         assert!(!pieces.contains(0));
     }
 
     #[test]
-    fn duplicate_announcement_is_lost_once() {
+    fn piece_announced_twice_is_orphaned_by_one_disconnect() {
         let mut pieces = AvailablePieces::new(16);
         pieces.peer_has_piece(0, peer(1));
         pieces.peer_has_piece(0, peer(1));
 
-        assert_eq!(pieces.peer_disconnected(0, &peer(1)), Availability::Orphan);
+        assert_eq!(pieces.peer_disconnected(&peer(1)), vec![0]);
         assert!(pieces.is_empty());
         assert!(!pieces.contains(0));
         assert_eq!(pieces.take_next(&peer(1)), None);
     }
 
     #[test]
-    fn failed_piece_is_lost_peer_by_peer() {
+    fn failed_piece_is_orphaned_once_its_last_peer_disconnects() {
         let mut pieces = AvailablePieces::new(16);
         pieces.insert(AvailablePiece {
             index: 3,
             peers_with_piece: HashSet::from([peer(1), peer(2)]),
         });
 
-        assert_eq!(
-            pieces.peer_disconnected(3, &peer(1)),
-            Availability::Available
-        );
+        assert_eq!(pieces.peer_disconnected(&peer(1)), Vec::<usize>::new());
         assert!(pieces.contains(3));
-        assert_eq!(pieces.peer_disconnected(3, &peer(2)), Availability::Orphan);
+        assert_eq!(pieces.peer_disconnected(&peer(2)), vec![3]);
         assert!(!pieces.contains(3));
         assert!(pieces.is_empty());
     }
@@ -389,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_can_lose_another_piece_after_one_is_started() {
+    fn peer_disconnects_after_one_of_its_pieces_is_started() {
         let mut pieces = AvailablePieces::new(16);
         for index in [0, 1] {
             pieces.peer_has_piece(index, peer(1));
@@ -399,15 +389,30 @@ mod tests {
 
         assert_eq!(next_index(&mut pieces, &peer(1)), Some(0));
 
-        assert_eq!(
-            pieces.peer_disconnected(1, &peer(1)),
-            Availability::Available
-        );
-        assert_eq!(
-            pieces.peer_disconnected(1, &peer(2)),
-            Availability::Available
-        );
-        assert_eq!(pieces.peer_disconnected(1, &peer(3)), Availability::Orphan);
+        // Piece 0 is started, so only piece 1 can be orphaned
+        assert_eq!(pieces.peer_disconnected(&peer(1)), Vec::<usize>::new());
+        assert_eq!(pieces.peer_disconnected(&peer(2)), Vec::<usize>::new());
+        assert_eq!(pieces.peer_disconnected(&peer(3)), vec![1]);
+        assert!(pieces.is_empty());
+    }
+
+    #[test]
+    fn peer_with_no_available_pieces_disconnects_quietly() {
+        let mut pieces = AvailablePieces::new(16);
+        pieces.peer_has_piece(0, peer(1));
+
+        assert_eq!(pieces.peer_disconnected(&peer(2)), Vec::<usize>::new());
+        assert!(pieces.contains(0));
+    }
+
+    #[test]
+    fn orphans_are_listed_in_index_order() {
+        let mut pieces = AvailablePieces::new(16);
+        for index in [5, 1, 3] {
+            pieces.peer_has_piece(index, peer(1));
+        }
+
+        assert_eq!(pieces.peer_disconnected(&peer(1)), vec![1, 3, 5]);
         assert!(pieces.is_empty());
     }
 }

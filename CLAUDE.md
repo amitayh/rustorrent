@@ -91,7 +91,7 @@ The client follows an **event-driven architecture** where all operations flow th
 #### 3. **PiecePicker** (`src/picker/`)
 - **Purpose**: Picks which pieces to download and hands out their blocks to peers
 - **Ownership**: The picker owns what is in flight (`ActivePieces`, and each peer's assigned blocks); the strategy owns the pieces not started yet
-- **Strategy** (`picker/strategy/`): A `PickStrategy` tracks the pieces not started yet (announced, lost, failed) and chooses which to start and which blocks to request; the picker records them as requests. `Strategy` is an enum of the two:
+- **Strategy** (`picker/strategy/`): A `PickStrategy` tracks the pieces not started yet (announced, orphaned when their last peer disconnects, failed) and chooses which to start and which blocks to request; the picker records them as requests. `Strategy` is an enum of the two:
   - **RarestFirst**: Owns the orphan set and the pieces some peer has (`AvailablePieces`). Hands out blocks nobody is asked for, from active pieces first, then from the rarest piece the peer has
   - **EndGame**: Every missing piece is active, so it owns no pieces: a failed piece is started again at once. Hands out blocks nobody is asked for, then copies of blocks in flight at other peers (fewest requesters first, capped by `end_game_max_requesters`)
   - The picker switches to end game, one way, once every missing piece is started and every active piece has all its blocks requested
@@ -99,7 +99,6 @@ The client follows an **event-driven architecture** where all operations flow th
   - **ActivePieces**: Pieces currently being downloaded, with their unassigned and released blocks, and the requesters of each block in flight
   - **AvailablePieces** (in `rarest_first/`): Pieces that some peer has, as a count per piece and each peer's pieces as a bitset; picks the lowest count among the asking peer's pieces, ties to the lowest index
   - **BlockIter**: Iterates over the blocks of one piece
-  - **Availability** (in `rarest_first/`): Whether any peer has announced a piece (`Orphan` or `Available`)
 - **Invariant**: A block is in a peer's assigned blocks exactly when the peer is one of the block's requesters; a block is released only when its last requester lets go
 - **Key Methods** (named after what happened): `peer_unchoked()` and `block_downloaded()` assign blocks, `block_timed_out()` hands a block out again, `piece_completed()`, `piece_failed()` (the piece is requested again at once), `peer_choked()`, `peer_disconnected()`. They return `Requests`: blocks to request and requests to cancel, for any peer
 

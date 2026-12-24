@@ -1,4 +1,3 @@
-mod availability;
 mod available_pieces;
 
 use std::{collections::HashSet, net::SocketAddr};
@@ -9,7 +8,6 @@ use crate::client::TorrentContext;
 use crate::message::Block;
 use crate::picker::active_pieces::ActivePieces;
 use crate::picker::strategy::PickStrategy;
-use availability::Availability;
 use available_pieces::{AvailablePiece, AvailablePieces};
 
 /// Hands out blocks no peer is asked for yet: first from pieces already being
@@ -54,10 +52,8 @@ impl PickStrategy for RarestFirst {
         true
     }
 
-    fn peer_lost_piece(&mut self, piece: usize, addr: &SocketAddr) {
-        if self.available.peer_disconnected(piece, addr) == Availability::Orphan {
-            self.orphan.insert(piece);
-        }
+    fn peer_disconnected(&mut self, addr: &SocketAddr) {
+        self.orphan.extend(self.available.peer_disconnected(addr));
     }
 
     fn piece_failed(
@@ -169,7 +165,7 @@ mod tests {
         let mut strategy = rarest_first(&[0]);
         let mut active = active_pieces();
         strategy.peer_has_piece(0, peer(1));
-        strategy.peer_lost_piece(0, &peer(1));
+        strategy.peer_disconnected(&peer(1));
 
         // Nobody has announced it, so no peer can be asked for it
         let mut picked = Vec::new();
