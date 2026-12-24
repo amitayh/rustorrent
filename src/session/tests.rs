@@ -77,8 +77,9 @@ impl Session {
             settings: SessionSettings::default(),
         };
 
-        let handshake = Handshake::new(info.info_hash, PeerId::random());
-        let (ours, theirs) = tokio::join!(initiate(ours, &handshake), respond(theirs, &handshake));
+        let handshake = || Handshake::new(info.info_hash.clone(), PeerId::random());
+        let (us, them) = (handshake(), handshake());
+        let (ours, theirs) = tokio::join!(initiate(ours, &us), respond(theirs, &them));
         let theirs = theirs.unwrap().into_stream();
 
         let id = SessionIds::default().next_id();

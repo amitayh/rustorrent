@@ -10,7 +10,7 @@ use bit_set::BitSet;
 use futures::SinkExt;
 use futures::future::BoxFuture;
 use log::Level;
-use tokio::io::{AsyncReadExt, DuplexStream, ReadBuf, duplex, join, sink};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex, join, sink};
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
@@ -62,7 +62,9 @@ fn config(folder: &TempDir) -> Config {
         })
 }
 
+/// Every loop here runs one of these, so this starts the log too.
 fn open(metainfo: &Metainfo, config: Config) -> OpenTorrent {
+    Log::start();
     OpenTorrent::open(metainfo, config).unwrap()
 }
 
@@ -103,7 +105,6 @@ struct RunningLoop<T> {
 
 impl<T: Transport> RunningLoop<T> {
     fn start(torrent: OpenTorrent, transport: T) -> Self {
-        Log::start();
         let transport = Arc::new(transport);
         let (found, found_rx) = mpsc::channel(8);
         let (stats_tx, stats) = watch::channel(torrent.stats());
@@ -190,6 +191,7 @@ struct Node {
 }
 
 impl Transport for Node {
+    type Incoming = DuplexStream;
     type Stream = DuplexStream;
 
     async fn dial(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
@@ -209,6 +211,10 @@ impl Transport for Node {
         // gives up on this to do something else.
         sleep(3 * TICK).await;
         connection.ok_or(io::ErrorKind::NotConnected.into())
+    }
+
+    async fn complete(&self, incoming: DuplexStream) -> io::Result<DuplexStream> {
+        Ok(incoming)
     }
 }
 
@@ -373,6 +379,22 @@ async fn downloads_from_a_peer_that_dials_us() {
     seeder.stop().await;
 }
 
+/// The DHT also finds us, once we are announced there.
+#[tokio::test(start_paused = true)]
+async fn our_own_address_makes_no_peer() {
+    let folder = folder();
+    let node = Network::default().join(1);
+    let addr = node.addr;
+    let client = RunningLoop::start(open(&one_file(), config(&folder)), node);
+
+    client.find(addr).await;
+    // Much longer than it takes to connect
+    sleep(SECOND).await;
+
+    assert_eq!(client.stats.borrow().connected_peers, 0);
+    client.stop().await;
+}
+
 #[tokio::test]
 async fn the_first_stats_are_what_is_on_disk() {
     let folder = folder();
@@ -500,6 +522,7 @@ where
     F: Fn() -> Connecting + Send + Sync + 'static,
     Connecting: Future<Output = S> + Send,
 {
+    type Incoming = S;
     type Stream = S;
 
     async fn dial(&self, addr: SocketAddr) -> io::Result<S> {
@@ -509,6 +532,10 @@ where
 
     async fn accept(&self) -> io::Result<(S, SocketAddr)> {
         std::future::pending().await
+    }
+
+    async fn complete(&self, incoming: S) -> io::Result<S> {
+        Ok(incoming)
     }
 }
 
@@ -611,6 +638,7 @@ struct Flaky {
 }
 
 impl Transport for Flaky {
+    type Incoming = DuplexStream;
     type Stream = DuplexStream;
 
     async fn dial(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
@@ -625,6 +653,10 @@ impl Transport for Flaky {
             Ok(_) => Err((self.fail)()),
             Err(_) => self.node.accept().await,
         }
+    }
+
+    async fn complete(&self, incoming: DuplexStream) -> io::Result<DuplexStream> {
+        self.node.complete(incoming).await
     }
 }
 
@@ -664,6 +696,125 @@ async fn accepting_goes_on_after_an_error() {
 #[tokio::test(start_paused = true)]
 async fn accepting_goes_on_after_a_panic() {
     accepts_after(|| panic!("this is part of the test")).await;
+}
+
+/// A node that waits for a byte from everyone who dials it. The byte says how that
+/// goes on.
+struct Greeted(Node);
+
+const WELCOME: u8 = 1;
+const REFUSED: u8 = 2;
+const PANICS: u8 = 3;
+
+impl Transport for Greeted {
+    type Incoming = DuplexStream;
+    type Stream = DuplexStream;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
+        self.0.dial(addr).await
+    }
+
+    async fn accept(&self) -> io::Result<Dialed> {
+        self.0.accept().await
+    }
+
+    async fn complete(&self, mut incoming: DuplexStream) -> io::Result<DuplexStream> {
+        match incoming.read_u8().await? {
+            WELCOME => Ok(incoming),
+            PANICS => panic!("this is part of the test"),
+            _ => Err(io::Error::other("this is part of the test")),
+        }
+    }
+}
+
+/// A seeder that is [`Greeted`], and that others dial
+struct Greeter {
+    network: Network,
+    addr: SocketAddr,
+    client: RunningLoop<Greeted>,
+}
+
+impl Greeter {
+    fn start(folder: &TempDir, connect_timeout: Duration) -> Self {
+        let network = Network::default();
+        let node = network.join(1);
+        let addr = node.addr;
+        let mut config = config(folder);
+        config.connect_timeout = connect_timeout;
+        let client = RunningLoop::start(open(&one_file(), config), Greeted(node));
+        Self {
+            network,
+            addr,
+            client,
+        }
+    }
+
+    /// Dials it, and sends nothing yet.
+    async fn dial(&self) -> DuplexStream {
+        self.network.join(2).dial(self.addr).await.unwrap()
+    }
+
+    /// Fails unless another peer can connect in less than `limit`.
+    async fn serves_others_within(&self, limit: Duration) {
+        let connecting = async {
+            let mut stream = self.dial().await;
+            stream.write_u8(WELCOME).await.unwrap();
+            let handshaken = initiate(stream, &Peer::handshake()).await.unwrap();
+            let first = Peer::new(handshaken).received().await;
+            assert!(matches!(first, Message::Bitfield(_)));
+        };
+        let connected = timeout(limit, connecting).await;
+        connected.expect("the others hold it up");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_is_never_ready_to_talk_holds_up_nobody() {
+    let folder = folder_with_alice();
+    let limit = 10 * SECOND;
+    let greeter = Greeter::start(&folder, limit);
+    let dialed = Instant::now();
+    let silent = greeter.dial().await;
+    let mut slow = greeter.dial().await;
+
+    greeter.serves_others_within(SECOND).await;
+
+    // It is ready after a while, but then doesn't shake hands
+    sleep(limit / 2).await;
+    slow.write_u8(WELCOME).await.unwrap();
+    for mut stream in [silent, slow] {
+        let mut received = Vec::new();
+        let hung_up = timeout(limit, stream.read_to_end(&mut received));
+        hung_up.await.expect("the client still waits").unwrap();
+        let waited = dialed.elapsed();
+        assert!((limit..limit + SECOND).contains(&waited), "{waited:?}");
+    }
+    greeter.client.stop().await;
+}
+
+/// `byte` ends the connection that it is sent on, and nobody else notices.
+async fn ends_only_its_connection(byte: u8) {
+    let folder = folder_with_alice();
+    let greeter = Greeter::start(&folder, 10 * SECOND);
+    let mut stream = greeter.dial().await;
+    stream.write_u8(byte).await.unwrap();
+
+    greeter.serves_others_within(ACCEPT_RETRY).await;
+
+    let mut received = Vec::new();
+    soon(stream.read_to_end(&mut received)).await.unwrap();
+    assert_eq!(received, b"");
+    greeter.client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_before_a_peer_is_ready_doesnt_pause_accepting() {
+    ends_only_its_connection(REFUSED).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_before_a_peer_is_ready_doesnt_pause_accepting() {
+    ends_only_its_connection(PANICS).await;
 }
 
 /// Lets `running` go on until `what` is done. In between, it stands still.

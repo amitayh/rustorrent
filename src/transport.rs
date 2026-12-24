@@ -10,15 +10,33 @@ use tokio::net::{TcpListener, TcpStream};
 ///
 /// Both ways are in one trait, because some transports use one socket for both.
 pub trait Transport: Send + Sync + 'static {
+    /// A peer connected, but may not be ready to talk yet
+    type Incoming: Send + 'static;
+
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
-    /// Connects to the peer at `addr`. The caller limits the time, and drops this
-    /// when it is up.
+    /// Connects to the peer at `addr`, until both are ready to talk. The caller limits
+    /// the time, and drops this when it is up.
     fn dial(&self, addr: SocketAddr) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 
-    /// Waits for the next peer that connects to us. Returns its address too. The
-    /// caller waits for one after the other, and doesn't give up on one halfway.
-    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
+    /// Waits for the next peer that connects to us. Returns its address too.
+    ///
+    /// The caller waits for one after the other, with no time limit, and doesn't give
+    /// up on one halfway. So this must not wait for anything that the peer has to say:
+    /// a silent one would keep all the others out. [`Self::complete`] can wait for it.
+    ///
+    /// An error is about accepting as such. The caller pauses before it tries again.
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Incoming, SocketAddr)>> + Send;
+
+    /// Does what is left until a peer that connected to us is ready to talk, such as
+    /// exchanging keys with it.
+    ///
+    /// The caller does this for many peers at the same time. It limits the time for
+    /// each, and drops this when it is up. An error ends only this connection.
+    fn complete(
+        &self,
+        incoming: Self::Incoming,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
 }
 
 pub struct Tcp {
@@ -40,6 +58,7 @@ impl Tcp {
 }
 
 impl Transport for Tcp {
+    type Incoming = TcpStream;
     type Stream = TcpStream;
 
     async fn dial(&self, addr: SocketAddr) -> io::Result<TcpStream> {
@@ -56,6 +75,10 @@ impl Transport for Tcp {
         };
         let addr = ipv4.map_or(addr, |ip| (ip, addr.port()).into());
         Ok((stream, addr))
+    }
+
+    async fn complete(&self, incoming: TcpStream) -> io::Result<TcpStream> {
+        Ok(incoming)
     }
 }
 
@@ -75,7 +98,8 @@ mod tests {
         let mut addr = loopback.into();
         addr.set_port(theirs.port().unwrap());
         let mut dialed = ours.dial(addr).await.unwrap();
-        let (mut accepted, from) = theirs.accept().await.unwrap();
+        let (incoming, from) = theirs.accept().await.unwrap();
+        let mut accepted = theirs.complete(incoming).await.unwrap();
         assert_eq!(from, dialed.local_addr().unwrap());
 
         dialed.write_all(b"ping").await.unwrap();

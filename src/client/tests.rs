@@ -47,7 +47,10 @@ async fn soon<R>(what: impl Future<Output = R>) -> R {
 }
 
 /// Listens on a port that is free. Unchokes at every tick.
+///
+/// Every client here has one of these, so this starts the log too.
 fn config(folder: &TempDir, tick_interval: Duration) -> Config {
+    Log::start();
     Config::new(folder.path().into())
         .with_port(0)
         .with_tick_interval(tick_interval)
@@ -59,7 +62,6 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
 
 /// A client that finds peers only through the tracker.
 async fn start(metainfo: Metainfo, config: Config) -> Result<Client> {
-    Log::start();
     Client::start_with(metainfo, config, |_, _, _, _| ready(())).await
 }
 
@@ -472,16 +474,21 @@ async fn loopback_speed() {
     let leecher = start(tracker.track(metainfo), config).await.unwrap();
 
     let started = Instant::now();
-    let mut stats = leecher.stats();
-    let seeding = stats.wait_for(|stats| stats.phase() == Phase::Seeding);
-    timeout(Duration::from_secs(600), seeding)
-        .await
-        .expect("leecher did not complete in time")
-        .expect("leecher stopped before completing");
+    let (mut stats, mut seeder_stats) = (leecher.stats(), seeder.stats());
+    let ended = timeout(Duration::from_secs(600), async {
+        tokio::select! {
+            _ = stats.wait_for(|stats| stats.phase() == Phase::Seeding) => {}
+            // Only when the seeder has ended
+            _ = seeder_stats.wait_for(|_| false) => {}
+        }
+    })
+    .await;
     let elapsed = started.elapsed();
 
-    seeder.stop().await.unwrap();
-    leecher.stop().await.unwrap();
+    // If one of them has failed, this says why
+    seeder.stop().await.expect("the seeder failed");
+    leecher.stop().await.expect("the leecher failed");
+    ended.expect("the leecher did not complete in time");
 
     assert_pieces(&folder.path().join(NAME), SIZE, PIECE_SIZE, &hashes);
     let mib_per_second = (SIZE >> 20) as f64 / elapsed.as_secs_f64();

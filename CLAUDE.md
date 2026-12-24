@@ -94,6 +94,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 3. **Session** (`src/session/`)
 - One connection to a peer, over any byte stream: translates between the wire and the swarm
+- **Handshake** (`session/handshake.rs`): Refuses a peer with another torrent, and ourselves: whoever tells us about peers may know our own address too
 - **Reader** (`session/reader.rs`): Checks every message against the torrent. A `Have`, bitfield or block that can't belong to it ends the session
 - **Writer** (`session/writer.rs`): Sends what the swarm and the peer ask for, and keep-alives
 - **Uploads** (`session/uploads.rs`): The session serves upload requests by itself, straight from disk. The swarm only chokes or unchokes the peer, and hears how much was sent
@@ -113,6 +114,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 7. **Transport** (`src/transport.rs`)
 - **Transport**: Dials and accepts peers, and hands out byte streams. **Tcp** is the real one
+- Accepting has two steps: `accept` waits for the next peer, and `complete` gets it ready to talk. The event loop accepts one peer after the other, but completes each in its own task, together with the handshake
 
 #### 8. **Message Protocol** (`src/message/`)
 - **MessageCodec** and **Handshake**: Encode/decode BitTorrent protocol messages
@@ -161,6 +163,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 5. **Bounded queues**: When the event loop falls behind, sessions wait for it, and then their peers do
 6. **Tasks have owners**: Dropping a `Client` ends all its tasks. A `CancellationToken` asks for a graceful stop
 7. **No `_` arm for events, commands, messages and settings**: A new variant makes the compiler list the places to update
+8. **No `bool` in function signatures and fields**: An enum or an `Option` says what is meant. The exception is `PieceSet::contains`
 
 ## Testing Strategy
 
@@ -177,7 +180,8 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 
 ### Adding a Piece Order
 1. Add a variant to `PieceOrder` in `swarm/order.rs`, and its arm in `rank`: the lowest rank goes first
-2. Select it with `SwarmSettings::piece_order`
+2. Add its test to `swarm/simulation.rs`, next to `every_random_download_finishes_in_order`
+3. Select it with `SwarmSettings::piece_order`. The app uses the default settings, so `main.rs` has to pass it on with `Config::with_swarm`
 
 An order that follows something that changes, such as a playback position, also needs an `Event` and a way to send it in through `Client`.
 
@@ -186,17 +190,21 @@ An order that follows something that changes, such as a playback position, also 
 
 ### Adding a Transport
 1. Implement `Transport` in `transport.rs`. It can wrap another one, for example to encrypt
-2. Use it in the place of `Tcp` in `Client::start_with`
+2. Whatever waits for something that the peer has to say, such as an exchange of keys, belongs in `complete`, and for peers that we dial in `dial`. In `accept`, one silent peer would keep all the others out. `connect_timeout` limits `dial` and `complete`, but not `accept`
+3. Use it in the place of `Tcp` in `Client::start_with`. The port comes from `Tcp::port`, which is not part of the trait, so read it before wrapping the `Tcp`
 
 ### Adding a Source of Peers
 1. Write a task in `discovery/` that sends addresses into a channel and ends when its token is cancelled, like `dht::search`
 2. Spawn it next to the others in `Client::start_with`
+3. If it leaves the machine, pass it into `start_with` from `Client::start`, as `dht::search` is. Spawned inside, it would make the client tests use the real network
 
 ### Adding a New Protocol Message
 1. Add a variant to `Message` in `message/mod.rs`. The compiler lists the places in `message/codec.rs` and `session/reader.rs`
 2. Add its ID and its decoding in `message/codec.rs`, which the compiler doesn't ask for
 3. If the swarm has to know of it, add it to `FromPeer` in `swarm/event.rs` and handle it in `Swarm::received`
 4. If we send it, add it to `ToPeer` too, and convert it in `session/writer.rs`
+5. Peers exchange the messages of an extension only when the handshake announces it: set its bit in `RESERVED` in `message/handshake.rs`. We don't read the bits of the peer yet
+6. `Geometry::max_message_size` limits the length of what a peer may send. Raise it for a message that can be longer than a block and the bitfield
 
 ### Adding Tracker Features
 - Modify `discovery/request.rs` for new announce parameters
@@ -204,7 +212,7 @@ An order that follows something that changes, such as a playback position, also 
 - When to announce, and what to do with the answer, is in `discovery/tracker.rs`
 
 ### Debugging Peer Communications
-- Set `RUST_LOG=debug` to see all message exchanges: `<` is from the peer, `>` is to it
+- Set `RUST_LOG=debug` to see all message exchanges: `<` is from the peer, `>` is to it. The keep-alives that we send are not logged
 - With `RUST_LOG=info`, the log says who connects, why each session ends, and what the tracker and the DHT find
 - Messages are read in `session/reader.rs` and written in `session/writer.rs`
 
@@ -214,6 +222,8 @@ An order that follows something that changes, such as a playback position, also 
 - Adjust the settings below
 
 ## Configuration
+
+The app uses the defaults for everything but the folder.
 
 `Config` in `config.rs`:
 - `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)

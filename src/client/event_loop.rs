@@ -126,7 +126,7 @@ struct EventLoop<T: Transport> {
     /// The task that waits for peers to dial us. Accepting may take more than one
     /// step, and in the loop it would start again at every other event.
     accepting: JoinSet<()>,
-    accepted: mpsc::Receiver<(T::Stream, SocketAddr)>,
+    accepted: mpsc::Receiver<(T::Incoming, SocketAddr)>,
     handshakes: JoinSet<Attempt<T::Stream>>,
 
     session_ids: SessionIds,
@@ -212,7 +212,7 @@ impl<T: Transport> EventLoop<T> {
                 () = &mut stopped => return Ok(()),
                 _ = ticks.tick() => self.tick(),
                 Some(addr) = found.recv() => self.handle(Event::PeerFound(addr)),
-                Some((stream, addr)) = self.accepted.recv() => self.respond(stream, addr),
+                Some((incoming, addr)) = self.accepted.recv() => self.respond(incoming, addr),
                 Some(attempt) = self.handshakes.join_next() => self.attempted(attempt),
                 Some(event) = self.events.recv() => self.handle(event),
                 Some(stored) = self.stores.join_next() => self.stored(stored)?,
@@ -314,12 +314,12 @@ impl<T: Transport> EventLoop<T> {
     }
 
     /// A peer dialed us from `addr`.
-    fn respond(&mut self, stream: T::Stream, addr: SocketAddr) {
+    fn respond(&mut self, incoming: T::Incoming, addr: SocketAddr) {
+        let transport = Arc::clone(&self.transport);
         let ours = self.handshake.clone();
-        let shaking_hands = attempt(
-            self.connect_timeout,
-            async move { respond(stream, &ours).await },
-        );
+        let shaking_hands = attempt(self.connect_timeout, async move {
+            respond(transport.complete(incoming).await?, &ours).await
+        });
         self.handshakes.spawn(async move {
             match shaking_hands.await {
                 Ok(peer) => Attempt::Connected(addr, peer),
@@ -397,7 +397,10 @@ impl<T: Transport> EventLoop<T> {
 }
 
 /// Sends every peer that dials us to `accepted`, until nobody wants them.
-async fn accept<T: Transport>(transport: Arc<T>, accepted: mpsc::Sender<(T::Stream, SocketAddr)>) {
+async fn accept<T: Transport>(
+    transport: Arc<T>,
+    accepted: mpsc::Sender<(T::Incoming, SocketAddr)>,
+) {
     loop {
         // The outer error is a panic
         let next = catch_panic(async { transport.accept().await }).await;
