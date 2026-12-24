@@ -19,7 +19,8 @@ use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{SessionId, ToPeer};
 
 /// The most bytes from the swarm that may wait to be sent to a peer, besides a `Have`
-/// for every piece. A peer that reads never gets near this.
+/// for every piece. A peer that reads never gets near this, unless `requests_per_peer`
+/// is in the tens of thousands.
 const MAX_WAITING_BYTES: usize = 1024 * 1024;
 
 /// The bytes that a `Have` takes on the wire

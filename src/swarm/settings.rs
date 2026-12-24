@@ -7,7 +7,8 @@ use crate::swarm::order::PieceOrder;
 /// What to ask of all the peers together, and whom to serve.
 #[derive(Debug, Clone)]
 pub struct SwarmSettings {
-    /// The most blocks one peer is asked for at a time
+    /// The most blocks one peer is asked for at a time. Keep it well below tens of
+    /// thousands: the session ends when that many requests wait to be sent.
     pub requests_per_peer: NonZeroUsize,
     /// In end game, the most peers that are asked for the same block
     pub end_game_requesters: NonZeroUsize,

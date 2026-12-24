@@ -224,7 +224,7 @@ An order that follows something that changes, such as a playback position, also 
 
 ## Configuration
 
-The app uses the defaults for everything but the folder. `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit.
+The app uses the defaults for everything but the folder. `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit. The exception is `requests_per_peer`: tens of thousands of requests at a time can end the session.
 
 `Config` in `config.rs`:
 - `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)
