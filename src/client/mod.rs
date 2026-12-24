@@ -141,11 +141,16 @@ async fn run<L, C>(
 #[cfg(test)]
 pub mod tests {
     use crate::peer::transport::{TcpConnector, TcpListenerAdapter};
+    use std::fs::File;
+    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
+    use std::time::Instant;
     use std::{net::SocketAddr, time::Duration};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
+    use rand::{RngCore, SeedableRng, rngs::StdRng};
+    use sha1::Digest;
     use url::Url;
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
@@ -380,6 +385,119 @@ pub mod tests {
                 "{path} differs"
             );
         }
+    }
+
+    /// Writes `size` seeded random bytes to `path`, one piece at a time, and
+    /// returns the hashes of the pieces. The same seed gives the same file.
+    fn write_random_file(path: &Path, size: usize, piece_size: usize, seed: u64) -> Vec<Sha1> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut file = File::create(path).unwrap();
+        let mut piece = vec![0; piece_size];
+        let hashes = (0..size)
+            .step_by(piece_size)
+            .map(|offset| {
+                let piece = &mut piece[..piece_size.min(size - offset)];
+                rng.fill_bytes(piece);
+                file.write_all(piece).unwrap();
+                Sha1(sha1::Sha1::digest(piece).into())
+            })
+            .collect();
+        // So the file is not still being flushed while a test is timed
+        file.sync_all().unwrap();
+        hashes
+    }
+
+    /// Asserts that the file at `path` is made of exactly these pieces.
+    fn assert_pieces(path: &Path, size: usize, piece_size: usize, hashes: &[Sha1]) {
+        let mut file = File::open(path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), size as u64);
+        let mut piece = vec![0; piece_size];
+        for (index, hash) in hashes.iter().enumerate() {
+            let piece = &mut piece[..piece_size.min(size - index * piece_size)];
+            file.read_exact(piece).unwrap();
+            let actual = Sha1(sha1::Sha1::digest(piece).into());
+            assert_eq!(&actual, hash, "piece {index} differs");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "speed measurement: run in release mode, with --ignored --nocapture"]
+    async fn loopback_speed() {
+        const SIZE: usize = 2 << 30;
+        const PIECE_SIZE: usize = 256 << 10;
+        const NAME: &str = "random.bin";
+        let _ = env_logger::try_init();
+
+        let seeder_dir = TempDir::new("speed-seeder");
+        let leecher_dir = TempDir::new("speed-leecher");
+        let pieces = write_random_file(&seeder_dir.path().join(NAME), SIZE, PIECE_SIZE, 0);
+
+        let seeder_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leecher_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_tracker, announce) = mock_tracker(&[seeder_listener.local_addr().unwrap()]).await;
+        let metainfo = Metainfo {
+            announce,
+            info: Info {
+                info_hash: Sha1([1; 20]),
+                piece_size: PIECE_SIZE,
+                pieces: pieces.clone(),
+                file_layout: FileLayout::SingleFile {
+                    name: NAME.to_string(),
+                    size: SIZE,
+                    md5sum: None,
+                },
+            },
+        };
+        // Short intervals, so that waiting for a tick doesn't blur the result
+        let context = |folder: &Path| {
+            let interval = Duration::from_millis(50);
+            let mut config = Config::new(folder.into()).with_unchoking_interval(interval);
+            config.update_stats_interval = interval;
+            Arc::new(TorrentContext {
+                metainfo: metainfo.clone(),
+                config,
+            })
+        };
+
+        let cancellation_token = CancellationToken::new();
+        let seeder = Client::spawn(
+            TcpListenerAdapter(seeder_listener),
+            TcpConnector,
+            context(seeder_dir.path()),
+            true,
+            cancellation_token.clone(),
+        )
+        .expect("seeder should start");
+        let mut leecher = Client::spawn(
+            TcpListenerAdapter(leecher_listener),
+            TcpConnector,
+            context(leecher_dir.path()),
+            false,
+            cancellation_token.clone(),
+        )
+        .expect("leecher should start");
+
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(600), async {
+            loop {
+                match leecher.notifications.recv().await {
+                    Some(Notification::DownloadComplete) => break,
+                    Some(_) => {}
+                    None => panic!("leecher stopped before completing"),
+                }
+            }
+        })
+        .await
+        .expect("leecher did not complete in time");
+        let elapsed = started.elapsed();
+
+        cancellation_token.cancel();
+        seeder.join().await.unwrap();
+        leecher.join().await.unwrap();
+
+        assert_pieces(&leecher_dir.path().join(NAME), SIZE, PIECE_SIZE, &pieces);
+        let mib_per_second = (SIZE >> 20) as f64 / elapsed.as_secs_f64();
+        println!("loopback_speed: {mib_per_second:.1} MiB/s ({elapsed:.2?})");
     }
 
     async fn md5sum(path: &Path) -> md5::Digest {

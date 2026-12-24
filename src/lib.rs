@@ -3,6 +3,8 @@
 //! The core is private; an application drives it through [`Client`] and the
 //! [`Notification`]s it sends.
 
+#![forbid(unsafe_code)]
+
 mod announcer;
 mod bencoding;
 mod client;

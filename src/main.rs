@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::{self, IsTerminal};
 use std::net::SocketAddr;
