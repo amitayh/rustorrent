@@ -163,7 +163,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 5. **Bounded queues**: When the event loop falls behind, sessions wait for it, and then their peers do
 6. **Tasks have owners**: Dropping a `Client` ends all its tasks. A `CancellationToken` asks for a graceful stop
 7. **No `_` arm for events, commands, messages and settings**: A new variant makes the compiler list the places to update
-8. **No `bool` in function signatures and fields**: An enum or an `Option` says what is meant. The exception is `PieceSet::contains`
+8. **A `bool` only answers a yes/no question**: a function may return one if its name asks the question, like `contains`, or if the standard library does the same, like `insert`. Arguments, fields and outcomes with names of their own are enums
 
 ## Testing Strategy
 

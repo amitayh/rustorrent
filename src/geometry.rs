@@ -83,20 +83,10 @@ pub struct PieceSet {
     bits: BitSet,
 }
 
-/// What [`PieceSet::insert`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Inserted {
-    New,
-    AlreadyIn,
-}
-
 impl PieceSet {
-    pub fn insert(&mut self, piece: PieceIndex) -> Inserted {
-        if self.bits.insert(piece.into()) {
-            Inserted::New
-        } else {
-            Inserted::AlreadyIn
-        }
+    /// Returns `true` if `piece` was not in the set before.
+    pub fn insert(&mut self, piece: PieceIndex) -> bool {
+        self.bits.insert(piece.into())
     }
 
     pub fn contains(&self, piece: PieceIndex) -> bool {
@@ -106,6 +96,15 @@ impl PieceSet {
     /// How many pieces are in the set, not how many the torrent has.
     pub fn len(&self) -> usize {
         self.bits.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    /// Returns `true` if `other` has every piece of this set.
+    pub fn is_subset(&self, other: &PieceSet) -> bool {
+        self.bits.is_subset(&other.bits)
     }
 
     /// The pieces in the set, lowest first.
@@ -546,14 +545,26 @@ pub mod tests {
         let piece = geometry.piece(3).unwrap();
         let mut pieces = geometry.no_pieces();
         assert!(!pieces.contains(piece));
+        assert!(pieces.is_empty());
         assert_eq!(pieces.len(), 0);
 
-        assert_eq!(pieces.insert(piece), Inserted::New);
-        assert_eq!(pieces.insert(piece), Inserted::AlreadyIn);
+        assert!(pieces.insert(piece));
+        assert!(!pieces.insert(piece));
 
         assert!(pieces.contains(piece));
         assert!(!pieces.contains(geometry.piece(2).unwrap()));
+        assert!(!pieces.is_empty());
         assert_eq!(pieces.len(), 1);
+    }
+
+    #[test]
+    fn subset_has_only_pieces_that_the_other_set_has() {
+        let geometry = alice();
+        let some = pieces_at(&geometry, &[0, 5]);
+        let one_more = pieces_at(&geometry, &[0, 3, 5]);
+        assert!(some.is_subset(&some));
+        assert!(some.is_subset(&one_more));
+        assert!(!one_more.is_subset(&some));
     }
 
     #[test]
@@ -576,13 +587,25 @@ pub mod tests {
         let theirs = received(&[0b1010_0000, 0, 0, 0, 0]);
         assert_eq!(indices(ours.difference(&theirs)), [1, 32]);
         assert_eq!(indices(theirs.difference(&ours)), [2]);
+        assert!(!ours.is_subset(&theirs));
+        assert!(!theirs.is_subset(&ours));
         assert_ne!(ours, theirs);
 
         let same = received(&[0b1100_0000, 0, 0, 0, 0b1000_0000]);
         assert_eq!(ours.difference(&same).count(), 0);
         assert_eq!(same.difference(&ours).count(), 0);
+        assert!(ours.is_subset(&same));
+        assert!(same.is_subset(&ours));
         assert_eq!(ours, same);
         assert_eq!(same, ours);
+
+        let one_less = received(&[0b1100_0000, 0, 0, 0, 0]);
+        assert!(one_less.is_subset(&ours));
+        assert!(!ours.is_subset(&one_less));
+
+        let one_more = received(&[0b1110_0000, 0, 0, 0, 0b1000_0000]);
+        assert!(ours.is_subset(&one_more));
+        assert!(!one_more.is_subset(&ours));
     }
 
     #[test]

@@ -67,13 +67,6 @@ pub enum Delivery {
     },
 }
 
-/// Is every block we still need requested?
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Coverage {
-    Partial,
-    AllRequested,
-}
-
 impl PieceStates {
     pub fn new(
         geometry: Arc<Geometry>,
@@ -117,10 +110,7 @@ impl PieceStates {
             .geometry
             .blocks(piece)
             .zip(&partial.blocks)
-            .find(|(_, state)| match state {
-                BlockState::Unrequested => true,
-                BlockState::Requested(_) | BlockState::Received(_) => false,
-            })
+            .find(|(_, state)| state.is_unrequested())
             .expect("a chosen piece has an unrequested block");
         let requesters = Requesters {
             first: from,
@@ -228,20 +218,17 @@ impl PieceStates {
         self.end_storing(piece);
     }
 
-    /// [`Coverage::Partial`] as long as some piece is not started, even if no peer
-    /// has it. A piece that is being stored needs no requests.
-    pub fn coverage(&self) -> Coverage {
-        let unrequested = self
+    /// Is every block we still need requested? `false` as long as some piece is
+    /// not started, even if no peer has it. A piece that is being stored needs no
+    /// requests.
+    pub fn all_requested(&self) -> bool {
+        let active_requested = self
             .active
             .values()
             .filter_map(ActivePiece::downloading)
-            .any(|partial| partial.unrequested_blocks > 0);
+            .all(|partial| partial.unrequested_blocks == 0);
         // Counting the pieces we have is slow, so it comes last
-        if unrequested || self.have.len() + self.active.len() < self.geometry.total_pieces() {
-            Coverage::Partial
-        } else {
-            Coverage::AllRequested
-        }
+        active_requested && self.have.len() + self.active.len() >= self.geometry.total_pieces()
     }
 
     /// The active piece to take the next unrequested block from.
@@ -321,13 +308,9 @@ impl PartialPiece {
     /// Every change to or from `Unrequested` goes through here, to keep the
     /// count right.
     fn set(&mut self, block: BlockId, state: BlockState) {
-        let unrequested = |state: &BlockState| match state {
-            BlockState::Unrequested => 1,
-            BlockState::Requested(_) | BlockState::Received(_) => 0,
-        };
         let current = &mut self.blocks[block.index()];
-        self.unrequested_blocks -= unrequested(current);
-        self.unrequested_blocks += unrequested(&state);
+        self.unrequested_blocks -= usize::from(current.is_unrequested());
+        self.unrequested_blocks += usize::from(state.is_unrequested());
         *current = state;
     }
 
@@ -369,6 +352,10 @@ impl BlockState {
                 others: ids.collect(),
             }),
         }
+    }
+
+    fn is_unrequested(&self) -> bool {
+        matches!(self, Self::Unrequested)
     }
 }
 
@@ -614,10 +601,10 @@ pub mod tests {
         assert_eq!(download.copies(a, &[3], 2, 1), [LAST_PIECE]);
         assert_eq!(download.release(a), [LAST_PIECE]);
         assert_eq!(download.request(c), None);
-        assert_eq!(download.states.coverage(), Coverage::AllRequested);
+        assert!(download.states.all_requested());
 
         assert_eq!(download.release(b), [LAST_PIECE]);
-        assert_eq!(download.states.coverage(), Coverage::Partial);
+        assert!(!download.states.all_requested());
         assert_eq!(download.request(c), Some(LAST_PIECE));
         assert_eq!(download.request(c), None);
     }
@@ -774,7 +761,7 @@ pub mod tests {
 
         // The active piece is still finished, but piece 3 has to wait
         assert_eq!(download.request_all(a), [(2, 1), (2, 2)]);
-        assert_eq!(download.states.coverage(), Coverage::Partial);
+        assert!(!download.states.all_requested());
 
         download.stored(1);
         assert_eq!(download.request_all(a), [LAST_PIECE]);
@@ -792,36 +779,36 @@ pub mod tests {
     }
 
     #[test]
-    fn everything_is_covered_once_every_missing_block_is_requested() {
+    fn all_is_requested_once_every_missing_block_is() {
         let mut download = FourPieces::resumed(&[0, 1], PieceOrder::InOrder, 10);
         let [a] = sessions();
-        let coverage = |download: &FourPieces| download.states.coverage();
-        assert_eq!(coverage(&download), Coverage::Partial);
+        let all_requested = |download: &FourPieces| download.states.all_requested();
+        assert!(!all_requested(&download));
 
         // All blocks of the only active piece are requested, but piece 3 is not started
         for index in 0..3 {
             assert_eq!(download.request(a), Some((2, index)));
-            assert_eq!(coverage(&download), Coverage::Partial);
+            assert!(!all_requested(&download));
         }
         assert_eq!(download.request(a), Some(LAST_PIECE));
-        assert_eq!(coverage(&download), Coverage::AllRequested);
+        assert!(all_requested(&download));
 
         // Neither receiving a block nor storing a piece asks for more
         download.deliver(a, LAST_PIECE);
-        assert_eq!(coverage(&download), Coverage::AllRequested);
+        assert!(all_requested(&download));
         download.stored(3);
-        assert_eq!(coverage(&download), Coverage::AllRequested);
+        assert!(all_requested(&download));
 
         download.release(a);
-        assert_eq!(coverage(&download), Coverage::Partial);
+        assert!(!all_requested(&download));
         download.complete(a, 2);
-        assert_eq!(coverage(&download), Coverage::AllRequested);
+        assert!(all_requested(&download));
         download.corrupt(2);
-        assert_eq!(coverage(&download), Coverage::Partial);
+        assert!(!all_requested(&download));
 
         download.complete(a, 2);
         download.stored(2);
-        assert_eq!(coverage(&download), Coverage::AllRequested);
+        assert!(all_requested(&download));
     }
 
     #[test]

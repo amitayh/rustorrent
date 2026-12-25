@@ -24,12 +24,12 @@ use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
-use crate::geometry::{BlockId, Geometry, Inserted, PieceIndex, PieceSet};
+use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
 use availability::Availability;
 use choker::Choker;
 use event::{Command, Event, FromPeer, SessionId, ToPeer};
 use peer::{InFlight, Interest, Pace, Peer, Service, Supply};
-use piece_states::{Coverage, Delivery, PieceStates};
+use piece_states::{Delivery, PieceStates};
 use settings::SwarmSettings;
 use stats::{Phase, RateMeter, Stats, Traffic};
 
@@ -169,7 +169,7 @@ impl Swarm {
         self.peers
             .insert(id, Peer::new(addr, self.geometry.no_pieces()));
         let have = self.states.have();
-        if have.iter().next().is_some() {
+        if !have.is_empty() {
             commands.push(Command::Send(id, ToPeer::Bitfield(have.clone())));
         }
         Refill::Nobody
@@ -238,14 +238,11 @@ impl Swarm {
     ) -> Refill {
         let peer = connected_peer(&mut self.peers, id);
         for piece in pieces {
-            match peer.has.insert(piece) {
-                Inserted::AlreadyIn => {}
-                Inserted::New => {
-                    self.availability.add_piece(piece);
-                    if !self.states.have().contains(piece) {
-                        let message = peer.set_our_interest(Interest::Interested);
-                        commands.extend(message.map(|message| Command::Send(id, message)));
-                    }
+            if peer.has.insert(piece) {
+                self.availability.add_piece(piece);
+                if !self.states.have().contains(piece) {
+                    let message = peer.set_our_interest(Interest::Interested);
+                    commands.extend(message.map(|message| Command::Send(id, message)));
                 }
             }
         }
@@ -295,7 +292,7 @@ impl Swarm {
         for (id, peer) in &mut self.peers {
             commands.push(Command::Send(*id, ToPeer::Have(piece)));
             // Only its owners can have run out of pieces we need
-            if peer.has.contains(piece) && peer.has.difference(have).next().is_none() {
+            if peer.has.contains(piece) && peer.has.is_subset(have) {
                 let message = peer.set_our_interest(Interest::NotInterested);
                 commands.extend(message.map(|message| Command::Send(*id, message)));
             }
@@ -395,17 +392,14 @@ impl Swarm {
         for id in &ids {
             requested += self.request(now, *id, Wanted::Unrequested, commands);
         }
-        match self.states.coverage() {
-            Coverage::Partial => {}
-            Coverage::AllRequested => {
-                // The last unrequested block was one of these, so end game starts
-                // now, also for peers that nothing happens to
-                if requested > 0 {
-                    ids = self.everyone();
-                }
-                for id in ids {
-                    self.request(now, id, Wanted::Copies, commands);
-                }
+        if self.states.all_requested() {
+            // The last unrequested block was one of these, so end game starts
+            // now, also for peers that nothing happens to
+            if requested > 0 {
+                ids = self.everyone();
+            }
+            for id in ids {
+                self.request(now, id, Wanted::Copies, commands);
             }
         }
     }
