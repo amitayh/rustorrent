@@ -51,12 +51,10 @@ impl TryFrom<Value> for AnnounceResponse {
         };
         let mut skipped_peers = 0;
         let peers = match value.remove_entry("peers")? {
-            Value::String(peers) if peers.len() % ADDR_LEN == 0 => {
-                peers.chunks_exact(ADDR_LEN).map(compact_address).collect()
-            }
-            Value::String(peers) => {
-                return Err(anyhow!("compact peers of {} bytes", peers.len()));
-            }
+            Value::String(peers) => match peers.as_chunks() {
+                (peers, []) => peers.iter().map(compact_address).collect(),
+                _ => return Err(anyhow!("compact peers of {} bytes", peers.len())),
+            },
             Value::List(peers) => peers
                 .into_iter()
                 .filter_map(|peer| {
@@ -79,7 +77,7 @@ impl TryFrom<Value> for AnnounceResponse {
 }
 
 /// Reads [`ADDR_LEN`] bytes: the address, then the port, in network byte order.
-fn compact_address(bytes: &[u8]) -> SocketAddr {
+fn compact_address(bytes: &[u8; ADDR_LEN]) -> SocketAddr {
     let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
     let port = u16::from_be_bytes([bytes[4], bytes[5]]);
     SocketAddr::from((ip, port))

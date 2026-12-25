@@ -61,7 +61,7 @@ impl TryFrom<Value> for Info {
 }
 
 fn build_piece_hashes(pieces: &[u8]) -> Result<Vec<Sha1>> {
-    if pieces.len() % SHA1_LEN != 0 {
+    if !pieces.len().is_multiple_of(SHA1_LEN) {
         return Err(anyhow!(
             "invalid length {}. must be a multiple of SHA1_LEN",
             pieces.len()

@@ -132,7 +132,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `Stats` once the files are checked, and whether the client is shutting down
 - **render / render_line**: pure functions from `UiState` to the progress table (comfy-table) or a plain line; unit-tested without a terminal
 - **Screen** (`ui/terminal.rs`): redraws the table in place with crossterm (cursor up, clear down), hiding the cursor until dropped; falls back to plain lines when stdout is not a terminal
-- comfy-table is pinned to 7.2.1, the last release that builds with rustc 1.87
+- comfy-table is pinned to 7.2.1, the last release that builds with rustc 1.87. With a newer rustc, the pin can go
 
 ### Event Flow Diagram
 

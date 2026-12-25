@@ -672,7 +672,7 @@ impl Transport for Flaky {
         self.calls.lock().unwrap().push(Instant::now());
         let one_less = |left: usize| left.checked_sub(1);
         let order = Ordering::Relaxed;
-        match self.failures_left.fetch_update(order, order, one_less) {
+        match self.failures_left.try_update(order, order, one_less) {
             Ok(_) => Err((self.fail)()),
             Err(_) => self.node.accept().await,
         }
