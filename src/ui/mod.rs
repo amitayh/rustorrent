@@ -85,8 +85,8 @@ impl UiState {
                     stats.total_pieces,
                     stats.completed_percentage()
                 ),
-                stats.download_rate.to_string(),
-                stats.upload_rate.to_string(),
+                stats.download.rate.to_string(),
+                stats.upload.rate.to_string(),
                 stats.connected_peers.to_string(),
             ],
         }
@@ -140,6 +140,8 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rustorrent::Traffic;
+
     use super::*;
 
     /// Before the files are checked
@@ -159,10 +161,14 @@ mod tests {
             completed_pieces,
             connected_peers: 3,
             left: (6 - completed_pieces as u64) * 32 * 1024,
-            downloaded: 0,
-            uploaded: 0,
-            download_rate: TransferRate::from_bps(2048.0),
-            upload_rate: TransferRate::from_bps(512.0),
+            download: Traffic {
+                bytes: 0,
+                rate: TransferRate::from_bps(2048.0),
+            },
+            upload: Traffic {
+                bytes: 0,
+                rate: TransferRate::from_bps(512.0),
+            },
         }
     }
 

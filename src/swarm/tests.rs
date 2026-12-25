@@ -11,7 +11,7 @@ use super::Swarm;
 use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::piece_states::tests::{At, data};
 use super::settings::SwarmSettings;
-use super::stats::{Phase, Stats};
+use super::stats::{Phase, Stats, Traffic};
 use crate::core::TransferRate;
 use crate::geometry::tests::{geometry, pieces_at};
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
@@ -1048,10 +1048,8 @@ fn stats_start_with_the_pieces_we_had() {
             completed_pieces: 1,
             connected_peers: 0,
             left: 210,
-            downloaded: 0,
-            uploaded: 0,
-            download_rate: TransferRate::EMPTY,
-            upload_rate: TransferRate::EMPTY,
+            download: Traffic::EMPTY,
+            upload: Traffic::EMPTY,
         }
     );
     assert_eq!(stats.phase(), Phase::Leeching);
@@ -1093,7 +1091,7 @@ fn only_sessions_count_as_connected() {
 #[test]
 fn only_blocks_we_asked_for_count_as_downloaded() {
     let mut client = Client::with_default_settings((1, 2));
-    let downloaded = |client: &Client| client.swarm.stats().downloaded;
+    let downloaded = |client: &Client| client.swarm.stats().download.bytes;
     let block_size = data((0, 0)).len() as u64;
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.deliver(a, (0, 0));
@@ -1112,7 +1110,7 @@ fn only_blocks_we_asked_for_count_as_downloaded() {
     client.corrupt(0);
     client.deliver(a, (0, 0));
     assert_eq!(downloaded(&client), 3 * block_size);
-    assert_eq!(client.swarm.stats().uploaded, 0);
+    assert_eq!(client.swarm.stats().upload.bytes, 0);
 }
 
 #[test]
@@ -1120,7 +1118,7 @@ fn rates_are_summed_over_the_peers_we_have() {
     let mut client = Client::with_default_settings((1, 3));
     let rates = |client: &Client| {
         let stats = client.swarm.stats();
-        (stats.download_rate, stats.upload_rate)
+        (stats.download.rate, stats.upload.rate)
     };
     let bps = TransferRate::from_bps;
     let block_size = data((0, 0)).len() as f64;
@@ -1137,7 +1135,7 @@ fn rates_are_summed_over_the_peers_we_have() {
 
     client.disconnect(a);
     assert_eq!(rates(&client), (bps(0.5 * block_size), bps(150.0)));
-    assert_eq!(client.swarm.stats().uploaded, 400);
+    assert_eq!(client.swarm.stats().upload.bytes, 400);
 
     // What it did more than 10 seconds ago no longer counts
     client.wait(8);

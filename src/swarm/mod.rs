@@ -31,7 +31,7 @@ use event::{Command, Event, FromPeer, SessionId, ToPeer};
 use peer::{InFlight, Interest, Pace, Peer, Service, Supply};
 use piece_states::{Coverage, Delivery, PieceStates};
 use settings::SwarmSettings;
-use stats::{Phase, RateMeter, Stats};
+use stats::{Phase, RateMeter, Stats, Traffic};
 
 /// Turns what happens into what to do about it.
 ///
@@ -134,10 +134,14 @@ impl Swarm {
     pub fn stats(&self) -> Stats {
         Stats {
             connected_peers: self.peers.len(),
-            downloaded: self.downloaded,
-            uploaded: self.uploaded,
-            download_rate: RateMeter::total(self.peers.values().map(|peer| &peer.download)),
-            upload_rate: RateMeter::total(self.peers.values().map(|peer| &peer.upload)),
+            download: Traffic {
+                bytes: self.downloaded,
+                rate: RateMeter::total(self.peers.values().map(|peer| &peer.download)),
+            },
+            upload: Traffic {
+                bytes: self.uploaded,
+                rate: RateMeter::total(self.peers.values().map(|peer| &peer.upload)),
+            },
             ..Stats::new(&self.geometry, self.states.have())
         }
     }

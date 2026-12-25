@@ -19,13 +19,19 @@ pub struct Stats {
     pub connected_peers: usize,
     /// The bytes of all pieces that are not completed
     pub left: u64,
-    /// The bytes of block data that we asked for and got, even if the piece was
-    /// corrupt
-    pub downloaded: u64,
-    /// The bytes of block data that we sent
-    pub uploaded: u64,
-    pub download_rate: TransferRate,
-    pub upload_rate: TransferRate,
+    /// The block data that we asked for and got, even if the piece was corrupt
+    pub download: Traffic,
+    /// The block data that we sent
+    pub upload: Traffic,
+}
+
+/// Block data that goes one way between us and all peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Traffic {
+    /// Since the client started, also with peers that have left
+    pub bytes: u64,
+    /// An average over the last seconds, for the peers that are connected now
+    pub rate: TransferRate,
 }
 
 /// Whether there is anything left to download. We upload in both.
@@ -47,6 +53,14 @@ impl Phase {
     }
 }
 
+impl Traffic {
+    /// No bytes, and a rate of zero
+    pub const EMPTY: Self = Self {
+        bytes: 0,
+        rate: TransferRate::EMPTY,
+    };
+}
+
 impl Stats {
     /// How things are when we have the pieces in `have`, and no peers yet.
     pub(crate) fn new(geometry: &Geometry, have: &PieceSet) -> Self {
@@ -60,10 +74,8 @@ impl Stats {
             completed_pieces: have.len(),
             connected_peers: 0,
             left,
-            downloaded: 0,
-            uploaded: 0,
-            download_rate: TransferRate::EMPTY,
-            upload_rate: TransferRate::EMPTY,
+            download: Traffic::EMPTY,
+            upload: Traffic::EMPTY,
         }
     }
 

@@ -142,7 +142,7 @@ impl<T: Transport> RunningLoop<T> {
     async fn has_downloaded(&mut self, bytes: usize) {
         let done = self
             .stats
-            .wait_for(|stats| stats.downloaded == bytes as u64);
+            .wait_for(|stats| stats.download.bytes == bytes as u64);
         soon(done).await.expect("the client ended");
     }
 
@@ -317,9 +317,9 @@ async fn download<T: Transport>(
 
     let stats = leecher.stop().await;
     assert_eq!((stats.completed_pieces, stats.left), (6, 0));
-    assert_eq!(stats.downloaded, ALICE_SIZE as u64);
+    assert_eq!(stats.download.bytes, ALICE_SIZE as u64);
     let stats = seeder.stop().await;
-    assert_eq!(stats.uploaded, ALICE_SIZE as u64);
+    assert_eq!(stats.upload.bytes, ALICE_SIZE as u64);
 }
 
 #[tokio::test]
@@ -1147,7 +1147,7 @@ async fn blocks_that_wait_when_it_stops_are_stored() {
     drop(peer);
     // Until all of it is in the queue
     sleep(SECOND).await;
-    assert_eq!(published.borrow().downloaded, 0);
+    assert_eq!(published.borrow().download.bytes, 0);
 
     stop.cancel();
     soon(running).await.unwrap();
@@ -1200,7 +1200,7 @@ async fn stopping_doesnt_wait_for_busy_peers() {
 
     let stats = published.borrow();
     assert_eq!(stats.connected_peers, 0);
-    assert_eq!(stats.uploaded, 2 * 5 * 16 * 1024);
+    assert_eq!(stats.upload.bytes, 2 * 5 * 16 * 1024);
 }
 
 /// A client with a session and with two unfinished handshakes: one with a peer that

@@ -27,4 +27,4 @@ pub use metainfo::Metainfo;
 pub use session::settings::SessionSettings;
 pub use swarm::order::PieceOrder;
 pub use swarm::settings::SwarmSettings;
-pub use swarm::stats::{Phase, Stats};
+pub use swarm::stats::{Phase, Stats, Traffic};

@@ -65,8 +65,8 @@ impl Tracker {
             info_hash: self.info_hash.clone(),
             peer_id: self.peer_id.clone(),
             port: self.port,
-            uploaded: stats.uploaded,
-            downloaded: stats.downloaded,
+            uploaded: stats.upload.bytes,
+            downloaded: stats.download.bytes,
             left: stats.left,
             event,
             tracker_id,
@@ -227,7 +227,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::core::{Encoder, TransferRate};
+    use crate::core::Encoder;
+    use crate::swarm::stats::Traffic;
 
     const PEER: &str = "1.2.3.4:1234";
     const OTHER_PEER: &str = "5.6.7.8:5678";
@@ -241,10 +242,14 @@ mod tests {
             completed_pieces: 0,
             connected_peers: 0,
             left,
-            downloaded: 20,
-            uploaded: 10,
-            download_rate: TransferRate::EMPTY,
-            upload_rate: TransferRate::EMPTY,
+            download: Traffic {
+                bytes: 20,
+                ..Traffic::EMPTY
+            },
+            upload: Traffic {
+                bytes: 10,
+                ..Traffic::EMPTY
+            },
         })
     }
 
@@ -662,8 +667,8 @@ mod tests {
         let mut announcing = Announcing::start(tracker(&server, "/announce"), 100, 8);
         announcing.next_peer().await;
         announcing.stats.send_modify(|stats| {
-            stats.uploaded = 111;
-            stats.downloaded = 222;
+            stats.upload.bytes = 111;
+            stats.download.bytes = 222;
             stats.left = 0;
         });
         announcing.stop().await;

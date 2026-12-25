@@ -287,7 +287,7 @@ async fn a_client_that_fails_ends_by_itself_and_stop_says_why() {
             let leecher = start(metainfo, config).await.unwrap();
             let disk = SlowDisk::occupy().await;
             let mut stats = leecher.stats();
-            let all = stats.wait_for(|stats| stats.downloaded == alice().len() as u64);
+            let all = stats.wait_for(|stats| stats.download.bytes == alice().len() as u64);
             soon(all).await.expect("the client ended");
 
             // The disk gets to one piece, and then it hangs

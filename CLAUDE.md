@@ -63,7 +63,7 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `SwarmSettings` and `SessionSettings`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Phase` and `TransferRate`.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `SwarmSettings` and `SessionSettings`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase` and `TransferRate`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
