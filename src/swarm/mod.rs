@@ -58,8 +58,8 @@ pub struct Swarm {
     uploaded: u64,
 }
 
-/// Who may have new work after an event. Every event has to answer this, so that
-/// no peer is left idle while there is a block it could send us.
+/// Whose free request slots to fill after an event. Every event has to answer this,
+/// so that no peer is left idle while there is a block it could send us.
 enum Refill {
     Nobody,
     Peers(Vec<SessionId>),
