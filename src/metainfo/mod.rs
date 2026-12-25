@@ -1,10 +1,10 @@
 use anyhow::{Error, Result};
 use url::Url;
 
-mod file_layout;
+mod file_entry;
 mod info;
 
-pub use file_layout::*;
+pub use file_entry::*;
 pub use info::*;
 
 use crate::bencoding::Value;
@@ -39,7 +39,6 @@ impl Metainfo {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::{io::Write, os::unix::ffi::OsStrExt, path::Path};
 
     use anyhow::Result;
@@ -86,18 +85,15 @@ mod tests {
         );
         assert_eq!(metainfo.info.piece_length, 1234);
         assert_eq!(metainfo.info.piece_hashes, vec![Sha1(piece1), Sha1(piece2)]);
-        if let FileLayout::SingleFile {
-            name,
-            size: length,
-            md5sum,
-        } = metainfo.info.file_layout
-        {
-            assert_eq!(name, "image.iso");
-            assert_eq!(length, 5678);
-            assert!(md5sum.is_some());
-        } else {
-            panic!("unexpected file layout");
-        };
+        assert_eq!(metainfo.info.name(), "image.iso");
+        assert_eq!(
+            metainfo.info.files,
+            vec![FileEntry {
+                path: "image.iso".into(),
+                size: 5678,
+                md5sum: Some(Md5::from_hex("5d41402abc4b2a76b9719d911017c592").unwrap()),
+            }]
+        );
     }
 
     #[test]
@@ -149,24 +145,22 @@ mod tests {
 
         let metainfo = Metainfo::try_from(value).expect("invalid metainfo");
 
-        if let FileLayout::MultiFile {
-            directory_name,
-            files,
-        } = metainfo.info.file_layout
-        {
-            assert_eq!(directory_name, "root");
-            assert_eq!(files.len(), 2);
-
-            assert_eq!(files[0].size, 12);
-            assert_eq!(files[0].path, PathBuf::from("dir/file1"));
-            assert!(files[0].md5sum.is_some());
-
-            assert_eq!(files[1].size, 34);
-            assert_eq!(files[1].path, PathBuf::from("dir/file2"));
-            assert!(files[1].md5sum.is_some());
-        } else {
-            panic!("unexpected file layout");
-        };
+        assert_eq!(metainfo.info.name(), "root");
+        assert_eq!(
+            metainfo.info.files,
+            vec![
+                FileEntry {
+                    path: "root/dir/file1".into(),
+                    size: 12,
+                    md5sum: Some(Md5::from_hex("b4c7f37a5f303a1a3a4c7206f46504db").unwrap()),
+                },
+                FileEntry {
+                    path: "root/dir/file2".into(),
+                    size: 34,
+                    md5sum: Some(Md5::from_hex("f25a2fc72690b780b2a14e140ef6a9e0").unwrap()),
+                },
+            ]
+        );
     }
 
     #[tokio::test]
@@ -219,11 +213,11 @@ mod tests {
                     Sha1::from_hex("5be107ddea900b7710f619beafe81a14164d3dee").unwrap(),
                     Sha1::from_hex("08a840f1713e297bf07c077fd76e5476ed9b9edd").unwrap()
                 ],
-                file_layout: FileLayout::SingleFile {
-                    name: "alice_in_wonderland.txt".to_string(),
+                files: vec![FileEntry {
+                    path: "alice_in_wonderland.txt".into(),
                     size: 170597,
                     md5sum: Some(Md5::from_hex("1399df3245f0d70f4b25d4ae748f008e").unwrap())
-                },
+                }],
             }
         );
     }

@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 
 use crate::core::{Md5, Sha1};
-use crate::metainfo::{FileEntry, FileLayout, Info, Metainfo};
+use crate::metainfo::{FileEntry, Info, Metainfo};
 
 /// Where a test dials another client that listens on all addresses.
 ///
@@ -56,11 +56,11 @@ pub fn test_metainfo() -> Metainfo {
                 Sha1::from_hex("5be107ddea900b7710f619beafe81a14164d3dee").unwrap(),
                 Sha1::from_hex("08a840f1713e297bf07c077fd76e5476ed9b9edd").unwrap(),
             ],
-            file_layout: FileLayout::SingleFile {
-                name: ALICE.to_string(),
+            files: vec![FileEntry {
+                path: ALICE.into(),
                 size: 170597,
                 md5sum: Some(Md5::from_hex("1399df3245f0d70f4b25d4ae748f008e").unwrap()),
-            },
+            }],
         },
     }
 }
@@ -68,17 +68,14 @@ pub fn test_metainfo() -> Metainfo {
 /// The same pieces as in [`test_metainfo`], but the files are [`PARTS`].
 pub fn three_files() -> Metainfo {
     let mut metainfo = test_metainfo();
-    metainfo.info.file_layout = FileLayout::MultiFile {
-        directory_name: "alice".into(),
-        files: PARTS
-            .iter()
-            .map(|(path, range)| FileEntry {
-                path: path.into(),
-                size: range.len(),
-                md5sum: None,
-            })
-            .collect(),
-    };
+    metainfo.info.files = PARTS
+        .iter()
+        .map(|(path, range)| FileEntry {
+            path: format!("alice/{path}").into(),
+            size: range.len(),
+            md5sum: None,
+        })
+        .collect();
     metainfo
 }
 

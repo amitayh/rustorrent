@@ -122,7 +122,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 9. **Metainfo** (`src/metainfo/`) and **Bencoding** (`src/bencoding/`)
 - **Metainfo**: The parsed `.torrent` file: announce URL and `Info`
-- **Info**: The info dictionary: info hash, piece length, piece hashes and `FileLayout` (`SingleFile`, or `MultiFile` with a directory of `FileEntry`)
+- **Info**: The info dictionary: info hash, piece length, piece hashes and the files as a list of `FileEntry`, each with its path in the download folder. Every path starts with the torrent's name
 - **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and tracker responses
 
 #### 10. **Core Utilities** (`src/core/`)
@@ -227,7 +227,7 @@ An order that follows something that changes, such as a playback position, also 
 The app uses the defaults for everything but the folder. `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit. The exception is `requests_per_peer`: tens of thousands of requests at a time can end the session.
 
 `Config` in `config.rs`:
-- `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<directory_name>/...`)
+- `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<name>/...` for many files)
 - `port`: Server listening port (default: 6881; 0 picks a free one)
 - `peer_id`: What we call ourselves (default: random). Two clients of the same torrent need different ones, or they refuse each other. A cloned `Config` has the same one
 - `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s)

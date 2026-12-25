@@ -28,7 +28,7 @@ use crate::fixtures::{
     ALICE, LOOPBACK, Log, SlowDisk, TempDir, alice, test_metainfo, three_files,
     with_one_blocking_thread,
 };
-use crate::metainfo::{FileLayout, Info};
+use crate::metainfo::{FileEntry, Info};
 use crate::swarm::settings::SwarmSettings;
 use crate::swarm::stats::Phase;
 use crate::transport::Tcp;
@@ -467,11 +467,11 @@ async fn loopback_speed() {
             info_hash: Sha1([1; 20]),
             piece_length: PIECE_SIZE,
             piece_hashes: hashes.clone(),
-            file_layout: FileLayout::SingleFile {
-                name: NAME.to_string(),
+            files: vec![FileEntry {
+                path: NAME.into(),
                 size: SIZE,
                 md5sum: None,
-            },
+            }],
         },
         ..test_metainfo()
     };

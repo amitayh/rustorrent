@@ -149,7 +149,7 @@ impl Geometry {
         // Not `Info::total_size`, which can't overflow only because parsing checked it.
         // An `Info` can also be made without parsing.
         let total_size = info
-            .files()
+            .files
             .iter()
             .try_fold(0u64, |sum, file| sum.checked_add(file.size as u64))
             .ok_or_else(|| anyhow!("the total size of the files is too large"))?;
@@ -279,7 +279,7 @@ pub mod tests {
     use super::*;
     use crate::core::Sha1;
     use crate::fixtures::test_metainfo;
-    use crate::metainfo::{FileEntry, FileLayout};
+    use crate::metainfo::FileEntry;
 
     /// The Alice torrent: 170,597 bytes in 6 pieces of 32 KiB
     fn alice() -> Geometry {
@@ -291,18 +291,15 @@ pub mod tests {
             info_hash: Sha1([0; 20]),
             piece_length,
             piece_hashes: vec![Sha1([0; 20]); total_pieces],
-            file_layout: FileLayout::MultiFile {
-                directory_name: "t".into(),
-                files: file_sizes
-                    .iter()
-                    .enumerate()
-                    .map(|(index, size)| FileEntry {
-                        path: index.to_string().into(),
-                        size: *size,
-                        md5sum: None,
-                    })
-                    .collect(),
-            },
+            files: file_sizes
+                .iter()
+                .enumerate()
+                .map(|(index, size)| FileEntry {
+                    path: format!("t/{index}").into(),
+                    size: *size,
+                    md5sum: None,
+                })
+                .collect(),
         }
     }
 

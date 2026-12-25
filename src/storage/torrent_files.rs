@@ -93,7 +93,7 @@ impl TorrentFiles {
     pub fn open_or_create(info: &Info, folder: &Path) -> Result<(Self, Contents)> {
         // Check all the files that are there before changing anything
         let mut found = Vec::new();
-        for entry in info.files() {
+        for entry in &info.files {
             let path = folder.join(&entry.path);
             let size = entry.size as u64;
             let file = open_existing(&path, size)?;
@@ -339,7 +339,7 @@ mod tests {
     use super::*;
     use crate::core::Sha1;
     use crate::fixtures::TempDir;
-    use crate::metainfo::{FileEntry, FileLayout, Info};
+    use crate::metainfo::{FileEntry, Info};
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
@@ -348,17 +348,14 @@ mod tests {
             info_hash: Sha1([0; 20]),
             piece_length: 16,
             piece_hashes: Vec::new(),
-            file_layout: FileLayout::MultiFile {
-                directory_name: "t".into(),
-                files: files
-                    .iter()
-                    .map(|(path, size)| FileEntry {
-                        path: (*path).into(),
-                        size: *size,
-                        md5sum: None,
-                    })
-                    .collect(),
-            },
+            files: files
+                .iter()
+                .map(|(path, size)| FileEntry {
+                    path: format!("t/{path}").into(),
+                    size: *size,
+                    md5sum: None,
+                })
+                .collect(),
         }
     }
 

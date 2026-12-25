@@ -1,18 +1,11 @@
-use std::path::PathBuf;
+use std::borrow::Cow;
 
 use anyhow::{Error, Result, anyhow};
 
-use crate::metainfo::FileLayout;
+use crate::metainfo::{FileEntry, parse_files};
 use crate::{bencoding::Value, core::Sha1};
 
 const SHA1_LEN: usize = 20;
-
-/// One file of the torrent: its path relative to the download folder, and its size.
-#[derive(Debug, PartialEq, Clone)]
-pub struct TorrentFile {
-    pub path: PathBuf,
-    pub size: usize,
-}
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct Info {
@@ -20,7 +13,8 @@ pub struct Info {
     /// The size of every piece but the last, which may be smaller
     pub piece_length: usize,
     pub piece_hashes: Vec<Sha1>,
-    pub file_layout: FileLayout,
+    /// In torrent order. Parsing checked that there is at least one.
+    pub files: Vec<FileEntry>,
 }
 
 impl Info {
@@ -28,40 +22,19 @@ impl Info {
         self.piece_hashes.len()
     }
 
-    /// The torrent's name: the file name, or the directory name for many files.
-    pub fn name(&self) -> &str {
-        match &self.file_layout {
-            FileLayout::SingleFile { name, .. } => name,
-            FileLayout::MultiFile { directory_name, .. } => directory_name,
-        }
-    }
-
-    /// The torrent's files in torrent order, with paths relative to the download folder.
-    pub fn files(&self) -> Vec<TorrentFile> {
-        match &self.file_layout {
-            FileLayout::SingleFile { name, size, .. } => vec![TorrentFile {
-                path: PathBuf::from(name),
-                size: *size,
-            }],
-            FileLayout::MultiFile {
-                directory_name,
-                files,
-            } => files
-                .iter()
-                .map(|file| TorrentFile {
-                    path: PathBuf::from(directory_name).join(&file.path),
-                    size: file.size,
-                })
-                .collect(),
-        }
+    /// The torrent's name: the file name, or the directory name for many files. It is the
+    /// first component of every path, and empty if there are no files.
+    pub fn name(&self) -> Cow<'_, str> {
+        self.files
+            .first()
+            .and_then(|file| file.path.iter().next())
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
     }
 
     /// The size of all the files together. Parsing checked that this can't overflow.
     pub fn total_size(&self) -> usize {
-        match &self.file_layout {
-            FileLayout::SingleFile { size, .. } => *size,
-            FileLayout::MultiFile { files, .. } => files.iter().map(|file| file.size).sum(),
-        }
+        self.files.iter().map(|file| file.size).sum()
     }
 }
 
@@ -73,18 +46,17 @@ impl TryFrom<Value> for Info {
         let piece_length = value.remove_entry("piece length")?.try_into()?;
         let pieces: Vec<_> = value.remove_entry("pieces")?.try_into()?;
         let piece_hashes = build_piece_hashes(&pieces)?;
-        let file_layout = value.try_into()?;
-        let info = Info {
-            info_hash,
-            piece_length,
-            piece_hashes,
-            file_layout,
-        };
-        info.files()
+        let files = parse_files(value)?;
+        files
             .iter()
             .try_fold(0usize, |sum, file| sum.checked_add(file.size))
             .ok_or_else(|| anyhow!("the total size of the files is too large"))?;
-        Ok(info)
+        Ok(Info {
+            info_hash,
+            piece_length,
+            piece_hashes,
+            files,
+        })
     }
 }
 
@@ -107,48 +79,14 @@ fn build_piece_hashes(pieces: &[u8]) -> Result<Vec<Sha1>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metainfo::FileEntry;
+    use crate::fixtures::test_metainfo;
 
     #[test]
-    fn files_of_single_file_torrent() {
-        let info = crate::fixtures::test_metainfo().info;
-        assert_eq!(
-            info.files(),
-            vec![TorrentFile {
-                path: "alice_in_wonderland.txt".into(),
-                size: 170597
-            }]
-        );
-    }
-
-    #[test]
-    fn files_of_multi_file_torrent() {
-        let entry = |path: &str, size| FileEntry {
-            path: path.into(),
-            size,
-            md5sum: None,
-        };
+    fn without_files_the_name_is_empty() {
         let info = Info {
-            info_hash: Sha1([0; 20]),
-            piece_length: 16,
-            piece_hashes: Vec::new(),
-            file_layout: FileLayout::MultiFile {
-                directory_name: "root".into(),
-                files: vec![entry("dir/file1", 12), entry("dir/file2", 34)],
-            },
+            files: Vec::new(),
+            ..test_metainfo().info
         };
-        assert_eq!(
-            info.files(),
-            vec![
-                TorrentFile {
-                    path: "root/dir/file1".into(),
-                    size: 12
-                },
-                TorrentFile {
-                    path: "root/dir/file2".into(),
-                    size: 34
-                },
-            ]
-        );
+        assert_eq!(info.name(), "");
     }
 }

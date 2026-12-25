@@ -163,7 +163,7 @@ mod tests {
     use crate::fixtures::{ALICE, TempDir, alice, test_metainfo, three_files};
     use crate::geometry::BLOCK_SIZE;
     use crate::message::WireRange;
-    use crate::metainfo::FileLayout;
+    use crate::metainfo::FileEntry;
 
     const PIECE_LENGTH: usize = 32 * 1024;
     const ALL_PIECES: [usize; 6] = [0, 1, 2, 3, 4, 5];
@@ -177,11 +177,11 @@ mod tests {
                 .chunks(piece_length)
                 .map(|piece| Sha1(sha1::Sha1::digest(piece).into()))
                 .collect(),
-            file_layout: FileLayout::SingleFile {
-                name: ALICE.into(),
+            files: vec![FileEntry {
+                path: ALICE.into(),
                 size: data.len(),
                 md5sum: None,
-            },
+            }],
         }
     }
 

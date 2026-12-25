@@ -22,7 +22,7 @@ use crate::fixtures::{
     with_one_blocking_thread,
 };
 use crate::message::{Message, MessageCodec, WireRange};
-use crate::metainfo::FileLayout;
+use crate::metainfo::FileEntry;
 use crate::swarm::settings::SwarmSettings;
 use crate::transport::Tcp;
 
@@ -921,11 +921,11 @@ async fn ticks_go_on_while_events_never_stop() {
     let mut metainfo = one_file();
     metainfo.info.piece_length = 1;
     metainfo.info.piece_hashes = vec![Sha1([0; 20]); TOTAL_PIECES];
-    metainfo.info.file_layout = FileLayout::SingleFile {
-        name: ALICE.into(),
+    metainfo.info.files = vec![FileEntry {
+        path: ALICE.into(),
         size: TOTAL_PIECES,
         md5sum: None,
-    };
+    }];
     let folder = folder();
     let network = Network::default();
     let node = network.join(1);
