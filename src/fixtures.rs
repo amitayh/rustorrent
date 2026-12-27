@@ -44,7 +44,7 @@ pub fn alice() -> Vec<u8> {
 /// machine by mistake.
 pub fn test_metainfo() -> Metainfo {
     Metainfo {
-        announce: "http://127.0.0.1:1/announce".parse().unwrap(),
+        trackers: vec![vec!["http://127.0.0.1:1/announce".parse().unwrap()]],
         info: Info {
             info_hash: Sha1::from_hex("e90cf5ec83e174d7dcb94821560dac201ae1f663").unwrap(),
             piece_length: 1024 * 32,

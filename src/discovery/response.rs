@@ -30,14 +30,18 @@ pub fn failure_reason(answer: &Value) -> Option<String> {
         Value::String(_) | Value::Integer(_) | Value::List(_) => return None,
     };
     entries.get("failure reason").map(|reason| match reason {
-        // The tracker's words go into our log: one line, and not a long one
-        Value::String(text) => String::from_utf8_lossy(text)
-            .chars()
-            .take(MAX_REASON)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect(),
+        Value::String(text) => one_line(text),
         Value::Integer(_) | Value::List(_) | Value::Dictionary(_) => "(not a text)".to_string(),
     })
+}
+
+/// The tracker's words as they go into our log: one line, and not a long one.
+pub fn one_line(text: &[u8]) -> String {
+    String::from_utf8_lossy(text)
+        .chars()
+        .take(MAX_REASON)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 impl TryFrom<Value> for AnnounceResponse {
@@ -77,7 +81,7 @@ impl TryFrom<Value> for AnnounceResponse {
 }
 
 /// Reads [`ADDR_LEN`] bytes: the address, then the port, in network byte order.
-fn compact_address(bytes: &[u8; ADDR_LEN]) -> SocketAddr {
+pub fn compact_address(bytes: &[u8; ADDR_LEN]) -> SocketAddr {
     let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
     let port = u16::from_be_bytes([bytes[4], bytes[5]]);
     SocketAddr::from((ip, port))

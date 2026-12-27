@@ -101,7 +101,8 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
-- **Tracker** (`discovery/tracker.rs`): Announces to the torrent's `announce` URL over HTTP(S), on the interval that the tracker asks for, and with growing delays while it fails. There is no support for UDP trackers or `announce-list`
+- **Tracker** (`discovery/tracker.rs`): One task per tier of `announce-list`, all at the same time. It announces to one tracker of its tier, on the interval that the tracker asks for. When that one fails it asks the next, and waits with growing delays when all fail
+- **UDP trackers** (`discovery/udp.rs`): One announce over UDP (BEP 15). The path and query of the URL are not sent (BEP 41)
 - **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, once at start
 
 #### 5. **Storage** (`src/storage/`)
@@ -121,7 +122,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Message Types**: Keep-alive, Choke, Unchoke, Interested, NotInterested, Have, Bitfield, Request, Block (the spec calls it "piece"), Cancel, Port
 
 #### 9. **Metainfo** (`src/metainfo/`) and **Bencoding** (`src/bencoding/`)
-- **Metainfo**: The parsed `.torrent` file: announce URL and `Info`
+- **Metainfo**: The parsed `.torrent` file: trackers and `Info`
 - **Info**: The info dictionary: info hash, piece length, piece hashes and the files as a list of `FileEntry`, each with its path in the download folder. Every path starts with the torrent's name
 - **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and tracker responses
 
@@ -211,6 +212,7 @@ An order that follows something that changes, such as a playback position, also 
 ### Adding Tracker Features
 - Modify `discovery/request.rs` for new announce parameters
 - Update `discovery/response.rs` for parsing additional fields
+- UDP trackers have a fixed format instead, in `discovery/udp.rs`
 - When to announce, and what to do with the answer, is in `discovery/tracker.rs`
 
 ### Debugging Peer Communications

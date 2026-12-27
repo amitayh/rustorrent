@@ -1,8 +1,10 @@
 use anyhow::{Error, Result};
+use log::warn;
 use url::Url;
 
 mod file_entry;
 mod info;
+mod trackers;
 
 pub use file_entry::*;
 pub use info::*;
@@ -13,7 +15,9 @@ use crate::core::AsyncDecoder;
 /// A parsed `.torrent` file (BEP 3 calls it the metainfo file).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metainfo {
-    pub announce: Url,
+    /// In tiers (BEP 12): the trackers of one stand in for each other. A torrent
+    /// without any has only the DHT to find peers.
+    pub trackers: Vec<Vec<Url>>,
     pub info: Info,
 }
 
@@ -21,10 +25,12 @@ impl TryFrom<Value> for Metainfo {
     type Error = Error;
 
     fn try_from(mut value: Value) -> Result<Self> {
-        let announce: String = value.remove_entry("announce")?.try_into()?;
-        let announce = Url::parse(&announce)?;
+        let trackers = trackers::parse(&mut value)?;
+        if trackers.is_empty() {
+            warn!("the torrent has no tracker that we can use");
+        }
         let info = value.remove_entry("info")?.try_into()?;
-        Ok(Metainfo { announce, info })
+        Ok(Metainfo { trackers, info })
     }
 }
 
@@ -80,8 +86,10 @@ mod tests {
         let metainfo = Metainfo::try_from(value).expect("invalid metainfo");
 
         assert_eq!(
-            metainfo.announce.to_string(),
-            "udp://tracker.opentrackr.org:1337/announce".to_string()
+            metainfo.trackers,
+            [["udp://tracker.opentrackr.org:1337/announce"
+                .parse()
+                .unwrap()]]
         );
         assert_eq!(metainfo.info.piece_length, 1234);
         assert_eq!(metainfo.info.piece_hashes, vec![Sha1(piece1), Sha1(piece2)]);
