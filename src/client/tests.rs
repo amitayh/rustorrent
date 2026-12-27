@@ -121,7 +121,7 @@ impl Tracker {
 
     /// The same torrent, on this tracker
     fn track(&self, mut metainfo: Metainfo) -> Metainfo {
-        metainfo.announce = self.server.uri().parse().unwrap();
+        metainfo.trackers = vec![vec![self.server.uri().parse().unwrap()]];
         metainfo
     }
 

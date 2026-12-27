@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use log::{error, info};
+use rand::seq::SliceRandom;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
@@ -74,12 +75,13 @@ impl Client {
         info!("listening on port {port}");
 
         let info_hash = metainfo.info.info_hash.clone();
-        let tracker = tracker::Tracker::new(
-            metainfo.announce.clone(),
-            info_hash.clone(),
-            config.peer_id.clone(),
-            port,
-        );
+        let tiers = metainfo.trackers.iter().map(|urls| {
+            let mut urls = urls.clone();
+            // So that not all clients ask the same one first
+            urls.shuffle(&mut rand::rng());
+            tracker::Tier::new(urls, info_hash.clone(), config.peer_id.clone(), port)
+        });
+        let tiers: Vec<_> = tiers.collect();
         let opening = spawn_blocking(move || OpenTorrent::open(&metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
@@ -89,12 +91,14 @@ impl Client {
         let stop = CancellationToken::new();
         let stop_discovery = CancellationToken::new();
         let mut discovery = JoinSet::new();
-        discovery.spawn(tracker::announce(
-            tracker,
-            stats.clone(),
-            found_tx.clone(),
-            stop_discovery.clone(),
-        ));
+        for tier in tiers {
+            discovery.spawn(tracker::announce(
+                tier,
+                stats.clone(),
+                found_tx.clone(),
+                stop_discovery.clone(),
+            ));
+        }
         discovery.spawn(search_dht(
             info_hash,
             port,
@@ -116,7 +120,7 @@ impl Client {
                 error!("the event loop failed: {err:#}");
                 Err(err.context("the event loop failed"))
             });
-            // Only now, so that the tracker gets the last stats
+            // Only now, so that the trackers get the last stats
             stop_discovery.cancel();
             while let Some(ended) = discovery.join_next().await {
                 log_panic(ended);

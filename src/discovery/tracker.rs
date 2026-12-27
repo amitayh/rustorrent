@@ -1,4 +1,4 @@
-//! Finds peers by announcing to the torrent's tracker.
+//! Finds peers by announcing to the torrent's trackers.
 
 use std::io;
 use std::net::SocketAddr;
@@ -7,11 +7,13 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use log::{error, info, warn};
 use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::request::{AnnounceEvent, AnnounceRequest};
 use super::response::{AnnounceResponse, failure_reason};
+use super::udp;
 use crate::bencoding::Value;
 use crate::core::{AsyncDecoder, PeerId, Sha1};
 use crate::swarm::stats::Stats;
@@ -19,29 +21,33 @@ use crate::swarm::stats::Stats;
 /// The longest answer we read from a tracker.
 const MAX_ANSWER: usize = 1024 * 1024;
 
-/// A torrent's tracker, and what we tell it about ourselves.
+/// Trackers that stand in for each other (a "tier" in BEP 12), and what we tell them
+/// about ourselves.
 #[derive(Debug, Clone)]
-pub struct Tracker {
-    url: Url,
+pub struct Tier {
+    /// In the order to try them. The last one that answered moves to the front.
+    urls: Vec<Url>,
     info_hash: Sha1,
     peer_id: PeerId,
     /// Where we listen for peers
     port: u16,
-    /// The wait after the first failed announce
+    /// The wait after all of them failed for the first time
     first_retry: Duration,
-    /// The delay between failed announces doubles up to this
+    /// The delay doubles up to this while all of them fail
     max_retry: Duration,
     /// The longest wait the tracker can ask for
     max_interval: Duration,
     request_timeout: Duration,
+    /// How long to wait for a UDP packet before sending it again
+    resend: Duration,
     /// The time allowed for "stopped", which holds up shutdown
     stop_timeout: Duration,
 }
 
-impl Tracker {
-    pub fn new(url: Url, info_hash: Sha1, peer_id: PeerId, port: u16) -> Self {
+impl Tier {
+    pub fn new(urls: Vec<Url>, info_hash: Sha1, peer_id: PeerId, port: u16) -> Self {
         Self {
-            url,
+            urls,
             info_hash,
             peer_id,
             port,
@@ -49,19 +55,21 @@ impl Tracker {
             max_retry: Duration::from_secs(30 * 60),
             max_interval: Duration::from_secs(3 * 60 * 60),
             request_timeout: Duration::from_secs(15),
+            resend: Duration::from_secs(4),
             stop_timeout: Duration::from_secs(5),
         }
     }
 
     fn request(
         &self,
+        url: &Url,
         stats: &watch::Receiver<Stats>,
         event: Option<AnnounceEvent>,
         tracker_id: Option<Vec<u8>>,
     ) -> AnnounceRequest {
         let stats = stats.borrow();
         AnnounceRequest {
-            announce: self.url.clone(),
+            announce: url.clone(),
             info_hash: self.info_hash.clone(),
             peer_id: self.peer_id.clone(),
             port: self.port,
@@ -74,16 +82,18 @@ impl Tracker {
     }
 }
 
-/// An announce succeeded, so the tracker knows of us.
+/// An announce succeeded, so the tracker at `url` knows of us.
 struct Registration {
+    url: Url,
     tracker_id: Option<Vec<u8>>,
 }
 
-/// Announces to `tracker` until `stop`: on the interval it asks for, and with
-/// growing delays while it fails. The peers it knows go into `found`. On the way
-/// out it tells the tracker that we "stopped", if the tracker ever answered.
+/// Announces to one tracker of `tier` until `stop`: on the interval it asks for. If it
+/// fails, the next one is asked at once, and with growing delays when all of them
+/// fail. The peers they know go into `found`. On the way out it tells the last tracker
+/// that answered, if any did, that we "stopped".
 pub async fn announce(
-    tracker: Tracker,
+    mut tier: Tier,
     stats: watch::Receiver<Stats>,
     found: mpsc::Sender<SocketAddr>,
     stop: CancellationToken,
@@ -93,13 +103,13 @@ pub async fn announce(
     tokio::select! {
         biased;
         () = stop.cancelled() => {}
-        () = keep_announcing(&client, &tracker, &stats, &found, &mut registration) => {}
+        () = keep_announcing(&client, &mut tier, &stats, &found, &mut registration) => {}
     }
 
-    if let Some(Registration { tracker_id }) = registration {
+    if let Some(Registration { url, tracker_id }) = registration {
         info!("telling the tracker we stopped");
-        let request = tracker.request(&stats, Some(AnnounceEvent::Stopped), tracker_id);
-        if let Err(err) = send_stopped(&client, request, tracker.stop_timeout).await {
+        let request = tier.request(&url, &stats, Some(AnnounceEvent::Stopped), tracker_id);
+        if let Err(err) = send_stopped(&client, request, &tier).await {
             error!("failed to tell the tracker we stopped: {err:#}");
         }
     }
@@ -108,40 +118,16 @@ pub async fn announce(
 /// Never returns: it is dropped to stop it, whatever it is waiting for.
 async fn keep_announcing(
     client: &reqwest::Client,
-    tracker: &Tracker,
+    tier: &mut Tier,
     stats: &watch::Receiver<Stats>,
     found: &mpsc::Sender<SocketAddr>,
     registration: &mut Option<Registration>,
 ) {
-    let mut retry = tracker.first_retry;
+    let mut retry = tier.first_retry;
     loop {
-        // "started" until the tracker has heard it
-        let event = match registration {
-            Some(_) => None,
-            None => Some(AnnounceEvent::Started),
-        };
-        let tracker_id = registration
-            .as_ref()
-            .and_then(|known| known.tracker_id.clone());
-        let request = tracker.request(stats, event, tracker_id.clone());
-
-        info!("announcing to the tracker...");
-        let answer = send(client, request, tracker.request_timeout)
-            .await
-            .and_then(|answer| AnnounceResponse::try_from(answer?));
-        let wait = match answer {
-            Ok(response) => {
-                info!("got {} peers from the tracker", response.peers.len());
-                if response.skipped_peers > 0 {
-                    warn!(
-                        "skipped {} unreadable peers from the tracker",
-                        response.skipped_peers
-                    );
-                }
-                *registration = Some(Registration {
-                    tracker_id: response.tracker_id.or(tracker_id),
-                });
-                retry = tracker.first_retry;
+        let wait = match ask_in_turn(client, tier, stats, registration).await {
+            Some(response) => {
+                retry = tier.first_retry;
                 for peer in response.peers {
                     // Nobody wants peers any more, but the tracker still wants
                     // to hear from us
@@ -153,17 +139,92 @@ async fn keep_announcing(
                 // would silence us for good
                 response
                     .interval
-                    .min(tracker.max_interval)
-                    .max(tracker.first_retry)
+                    .min(tier.max_interval)
+                    .max(tier.first_retry)
             }
-            Err(err) => {
-                error!("announce failed, retrying in {retry:?}: {err:#}");
+            None => {
+                error!("no tracker answered, retrying in {retry:?}");
                 let wait = retry;
-                retry = retry.saturating_mul(2).min(tracker.max_retry);
+                retry = retry.saturating_mul(2).min(tier.max_retry);
                 wait
             }
         };
         tokio::time::sleep(wait).await;
+    }
+}
+
+/// Announces to one tracker after the other until one answers. That one is asked first
+/// the next time.
+async fn ask_in_turn(
+    client: &reqwest::Client,
+    tier: &mut Tier,
+    stats: &watch::Receiver<Stats>,
+    registration: &mut Option<Registration>,
+) -> Option<AnnounceResponse> {
+    for index in 0..tier.urls.len() {
+        let url = tier.urls[index].clone();
+        let known = registration.as_ref().filter(|known| known.url == url);
+        // "started" until the tracker has heard it
+        let event = match known {
+            Some(_) => None,
+            None => Some(AnnounceEvent::Started),
+        };
+        let tracker_id = known.and_then(|known| known.tracker_id.clone());
+        let request = tier.request(&url, stats, event, tracker_id.clone());
+
+        // Without the path and the query, which may hold a passkey
+        let name = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+        info!("announcing to {name}...");
+        match send(client, request, tier).await {
+            Ok(response) => {
+                info!("got {} peers from {name}", response.peers.len());
+                if response.skipped_peers > 0 {
+                    warn!(
+                        "skipped {} unreadable peers from {name}",
+                        response.skipped_peers
+                    );
+                }
+                *registration = Some(Registration {
+                    url,
+                    tracker_id: response.tracker_id.clone().or(tracker_id),
+                });
+                tier.urls[..=index].rotate_right(1);
+                return Some(response);
+            }
+            Err(err) => error!("announcing to {name} failed: {err:#}"),
+        }
+    }
+    None
+}
+
+/// Sends one announce, over the protocol that the URL names.
+async fn send(
+    client: &reqwest::Client,
+    request: AnnounceRequest,
+    tier: &Tier,
+) -> Result<AnnounceResponse> {
+    match Protocol::of(&request) {
+        Protocol::Http => send_http(client, request, tier.request_timeout)
+            .await
+            .and_then(|answer| AnnounceResponse::try_from(answer?)),
+        Protocol::Udp => {
+            timeout(tier.request_timeout, udp::announce(&request, tier.resend)).await?
+        }
+    }
+}
+
+enum Protocol {
+    Http,
+    Udp,
+}
+
+impl Protocol {
+    /// Parsing the torrent left out the trackers with other schemes.
+    fn of(request: &AnnounceRequest) -> Self {
+        match request.announce.scheme() {
+            "udp" => Self::Udp,
+            _ => Self::Http,
+        }
     }
 }
 
@@ -172,19 +233,26 @@ async fn keep_announcing(
 async fn send_stopped(
     client: &reqwest::Client,
     request: AnnounceRequest,
-    timeout: Duration,
+    tier: &Tier,
 ) -> Result<()> {
-    let _ = send(client, request, timeout).await?;
+    match Protocol::of(&request) {
+        Protocol::Http => {
+            let _ = send_http(client, request, tier.stop_timeout).await?;
+        }
+        Protocol::Udp => {
+            timeout(tier.stop_timeout, udp::announce(&request, tier.resend)).await??;
+        }
+    }
     Ok(())
 }
 
-/// Sends one announce, and returns the answer unless the tracker turned it down.
+/// Sends one announce over HTTP, and returns the answer unless the tracker turned it down.
 /// Whether the answer makes sense is the caller's business. The errors leave out
 /// the URL, which may hold a passkey.
-async fn send(
+async fn send_http(
     client: &reqwest::Client,
     request: AnnounceRequest,
-    timeout: Duration,
+    limit: Duration,
 ) -> Result<io::Result<Value>> {
     let exchange = async {
         let mut response = client
@@ -214,15 +282,15 @@ async fn send(
         }
         Ok(answer)
     };
-    tokio::time::timeout(timeout, exchange).await?
+    timeout(limit, exchange).await?
 }
 
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, UdpSocket};
     use tokio::task::JoinHandle;
-    use tokio::time::{Instant, sleep, timeout};
+    use tokio::time::{Instant, sleep};
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -281,11 +349,11 @@ mod tests {
             .await;
     }
 
-    fn tracker(server: &MockServer, path: &str) -> Tracker {
+    fn tracker(server: &MockServer, path: &str) -> Tier {
         let url = Url::parse(&format!("{}{path}", server.uri())).unwrap();
-        Tracker {
+        Tier {
             first_retry: SHORT,
-            ..Tracker::new(url, Sha1([1; 20]), PeerId([b'p'; 20]), 6881)
+            ..Tier::new(vec![url], Sha1([1; 20]), PeerId([b'p'; 20]), 6881)
         }
     }
 
@@ -297,7 +365,7 @@ mod tests {
     }
 
     impl Announcing {
-        fn start(tracker: Tracker, left: u64, room: usize) -> Self {
+        fn start(tracker: Tier, left: u64, room: usize) -> Self {
             let (found_tx, found) = mpsc::channel(room);
             let stop = CancellationToken::new();
             let (stats, stats_rx) = self::stats(left);
@@ -373,7 +441,7 @@ mod tests {
         let server = MockServer::start().await;
         answer_once(&server, peers(600).set_delay(Duration::from_secs(10))).await;
         answer(&server, peers(600)).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             request_timeout: Duration::from_millis(200),
             ..tracker(&server, "/announce")
         };
@@ -410,7 +478,7 @@ mod tests {
     async fn an_interval_of_zero_waits_for_the_first_retry_delay() {
         let server = MockServer::start().await;
         answer(&server, peers(0)).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             first_retry: Duration::from_millis(500),
             ..tracker(&server, "/announce")
         };
@@ -427,7 +495,7 @@ mod tests {
     async fn the_retry_delay_doubles() {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             first_retry: Duration::from_millis(100),
             ..tracker(&server, "/announce")
         };
@@ -466,7 +534,7 @@ mod tests {
         let server = MockServer::start().await;
         answer_once(&server, peers(600)).await;
         answer(&server, peers(600).set_delay(Duration::from_secs(10))).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             stop_timeout: Duration::from_millis(100),
             ..tracker(&server, "/announce")
         };
@@ -494,7 +562,7 @@ mod tests {
     async fn stopping_interrupts_a_retry_delay() {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             first_retry: Duration::from_secs(60),
             ..tracker(&server, "/announce")
         };
@@ -567,11 +635,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", listener.local_addr().unwrap());
         let url = url.parse().unwrap();
-        let tracker = Tracker {
+        let tracker = Tier {
             first_retry: SHORT,
             // Longer than we wait for the next announce
             request_timeout: Duration::from_secs(60),
-            ..Tracker::new(url, Sha1([1; 20]), PeerId([b'p'; 20]), 6881)
+            ..Tier::new(vec![url], Sha1([1; 20]), PeerId([b'p'; 20]), 6881)
         };
         let announcing = Announcing::start(tracker, 100, 8);
 
@@ -621,10 +689,15 @@ mod tests {
     async fn say_stopped(response: ResponseTemplate) -> Result<()> {
         let server = MockServer::start().await;
         answer(&server, response).await;
-        let request =
-            tracker(&server, "/announce").request(&stats(0).1, Some(AnnounceEvent::Stopped), None);
+        let tier = tracker(&server, "/announce");
+        let request = tier.request(
+            &tier.urls[0],
+            &stats(0).1,
+            Some(AnnounceEvent::Stopped),
+            None,
+        );
 
-        send_stopped(&reqwest::Client::new(), request, PATIENCE).await
+        send_stopped(&reqwest::Client::new(), request, &tier).await
     }
 
     #[tokio::test]
@@ -704,7 +777,7 @@ mod tests {
     async fn the_retry_delay_stops_growing() {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             max_retry: SHORT * 2,
             ..tracker(&server, "/announce")
         };
@@ -734,7 +807,7 @@ mod tests {
     async fn the_interval_has_a_limit() {
         let server = MockServer::start().await;
         answer(&server, peers(i64::MAX)).await;
-        let tracker = Tracker {
+        let tracker = Tier {
             max_interval: SHORT * 2,
             ..tracker(&server, "/announce")
         };
@@ -765,7 +838,7 @@ mod tests {
         let url = Url::parse(&format!("{}/announce", server.uri())).unwrap();
         let mut info_hash = [b' '; 20];
         info_hash[0] = b'+';
-        let tracker = Tracker::new(url, Sha1(info_hash), PeerId([b' '; 20]), 6881);
+        let tracker = Tier::new(vec![url], Sha1(info_hash), PeerId([b' '; 20]), 6881);
 
         let announcing = Announcing::start(tracker, 100, 8);
         let queries = wait_for_requests(&server, 1).await;
@@ -776,5 +849,83 @@ mod tests {
             "{queries:?}"
         );
         announcing.stop().await;
+    }
+
+    /// Asks `first`, and then `second`
+    fn both(first: &MockServer, second: &MockServer) -> Tier {
+        let mut tier = tracker(first, "/announce");
+        tier.urls.extend(tracker(second, "/announce").urls);
+        tier
+    }
+
+    #[tokio::test]
+    async fn when_a_tracker_fails_the_next_one_is_asked_at_once_and_stays_first() {
+        let (broken, working) = (MockServer::start().await, MockServer::start().await);
+        answer(&broken, ResponseTemplate::new(500)).await;
+        answer(&working, peers(0)).await;
+
+        let mut announcing = Announcing::start(both(&broken, &working), 100, 100);
+        assert_eq!(announcing.next_peer().await, PEER.parse().unwrap());
+        wait_for_requests(&working, 3).await;
+        announcing.stop().await;
+
+        assert_eq!(queries(&broken).await.len(), 1);
+        let queries = queries(&working).await;
+        assert!(queries[0].contains("event=started"), "{queries:?}");
+        assert!(!queries[1].contains("event="), "{queries:?}");
+        let last = queries.last().unwrap();
+        assert!(last.contains("event=stopped"), "{queries:?}");
+    }
+
+    #[tokio::test]
+    async fn a_tracker_that_takes_over_hears_started_and_no_id_of_another() {
+        let (first, second) = (MockServer::start().await, MockServer::start().await);
+        answer_once(&first, peers(0)).await;
+        answer(&first, ResponseTemplate::new(500)).await;
+        answer(&second, peers(600)).await;
+
+        let announcing = Announcing::start(both(&first, &second), 100, 100);
+        let queries = wait_for_requests(&second, 1).await;
+        announcing.stop().await;
+
+        assert!(queries[0].contains("event=started"), "{queries:?}");
+        assert!(!queries[0].contains("trackerid"), "{queries:?}");
+    }
+
+    #[tokio::test]
+    async fn announces_over_udp_and_says_stopped() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("udp://{}/announce", socket.local_addr().unwrap());
+        let tier = Tier::new(
+            vec![url.parse().unwrap()],
+            Sha1([1; 20]),
+            PeerId([b'p'; 20]),
+            6881,
+        );
+        let (heard_tx, mut heard) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut packet = [0; 200];
+            loop {
+                let (len, from) = socket.recv_from(&mut packet).await.unwrap();
+                // The action and the transaction id
+                let mut answer = packet[8..16].to_vec();
+                if len == 16 {
+                    answer.extend_from_slice(&[7; 8]);
+                } else {
+                    heard_tx.send(packet[83]).unwrap();
+                    answer.extend_from_slice(b"\0\0\x02\x58\0\0\0\0\0\0\0\0");
+                    answer.extend_from_slice(b"\x01\x02\x03\x04\x04\xD2");
+                }
+                socket.send_to(&answer, from).await.unwrap();
+            }
+        });
+
+        let mut announcing = Announcing::start(tier, 100, 8);
+        assert_eq!(announcing.next_peer().await, PEER.parse().unwrap());
+        announcing.stop().await;
+
+        assert_eq!(heard.try_recv(), Ok(2), "started");
+        assert_eq!(heard.try_recv(), Ok(3), "stopped");
+        server.abort();
     }
 }
