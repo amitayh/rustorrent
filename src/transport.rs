@@ -1,8 +1,9 @@
 //! How we reach peers, and how they reach us.
 
 use std::io;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use log::info;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -48,16 +49,29 @@ pub struct Tcp {
 }
 
 impl Tcp {
-    /// Listens on `port` of all our addresses, IPv6 and IPv4. If it is 0, on a port
-    /// that is free: [`Self::port`] says which.
+    /// Listens on `port` of all our addresses, IPv6 and IPv4, or only IPv4 on a machine
+    /// without IPv6. If it is 0, on a port that is free: [`Self::port`] says which.
     pub async fn bind(port: u16) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await?;
+        let dual_stack = TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await;
+        let listener = or_ipv4(dual_stack, port).await?;
         Ok(Self { listener })
     }
 
     /// The port that peers can connect to.
     pub fn port(&self) -> io::Result<u16> {
         Ok(self.listener.local_addr()?.port())
+    }
+}
+
+/// Listens on IPv4 if `dual_stack` failed, unless that was because `port` is taken. Then
+/// IPv4 alone could still work, but peers that use IPv6 would reach someone else.
+async fn or_ipv4(dual_stack: io::Result<TcpListener>, port: u16) -> io::Result<TcpListener> {
+    match dual_stack {
+        Err(err) if err.kind() != io::ErrorKind::AddrInUse => {
+            info!("listening on IPv4 only, because IPv6 failed: {err}");
+            TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+        }
+        result => result,
     }
 }
 
@@ -88,8 +102,6 @@ impl Transport for Tcp {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV6};
-
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -122,12 +134,26 @@ mod tests {
         connects_over((Ipv6Addr::LOCALHOST, 0)).await;
     }
 
+    #[tokio::test]
+    async fn without_ipv6_it_listens_on_ipv4() {
+        let no_ipv6 = Err(io::ErrorKind::Unsupported.into());
+        let listener = or_ipv4(no_ipv6, 0).await.unwrap();
+        assert!(listener.local_addr().unwrap().is_ipv4());
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_is_not_tried_again_on_ipv4() {
+        let taken = Err(io::ErrorKind::AddrInUse.into());
+        let err = or_ipv4(taken, 0).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+    }
+
     /// Such an address means nothing without its scope id. macOS has one on loopback,
     /// `fe80::1%lo0`, but Linux does not.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn connects_over_a_link_local_address() {
         let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-        connects_over(SocketAddrV6::new(ip, 0, 0, 1)).await;
+        connects_over(std::net::SocketAddrV6::new(ip, 0, 0, 1)).await;
     }
 }
