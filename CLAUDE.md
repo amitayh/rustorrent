@@ -113,7 +113,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - `WireRange` is the unchecked form, as sent by a peer. The bytes themselves are always called `data`
 
 #### 7. **Transport** (`src/transport.rs`)
-- **Transport**: Dials and accepts peers, and hands out byte streams. **Tcp** is the real one
+- **Transport**: Dials and accepts peers, and hands out byte streams. **Tcp** is the real one. It listens on IPv6 and IPv4, or only on IPv4 where there is no IPv6
 - Accepting has two steps: `accept` waits for the next peer, and `complete` gets it ready to talk. The event loop accepts one peer after the other, but completes each in its own task, together with the handshake
 
 #### 8. **Message Protocol** (`src/message/`)
@@ -175,6 +175,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 - **No real network**: Client tests call `Client::start_with`, which takes the DHT search as an argument, because `Client::start` searches the real DHT. The DHT's own tests run on a `mainline` testnet on loopback
 - **Fixtures** (`src/fixtures.rs`): What several modules' tests share, such as temp folders and the "Alice in Wonderland" torrent with 6 pieces (32 KiB each)
 - **Speed** (`client::tests::loopback_speed`, ignored by default): Results vary a lot between runs, so compare medians of several
+- **CI** (`.github/workflows/ci.yml`): Formatting, clippy with warnings as errors, and all the tests, on Linux and macOS. The tests need IPv6 on loopback, and a user other than root
 
 ## Common Development Tasks
 
