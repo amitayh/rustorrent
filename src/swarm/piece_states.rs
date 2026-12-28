@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::iter;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -174,12 +175,9 @@ impl PieceStates {
             return Delivery::Unexpected;
         };
         partial.set(block, BlockState::Received(data));
-        match partial.complete_data() {
+        match active.finish() {
             None => Delivery::Accepted { others },
-            Some(data) => {
-                *active = ActivePiece::Storing;
-                Delivery::Completed { others, data }
-            }
+            Some(data) => Delivery::Completed { others, data },
         }
     }
 
@@ -289,6 +287,19 @@ impl ActivePiece {
         })
     }
 
+    /// If every block is received, returns the data of the piece, which is
+    /// `Storing` from then on.
+    fn finish(&mut self) -> Option<PieceData> {
+        let blocks = &mut self.downloading_mut()?.blocks;
+        if !blocks.iter().all(BlockState::is_received) {
+            return None;
+        }
+        let blocks = mem::take(blocks).into_iter();
+        let data: Vec<_> = blocks.filter_map(BlockState::into_received).collect();
+        *self = Self::Storing;
+        Some(data.into())
+    }
+
     fn downloading(&self) -> Option<&PartialPiece> {
         match self {
             Self::Downloading(partial) => Some(partial),
@@ -325,20 +336,6 @@ impl PartialPiece {
         }
         Some(requesters.iter().filter(|id| *id != from).collect())
     }
-
-    /// The data of the piece, if every block is received.
-    fn complete_data(&self) -> Option<PieceData> {
-        let data = self.blocks.iter().map(|state| match state {
-            BlockState::Received(data) => Some(data),
-            BlockState::Unrequested | BlockState::Requested(_) => None,
-        });
-        // Checked first, so that only the last block pays for the copy
-        if data.clone().any(|data| data.is_none()) {
-            return None;
-        }
-        let blocks: Vec<Bytes> = data.flatten().cloned().collect();
-        Some(blocks.into())
-    }
 }
 
 impl BlockState {
@@ -356,6 +353,17 @@ impl BlockState {
 
     fn is_unrequested(&self) -> bool {
         matches!(self, Self::Unrequested)
+    }
+
+    fn is_received(&self) -> bool {
+        matches!(self, Self::Received(_))
+    }
+
+    fn into_received(self) -> Option<Bytes> {
+        match self {
+            Self::Received(data) => Some(data),
+            Self::Unrequested | Self::Requested(_) => None,
+        }
     }
 }
 

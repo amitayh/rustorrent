@@ -84,10 +84,9 @@ fn check(message: Message, geometry: &Geometry) -> Result<Recipient, Message> {
             Some(piece) => FromPeer::Have(piece),
             None => return Err(message),
         },
-        Message::Bitfield(bits) => match geometry.piece_set(bits.clone()) {
-            Some(pieces) => FromPeer::Bitfield(pieces),
-            None => return Err(Message::Bitfield(bits)),
-        },
+        Message::Bitfield(bits) => {
+            FromPeer::Bitfield(geometry.piece_set(bits).map_err(Message::Bitfield)?)
+        }
         Message::Block {
             piece,
             offset,

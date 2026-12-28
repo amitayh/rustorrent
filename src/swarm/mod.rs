@@ -289,6 +289,7 @@ impl Swarm {
     fn stored(&mut self, piece: PieceIndex, commands: &mut Vec<Command>) -> Refill {
         self.states.stored(piece);
         let have = self.states.have();
+        commands.reserve(self.peers.len());
         for (id, peer) in &mut self.peers {
             commands.push(Command::Send(*id, ToPeer::Have(piece)));
             // Only its owners can have run out of pieces we need
@@ -333,7 +334,7 @@ impl Swarm {
     /// One choking round: chooses anew whom to serve.
     fn rechoke(&mut self, commands: &mut Vec<Command>) {
         let phase = self.phase();
-        let mut interested = Vec::new();
+        let mut interested = Vec::with_capacity(self.peers.len());
         for (id, peer) in &self.peers {
             let meter = match phase {
                 Phase::Leeching => &peer.download,
@@ -345,7 +346,7 @@ impl Swarm {
                 Interest::Interested => interested.push((*id, meter.rate())),
             }
         }
-        let served = self.choker.rechoke(&interested, &mut self.rng);
+        let served = self.choker.rechoke(interested, &mut self.rng);
         for (id, peer) in &mut self.peers {
             let service = if served.contains(id) {
                 Service::WeServe
@@ -373,9 +374,8 @@ impl Swarm {
             warn!("{id:?} has stalled, taking back its requests");
             *pace = Pace::Probe { stalled: now };
             *in_flight = InFlight::Nothing;
-            for block in self.states.release(*id) {
-                commands.push(Command::Send(*id, ToPeer::Cancel(block)));
-            }
+            let released = self.states.release(*id).into_iter();
+            commands.extend(released.map(|block| Command::Send(*id, ToPeer::Cancel(block))));
             refill = Refill::Everyone;
         }
         refill
@@ -423,30 +423,37 @@ impl Swarm {
             Pace::Probe { stalled: _ } => 1,
         };
         let free_slots = max_requests.saturating_sub(in_flight.count());
-        let blocks: Vec<BlockId> = match wanted {
+        if free_slots == 0 {
+            return 0;
+        }
+        let commands_before = commands.len();
+        match wanted {
             Wanted::Unrequested => {
-                iter::from_fn(|| self.states.request_new(id, &peer.has, &self.availability))
-                    .take(free_slots)
-                    .collect()
+                commands.extend(
+                    iter::from_fn(|| self.states.request_new(id, &peer.has, &self.availability))
+                        .take(free_slots)
+                        .map(|block| Command::Send(id, ToPeer::Request(block))),
+                );
             }
             Wanted::Copies => {
                 let max_requesters = self.settings.end_game_requesters;
-                self.states
-                    .request_copies(id, &peer.has, max_requesters, free_slots)
+                commands.extend(
+                    self.states
+                        .request_copies(id, &peer.has, max_requesters, free_slots)
+                        .into_iter()
+                        .map(|block| Command::Send(id, ToPeer::Request(block))),
+                );
             }
-        };
-        let requested = blocks.len();
-        in_flight.requested(requested, now);
-        for block in blocks {
-            commands.push(Command::Send(id, ToPeer::Request(block)));
         }
+        let requested = commands.len() - commands_before;
+        in_flight.requested(requested, now);
         requested
     }
 
     /// All peers that serve us, in the order in which they may choose blocks: the
     /// fastest first, and the stalled ones last, in turn.
     fn everyone(&self) -> Vec<SessionId> {
-        let mut ranked = Vec::new();
+        let mut ranked = Vec::with_capacity(self.peers.len());
         for (id, peer) in &self.peers {
             match peer.supply {
                 Supply::ChokesUs => {}

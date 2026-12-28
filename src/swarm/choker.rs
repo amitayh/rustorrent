@@ -38,19 +38,18 @@ impl Choker {
     /// how fast each one is. Returns the ones to serve until the next round.
     pub fn rechoke(
         &mut self,
-        interested: &[(SessionId, TransferRate)],
+        mut interested: Vec<(SessionId, TransferRate)>,
         rng: &mut impl Rng,
     ) -> BTreeSet<SessionId> {
-        let mut ranked = interested.to_vec();
-        ranked.sort_unstable_by_key(|(id, rate)| (Reverse(*rate), *id));
-        let (fastest, others) = ranked.split_at(ranked.len().min(self.slots.get()));
+        interested.sort_unstable_by_key(|(id, rate)| (Reverse(*rate), *id));
+        let (fastest, others) = interested.split_at(interested.len().min(self.slots.get()));
 
         self.rounds += 1;
         if self.rounds == self.rounds_per_rotation.get() {
             self.rounds = 0;
             self.optimistic = others.choose(rng).map(|(id, _)| *id);
         } else {
-            let still_interested = |id: &SessionId| ranked.iter().any(|(other, _)| other == id);
+            let still_interested = |id: &SessionId| interested.iter().any(|(other, _)| other == id);
             self.optimistic = self.optimistic.filter(still_interested);
         }
         let fastest = fastest.iter().map(|(id, _)| *id);
@@ -89,7 +88,7 @@ mod tests {
                 .iter()
                 .map(|(id, rate)| (*id, TransferRate::kbps(*rate)))
                 .collect();
-            self.choker.rechoke(&interested, &mut self.rng)
+            self.choker.rechoke(interested, &mut self.rng)
         }
     }
 

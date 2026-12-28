@@ -193,18 +193,18 @@ impl Geometry {
         }
     }
 
-    /// The pieces in a peer's bitfield. `None` if it is of the wrong length or
-    /// has a spare bit set.
-    pub fn piece_set(&self, bits: BitSet) -> Option<PieceSet> {
+    /// The pieces in a peer's bitfield. Gives `bits` back if it is of the wrong
+    /// length or has a spare bit set.
+    pub fn piece_set(&self, bits: BitSet) -> Result<PieceSet, BitSet> {
         let total_pieces = self.total_pieces();
         let total_bits = bits.get_ref().len();
         if total_bits.div_ceil(8) != total_pieces.div_ceil(8) {
-            return None;
+            return Err(bits);
         }
         if (total_pieces..total_bits).any(|spare| bits.contains(spare)) {
-            return None;
+            return Err(bits);
         }
-        Some(PieceSet { bits })
+        Ok(PieceSet { bits })
     }
 
     /// The real size of `piece`: the piece length, or less for the last piece.
@@ -507,7 +507,8 @@ pub mod tests {
     fn piece_set_rejects_a_set_spare_bit() {
         let geometry = alice();
         for bytes in [[0b1000_0010], [0b0000_0001]] {
-            assert_eq!(geometry.piece_set(BitSet::from_bytes(&bytes)), None);
+            let bits = BitSet::from_bytes(&bytes);
+            assert_eq!(geometry.piece_set(bits.clone()), Err(bits));
         }
     }
 
@@ -515,7 +516,8 @@ pub mod tests {
     fn piece_set_rejects_a_wrong_byte_count() {
         let geometry = alice();
         for bytes in [&[][..], &[0, 0]] {
-            assert_eq!(geometry.piece_set(BitSet::from_bytes(bytes)), None);
+            let bits = BitSet::from_bytes(bytes);
+            assert_eq!(geometry.piece_set(bits.clone()), Err(bits));
         }
     }
 
@@ -524,7 +526,8 @@ pub mod tests {
         let geometry = geometry(1, 8, &[8]);
         let pieces = geometry.piece_set(BitSet::from_bytes(&[0xff])).unwrap();
         assert_eq!(pieces.len(), geometry.pieces().count());
-        assert_eq!(geometry.piece_set(BitSet::from_bytes(&[0xff, 0])), None);
+        let too_long = BitSet::from_bytes(&[0xff, 0]);
+        assert_eq!(geometry.piece_set(too_long.clone()), Err(too_long));
     }
 
     #[test]

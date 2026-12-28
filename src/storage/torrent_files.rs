@@ -92,7 +92,7 @@ impl TorrentFiles {
     /// an error, every file that was there before still has the same contents.
     pub fn open_or_create(info: &Info, folder: &Path) -> Result<(Self, Contents)> {
         // Check all the files that are there before changing anything
-        let mut found = Vec::new();
+        let mut found = Vec::with_capacity(info.files.len());
         for entry in &info.files {
             let path = folder.join(&entry.path);
             let size = entry.size as u64;
@@ -110,7 +110,7 @@ impl TorrentFiles {
         };
         ensure_distinct(existing)?;
 
-        let mut files = Vec::new();
+        let mut files = Vec::with_capacity(found.len());
         let mut start = 0;
         for (path, size, file) in found {
             let file = match file {
