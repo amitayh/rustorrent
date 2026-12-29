@@ -30,7 +30,7 @@ impl From<AnnounceRequest> for Url {
             Some(own) if !own.is_empty() => format!("{own}&"),
             _ => String::new(),
         };
-        // We always ask for the compact list of peers: 6 bytes for each
+        // We always ask for the compact list of peers: 6 bytes for each, or 18 with IPv6
         query.push_str(&format!(
             "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1",
             url_encode(&request.info_hash.0),
