@@ -194,7 +194,7 @@ async fn keep_announcing(
                     .max(config.first_retry)
             }
             None => {
-                error!("no tracker left to try, retrying in {retry:?}");
+                warn!("no tracker left to try, retrying in {retry:?}");
                 let wait = retry;
                 retry = retry
                     .saturating_mul(2)
@@ -248,7 +248,7 @@ async fn first_answer(
                 trackers[..=index].rotate_right(1);
                 return Some(response);
             }
-            Err(err) => error!("announce to {} failed: {err:#}", tracker.url.host()),
+            Err(err) => warn!("announce to {} failed: {err:#}", tracker.url.host()),
         }
     }
     None
