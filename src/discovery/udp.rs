@@ -391,13 +391,18 @@ mod tests {
 
     /// Which of `addrs` we connect to. `tracker` answers.
     async fn connected(addrs: [SocketAddr; 2], tracker: &UdpTracker) -> SocketAddr {
-        let answer = async {
-            let connect = tracker.receive().await;
-            tracker.answer(&connect, CONNECTION_ID).await;
+        let answering = async {
+            loop {
+                let connect = tracker.receive().await;
+                tracker.answer(&connect, CONNECTION_ID).await;
+            }
         };
-        let connecting = connect_to_first(addrs.to_vec(), Duration::MAX);
-        let both = async { tokio::join!(connecting, answer) };
-        let (connected, ()) = timeout(Duration::from_secs(10), both).await.unwrap();
+        // Linux tells us of a refusal only when we send again
+        let connecting = connect_to_first(addrs.to_vec(), Duration::from_millis(20));
+        let connected = tokio::select! {
+            connected = timeout(Duration::from_secs(10), connecting) => connected.unwrap(),
+            () = answering => unreachable!("it goes on for ever"),
+        };
         connected.unwrap().0.peer_addr().unwrap()
     }
 
