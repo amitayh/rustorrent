@@ -1358,6 +1358,11 @@ fn only_blocks_we_asked_for_count_as_downloaded() {
     assert_eq!(client.swarm.stats().upload.bytes, 0);
 }
 
+/// The stats have whole bytes per second
+fn rounded(bytes_per_second: f64) -> TransferRate {
+    TransferRate::from_bytes_per_second(bytes_per_second.round() as u64)
+}
+
 #[test]
 fn rates_are_summed_over_the_peers_we_have() {
     let mut client = Client::with_default_config((1, 3));
@@ -1365,7 +1370,6 @@ fn rates_are_summed_over_the_peers_we_have() {
         let stats = client.swarm.stats();
         (stats.download.rate, stats.upload.rate)
     };
-    let bps = TransferRate::from_bps;
     let block_size = data((0, 0)).len() as f64;
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.unchoke(a);
@@ -1376,15 +1380,15 @@ fn rates_are_summed_over_the_peers_we_have() {
     client.uploaded(a, 100);
     client.uploaded(b, 300);
     client.wait(2);
-    assert_eq!(rates(&client), (bps(1.5 * block_size), bps(200.0)));
+    assert_eq!(rates(&client), (rounded(1.5 * block_size), rounded(200.0)));
 
     client.disconnect(a);
-    assert_eq!(rates(&client), (bps(0.5 * block_size), bps(150.0)));
+    assert_eq!(rates(&client), (rounded(0.5 * block_size), rounded(150.0)));
     assert_eq!(client.swarm.stats().upload.bytes, 400);
 
     // What it did more than 10 seconds ago no longer counts
     client.wait(8);
-    assert_eq!(rates(&client), (bps(0.1 * block_size), bps(30.0)));
+    assert_eq!(rates(&client), (rounded(0.1 * block_size), rounded(30.0)));
     client.wait(1);
     assert_eq!(rates(&client), (TransferRate::EMPTY, TransferRate::EMPTY));
 }
@@ -1392,7 +1396,6 @@ fn rates_are_summed_over_the_peers_we_have() {
 #[test]
 fn the_config_says_how_long_a_transfer_counts() {
     let seconds = Duration::from_secs;
-    let bps = TransferRate::from_bps;
     let block_size = data((0, 0)).len() as f64;
     for (rate_window, after_3_seconds, after_4_seconds) in [
         (seconds(3), 1.0 / 3.0, 0.0),
@@ -1412,8 +1415,8 @@ fn the_config_says_how_long_a_transfer_counts() {
         for (wait, expected) in [(3, after_3_seconds), (1, after_4_seconds)] {
             client.wait(wait);
             let stats = client.swarm.stats();
-            assert_eq!(stats.download.rate, bps(block_size * expected));
-            assert_eq!(stats.upload.rate, bps(1200.0 * expected));
+            assert_eq!(stats.download.rate, rounded(block_size * expected));
+            assert_eq!(stats.upload.rate, rounded(1200.0 * expected));
         }
     }
 }

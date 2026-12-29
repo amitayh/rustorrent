@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use size::Size;
-
 use crate::core::{RollingRate, TransferRate};
 use crate::geometry::{Geometry, PieceSet};
 
@@ -108,8 +106,8 @@ impl RateMeter {
 
     /// Brings `rate` up to date, `elapsed` after the last time.
     pub fn sample(&mut self, elapsed: Duration) {
-        let size = Size::from_bytes(self.bytes);
-        self.rate.record(TransferRate(size, elapsed));
+        let sample = TransferRate::new(self.bytes as u64, elapsed);
+        self.rate.record(sample);
         self.bytes = 0;
     }
 
@@ -120,6 +118,7 @@ impl RateMeter {
 
     /// The rate of all `meters` together.
     pub fn total<'a>(meters: impl Iterator<Item = &'a Self>) -> TransferRate {
-        TransferRate::from_bps(meters.map(|meter| meter.rate().bps()).sum())
+        let total: f64 = meters.map(|meter| meter.rate().bytes_per_second()).sum();
+        TransferRate::from_bytes_per_second(total.round() as u64)
     }
 }

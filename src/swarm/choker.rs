@@ -82,11 +82,11 @@ mod tests {
             }
         }
 
-        /// `interested` has the rate of each peer in KiB/s
-        fn next(&mut self, interested: &[(SessionId, i32)]) -> BTreeSet<SessionId> {
+        /// `interested` has the rate of each peer in bytes per second
+        fn next(&mut self, interested: &[(SessionId, u64)]) -> BTreeSet<SessionId> {
             let interested: Vec<_> = interested
                 .iter()
-                .map(|(id, rate)| (*id, TransferRate::kbps(*rate)))
+                .map(|(id, rate)| (*id, TransferRate::from_bytes_per_second(*rate)))
                 .collect();
             self.choker.rechoke(interested, &mut self.rng)
         }

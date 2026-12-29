@@ -163,11 +163,11 @@ mod tests {
             left: (6 - completed_pieces as u64) * 32 * 1024,
             download: Traffic {
                 bytes: 0,
-                rate: TransferRate::from_bps(2048.0),
+                rate: TransferRate::from_bytes_per_second(2048),
             },
             upload: Traffic {
                 bytes: 0,
-                rate: TransferRate::from_bps(512.0),
+                rate: TransferRate::from_bytes_per_second(512),
             },
         }
     }
