@@ -1022,21 +1022,22 @@ fn cancelled_copy_does_not_restart_the_clock() {
     );
 }
 
-// Fastest first
+// Whom we ask first
 
 #[test]
 fn copies_go_to_the_fastest_peer() {
-    let mut client = Client::with_default_config((4, 1));
+    let mut client = Client::with_default_config((5, 1));
     let slow = [client.connect(&[1]), client.connect(&[2])];
-    let fast = client.connect(&[0]);
+    let fast = client.connect(&[0, 4]);
     for id in [slow[0], slow[1], fast] {
         client.unchoke(id);
     }
     client.deliver(fast, (0, 0));
     client.wait(1);
 
-    // Now each slow peer could copy the block that the other was asked for, and the
-    // fast one both. But nobody has piece 3, so there is no end game yet.
+    // All three have one request. Now each slow peer could copy the block that the
+    // other was asked for, and the fast one both. But nobody has piece 3, so there is
+    // no end game yet.
     assert_eq!(client.have(slow[0], 2), []);
     assert_eq!(client.have(slow[1], 1), []);
     assert_eq!(client.bitfield(fast, &[1, 2]), []);
@@ -1057,16 +1058,18 @@ fn stalled_peer_goes_last_even_if_it_was_the_fastest() {
         stall_timeout: Duration::from_secs(3),
         ..SwarmConfig::default()
     };
-    // Nobody has piece 1, so there is no end game
-    let mut client = Client::new((2, 3), &[], config);
-    let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+    // Nobody has piece 2, so there is no end game
+    let mut client = Client::new((3, 3), &[], config);
+    let [a, b] = [client.connect(&[0]), client.connect(&[0, 1])];
     client.unchoke(a);
-    client.unchoke(b);
     client.deliver(a, (0, 0));
+    client.wait(1);
+    client.unchoke(b);
 
-    // Still within the time that rates are measured over
+    // Still within the time that rates are measured over. `b` has three requests, and
+    // `a` has none now.
     assert_eq!(
-        client.wait(3),
+        client.wait(2),
         [
             client.cancel(a, (0, 1)),
             client.cancel(a, (0, 2)),
@@ -1172,12 +1175,39 @@ fn total_limit_lets_one_second_go_at_once() {
     assert_eq!(client.unchoke(a), client.requests(a, 0..4));
     assert_eq!(client.unchoke(b), []);
     assert_eq!(client.deliver(a, (0, 0)), []);
-    assert_eq!(client.wait(1), client.requests(a, 4..8));
+    assert_eq!(client.wait(1), client.requests(b, 4..8));
 
     // A delivery doesn't have to wait for the tick
     client.now += Duration::from_millis(500);
     assert_eq!(client.deliver(a, (0, 1)), client.requests(a, 8..10));
     assert_eq!(client.deliver(a, (0, 2)), []);
+}
+
+#[test]
+fn peer_with_the_fewest_requests_goes_first_and_then_the_fastest() {
+    let mut client = Client::with_rates(total(blocks_per_second(1)), (1, 20));
+    let [a, b, fast] = [(); 3].map(|()| client.connect(&[0]));
+    client.unchoke(fast);
+    client.deliver(fast, (0, 0));
+    assert_eq!(client.unchoke(a), []);
+    assert_eq!(client.unchoke(b), []);
+    for (index, id) in [(1, fast), (2, a), (3, b), (4, fast), (5, a), (6, b)] {
+        assert_eq!(client.wait(1), [client.request(id, (0, index))]);
+    }
+}
+
+#[test]
+fn peers_that_are_slower_than_the_limit_are_all_asked_within_the_first_ticks() {
+    let mut client = Client::with_rates(total(blocks_per_second(4)), (1, 20));
+    let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
+    assert_eq!(client.unchoke(a), client.requests(a, 0..4));
+    assert_eq!(client.unchoke(b), []);
+    assert_eq!(client.unchoke(c), []);
+    assert_eq!(client.wait(1), client.requests(b, 4..8));
+    // `a` is the fastest now, but still has three requests
+    assert_eq!(client.deliver(a, (0, 0)), []);
+    assert_eq!(client.wait(1), client.requests(c, 8..12));
+    assert_eq!(client.wait(1), client.requests(a, 12..16));
 }
 
 #[test]

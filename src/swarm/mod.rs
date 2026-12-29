@@ -539,20 +539,22 @@ impl Swarm {
         requested
     }
 
-    /// All peers that serve us, in the order in which they may choose blocks: the
-    /// fastest first, and the stalled ones last, in turn.
+    /// All peers that serve us, in the order in which they may choose blocks: the ones
+    /// with the fewest requests first, and the fastest of those. Otherwise a few slow
+    /// peers could get all that a limit allows. The stalled ones go last, in turn.
     fn everyone(&self) -> Vec<SessionId> {
         let mut ranked = Vec::with_capacity(self.peers.len());
         for (id, peer) in &self.peers {
             match peer.supply {
                 Supply::ChokesUs => {}
-                Supply::Serves { pace, in_flight: _ } => {
-                    ranked.push((pace, Reverse(peer.download.rate()), *id));
+                Supply::Serves { pace, in_flight } => {
+                    let speed = peer.download.rate();
+                    ranked.push((pace, in_flight.count(), Reverse(speed), *id));
                 }
             }
         }
         ranked.sort_unstable();
-        ranked.into_iter().map(|(_, _, id)| id).collect()
+        ranked.into_iter().map(|(_, _, _, id)| id).collect()
     }
 
     /// The pace of a peer that `PieceStates` has a request for, and its requests.
