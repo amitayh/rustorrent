@@ -18,7 +18,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -133,6 +133,9 @@ struct EventLoop<T: Transport> {
     accepting: JoinSet<()>,
     accepted: mpsc::Receiver<(T::Incoming, SocketAddr)>,
     handshakes: JoinSet<Attempt<T::Stream>>,
+    /// One for each connection that may be open now, from before its handshake until
+    /// its session ends
+    connection_permits: Arc<Semaphore>,
 
     session_ids: SessionIds,
     session_context: SessionContext,
@@ -150,7 +153,7 @@ struct EventLoop<T: Transport> {
 
 /// How it went to connect to a peer and shake hands.
 enum Attempt<S> {
-    Connected(SocketAddr, Handshaken<S>),
+    Connected(SocketAddr, Handshaken<S>, OwnedSemaphorePermit),
     /// We dialed this address
     DialFailed(SocketAddr),
     /// The peer dialed us, and nobody waits for it
@@ -174,6 +177,7 @@ impl<T: Transport> EventLoop<T> {
             config.connections.accept_retry,
         ));
         let (events_tx, events) = mpsc::channel(EVENTS_BUFFER);
+        let max_connections = config.connections.max_connections.get();
         let max_stores = config.storage.max_concurrent_stores.get();
         Self {
             swarm: Swarm::new(
@@ -191,6 +195,9 @@ impl<T: Transport> EventLoop<T> {
             accepting,
             accepted,
             handshakes: JoinSet::new(),
+            connection_permits: Arc::new(Semaphore::new(
+                max_connections.min(Semaphore::MAX_PERMITS),
+            )),
             session_ids: SessionIds::default(),
             session_context: SessionContext {
                 geometry,
@@ -307,16 +314,20 @@ impl<T: Transport> EventLoop<T> {
         }
     }
 
+    /// Connects to `addr`, once there is room for one more. Waits for that rather than
+    /// fail, because a failed dial counts against the address.
     fn dial(&mut self, addr: SocketAddr) {
-        info!("connecting to {addr}...");
+        let permits = Arc::clone(&self.connection_permits);
         let transport = Arc::clone(&self.transport);
         let ours = self.handshake.clone();
         let shaking_hands = attempt(self.connect_timeout, async move {
             initiate(transport.dial(addr).await?, &ours).await
         });
         self.handshakes.spawn(async move {
+            let permit = permits.acquire_owned().await.expect("nobody closes this");
+            info!("connecting to {addr}...");
             match shaking_hands.await {
-                Ok(peer) => Attempt::Connected(addr, peer),
+                Ok(peer) => Attempt::Connected(addr, peer, permit),
                 Err(err) => {
                     debug!("failed to connect to {addr}: {err:#}");
                     Attempt::DialFailed(addr)
@@ -327,6 +338,10 @@ impl<T: Transport> EventLoop<T> {
 
     /// A peer dialed us from `addr`.
     fn respond(&mut self, incoming: T::Incoming, addr: SocketAddr) {
+        let Ok(permit) = Arc::clone(&self.connection_permits).try_acquire_owned() else {
+            debug!("refused the connection from {addr}: there are too many");
+            return;
+        };
         let transport = Arc::clone(&self.transport);
         let ours = self.handshake.clone();
         let shaking_hands = attempt(self.connect_timeout, async move {
@@ -334,7 +349,7 @@ impl<T: Transport> EventLoop<T> {
         });
         self.handshakes.spawn(async move {
             match shaking_hands.await {
-                Ok(peer) => Attempt::Connected(addr, peer),
+                Ok(peer) => Attempt::Connected(addr, peer, permit),
                 Err(err) => {
                     debug!("refused the connection from {addr}: {err:#}");
                     Attempt::AcceptFailed
@@ -346,13 +361,18 @@ impl<T: Transport> EventLoop<T> {
     /// A task in `handshakes` is done.
     fn attempted(&mut self, attempt: Result<Attempt<T::Stream>, JoinError>) {
         match attempt.expect("panics are caught, and nothing aborts it before the end") {
-            Attempt::Connected(addr, peer) => self.connected(addr, peer),
+            Attempt::Connected(addr, peer, permit) => self.connected(addr, peer, permit),
             Attempt::DialFailed(addr) => self.handle(Event::DialFailed(addr)),
             Attempt::AcceptFailed => {}
         }
     }
 
-    fn connected(&mut self, addr: SocketAddr, peer: Handshaken<T::Stream>) {
+    fn connected(
+        &mut self,
+        addr: SocketAddr,
+        peer: Handshaken<T::Stream>,
+        permit: OwnedSemaphorePermit,
+    ) {
         let id = self.session_ids.next_id();
         info!("{id:?} connected to {addr}");
         let (to_peer, to_peer_rx) = mpsc::unbounded_channel();
@@ -362,6 +382,7 @@ impl<T: Transport> EventLoop<T> {
         self.sessions.spawn(run_session(
             id,
             peer,
+            permit,
             to_peer_rx,
             self.events_tx.clone(),
             self.session_context.clone(),
@@ -453,10 +474,11 @@ pub async fn catch_panic<R>(task: impl Future<Output = R>) -> Result<R> {
     })
 }
 
-/// Runs a session, and always reports its end.
+/// Runs a session, and always reports its end. By then, `permit` is free again.
 async fn run_session<S>(
     id: SessionId,
     peer: Handshaken<S>,
+    permit: OwnedSemaphorePermit,
     to_peer: UnboundedReceiver<ToPeer>,
     events: mpsc::Sender<Event>,
     context: SessionContext,
@@ -468,6 +490,7 @@ async fn run_session<S>(
         Ok(end) => info!("{id:?} ended: {end}"),
         Err(err) => error!("{id:?} ended: {err}"),
     }
+    drop(permit);
     // Through the same channel as the peer's last blocks, so it can't overtake them.
     // Without a loop there is nobody to tell.
     let _ = events.send(Event::Disconnected(id)).await;

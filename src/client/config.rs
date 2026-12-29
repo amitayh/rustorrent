@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -50,9 +51,15 @@ impl Config {
     }
 }
 
-/// How to get connected to peers, whoever dials. `Duration::MAX` means never.
+/// How to get connected to peers, whoever dials. `Duration::MAX` means never, and
+/// `NonZeroUsize::MAX` means no limit.
 #[derive(Debug, Clone)]
 pub struct ConnectionConfig {
+    /// The most connections at once. Those that are not ready yet count too, whoever
+    /// dials. With this many, a peer that dials us is refused, and our own dials wait.
+    /// They get the next free places, so only a number above
+    /// [`max_peers`](crate::SwarmConfig::max_peers) keeps room for peers that dial us.
+    pub max_connections: NonZeroUsize,
     /// The time to connect to a peer and shake hands, both together
     pub connect_timeout: Duration,
     /// The wait after an error while accepting. With 0,
@@ -63,6 +70,9 @@ pub struct ConnectionConfig {
 impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
+            // Leaves room above `max_peers` for peers that dial us, and stays below the
+            // 256 files that macOS lets a program open by default
+            max_connections: const { NonZeroUsize::new(150).unwrap() },
             connect_timeout: Duration::from_secs(10),
             // Most errors, such as too many open files, would only come back at once
             accept_retry: Duration::from_secs(1),

@@ -78,6 +78,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Client** (`client/mod.rs`): `start` binds the port, checks the files, and spawns the event loop and discovery; `stats` is a `watch` channel of `Stats`; `stop` ends everything and returns why the client failed, if it did
 - **Event loop** (`client/event_loop.rs`): Turns whatever happens into an `Event` for the swarm, and carries out its commands
   - Never waits for a peer or the disk: dials, handshakes, sessions and stores are tasks that it owns
+  - Holds a permit for every connection, from before the handshake until the session ends. When there is none left, a peer that dials us is refused, and our own dials wait
   - A session always reports `Disconnected` as its last event, even after a panic
   - A piece that can't be written ends the client at once, with an error that names the file
 
@@ -259,6 +260,7 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter (default: 1 min; 0 is an error)
 
 `ConnectionConfig` in `client/config.rs`, as `Config::connections`:
+- `max_connections`: The most connections at once, with those that are not ready yet. With this many, a peer that dials us is refused, and our own dials wait for the next free place. Keep it above `max_peers`, or there may be no room for peers that dial us (default: 150)
 - `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
 - `accept_retry`: The wait after an error while accepting (default: 1 s; 0 is an error)
 
@@ -269,7 +271,7 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `check_threads`: How many threads hash the files at start (default: one per core)
 
 `SwarmConfig` in `swarm/config.rs`, as `Config::swarm`:
-- `max_peers`: Nobody is dialed while this many peers are connected or being dialed. Peers that dial us count, but are never refused (default: 100)
+- `max_peers`: Nobody is dialed while this many peers are connected or being dialed. Peers that dial us count, but are refused only when there are `max_connections` (default: 100)
 - `first_redial`: The wait before a lost or failed address is dialed again. It doubles with every failure in a row, and a connection that is lost sooner than this is one too (default: 1 min; 0 is an error)
 - `max_failed_dials`: After this many failures in a row, an address is forgotten until it is found again (default: 5)
 - `max_addresses`: The most addresses to remember; more are ignored (default: 1000)

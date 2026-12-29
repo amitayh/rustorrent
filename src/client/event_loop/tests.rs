@@ -1,5 +1,5 @@
 use std::io::{self, Cursor};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -482,6 +482,14 @@ async fn any_number_of_pieces_may_be_stored_at_the_same_time() {
 }
 
 #[tokio::test]
+async fn any_number_of_connections_may_be_open() {
+    let folder = folder();
+    let mut config = config(&folder);
+    config.connections.max_connections = NonZeroUsize::MAX;
+    downloads_from_a_peer(config).await;
+}
+
+#[tokio::test]
 async fn the_last_blocks_of_a_peer_that_hangs_up_count() {
     let folder = folder();
     let network = Network::default();
@@ -544,6 +552,105 @@ async fn a_peer_that_dials_us_has_to_shake_hands_in_time() {
     hung_up.await.expect("the client still waits").unwrap();
 
     assert!(dialed.elapsed() >= limit, "after {:?}", dialed.elapsed());
+    client.stop().await;
+}
+
+/// A seeder with room for `max` connections, and the address to dial it at
+fn crowded(folder: &TempDir, network: &Network, max: usize) -> (RunningLoop<Node>, SocketAddr) {
+    let node = network.join(1);
+    let addr = node.addr;
+    let mut config = config(folder);
+    config.connections.max_connections = NonZeroUsize::new(max).unwrap();
+    let client = RunningLoop::start(open(&one_file(), config), node);
+    (client, addr)
+}
+
+/// The client at `addr` hangs up on `node`, without waiting for its handshake.
+async fn assert_refused(node: &Node, addr: SocketAddr) {
+    let mut stream = node.dial(addr).await.unwrap();
+    let mut received = Vec::new();
+    let hung_up = timeout(SECOND, stream.read_to_end(&mut received));
+    hung_up.await.expect("the client let it in").unwrap();
+    assert_eq!(received, b"");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_peer_too_many_is_refused_and_the_others_are_served() {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let (client, addr) = crowded(&folder, &network, 2);
+    let mut peers = [
+        Peer::dial(&network.join(2), addr).await,
+        Peer::dial(&network.join(3), addr).await,
+    ];
+
+    assert_refused(&network.join(4), addr).await;
+
+    for peer in &mut peers {
+        peer.send(Message::Interested).await;
+        while peer.received().await != Message::Unchoke {}
+        let block = WireRange::new(0, 0, 16 * 1024);
+        peer.send(Message::Request(block)).await;
+        assert!(matches!(peer.received().await, Message::Block { .. }));
+    }
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_leaves_makes_room_for_another() {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let (mut client, addr) = crowded(&folder, &network, 1);
+    let first = Peer::dial(&network.join(2), addr).await;
+    assert_refused(&network.join(3), addr).await;
+
+    drop(first);
+    let left = client.stats.wait_for(|stats| stats.connected_peers == 0);
+    soon(left).await.unwrap();
+
+    let mut next = Peer::dial(&network.join(3), addr).await;
+    assert!(matches!(next.received().await, Message::Bitfield(_)));
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_takes_up_room_until_its_handshake_fails() {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let (client, addr) = crowded(&folder, &network, 1);
+    let mut silent = network.join(2).dial(addr).await.unwrap();
+    assert_refused(&network.join(3), addr).await;
+
+    let mut received = Vec::new();
+    let connect_timeout = ConnectionConfig::default().connect_timeout;
+    let hung_up = timeout(connect_timeout + SECOND, silent.read_to_end(&mut received));
+    hung_up.await.expect("the client still waits").unwrap();
+
+    Peer::dial(&network.join(3), addr).await;
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_waits_for_room() {
+    let folder = folder();
+    let network = Network::default();
+    let (us, found) = (network.join(1), network.join(2));
+    let addr = us.addr;
+    let mut config = config(&folder);
+    config.connections.max_connections = NonZeroUsize::MIN;
+    // An address that fails once is not dialed again
+    config.swarm.max_failed_dials = NonZeroU32::MIN;
+    let connect_timeout = config.connections.connect_timeout;
+    let client = RunningLoop::start(open(&one_file(), config), us);
+
+    let first = Peer::dial(&network.join(3), addr).await;
+    client.find(found.addr).await;
+    let dialed = timeout(2 * connect_timeout, found.accept()).await;
+    assert!(dialed.is_err(), "it is dialed at once");
+
+    drop(first);
+    let _second = Peer::accept(&found).await;
+    assert_refused(&network.join(3), addr).await;
     client.stop().await;
 }
 

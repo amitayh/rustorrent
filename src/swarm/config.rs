@@ -8,7 +8,8 @@ use crate::swarm::order::PieceOrder;
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
     /// Nobody is dialed while this many peers are connected or being dialed. Peers that
-    /// dial us count too, but are never refused.
+    /// dial us count too, but are refused only when there are
+    /// [`max_connections`](crate::ConnectionConfig::max_connections).
     pub max_peers: NonZeroUsize,
     /// The wait before an address is dialed again, after its peer was lost or could not
     /// be reached. It doubles with every failure after the first in a row. A
