@@ -103,7 +103,8 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
 - **Tiers** (`discovery/tiers.rs`): Decides which trackers share an announcing task. Every tier has a task of its own, but all tiers of a private torrent share one. The order within a tier is random. There is no support for UDP trackers
-- **Tracker** (`discovery/tracker.rs`): Announces over HTTP(S) to one of its trackers at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
+- **Tracker** (`discovery/tracker.rs`): Announces to one of its trackers at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
+- **HTTP** (`discovery/http.rs`): Sends one announce over HTTP(S), and reads the answer
 - **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
 
 #### 5. **Storage** (`src/storage/`)
@@ -211,8 +212,8 @@ An order that follows something that changes, such as a playback position, also 
 6. `Geometry::max_message_size` limits the length of what a peer may send. Raise it for a message that can be longer than a block and the bitfield
 
 ### Adding Tracker Features
-- Modify `discovery/request.rs` for new announce parameters
-- Update `discovery/response.rs` for parsing additional fields
+- Modify `discovery/request.rs` for new announce parameters, and send them in `discovery/http.rs`
+- Update `discovery/response.rs` for additional fields in the answer, and parse them in `discovery/http.rs`
 - When to announce, and what to do with the answer, is in `discovery/tracker.rs`
 - Which trackers are used, and which of them at the same time, is in `discovery/tiers.rs`
 

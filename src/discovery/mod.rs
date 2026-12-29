@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod dht;
+mod http;
 mod request;
 mod response;
 pub mod tiers;
