@@ -90,6 +90,16 @@ impl Client {
             !config.swarm.first_redial.is_zero(),
             "the wait to dial again is 0"
         );
+        let rates = &config.rates;
+        for (limit, rate) in [
+            ("total upload", rates.total.upload),
+            ("upload per peer", rates.per_peer.upload),
+        ] {
+            ensure!(
+                rate.is_none_or(|rate| rate.bytes_per_second() >= 1.0),
+                "the limit on the {limit} is below 1 byte per second"
+            );
+        }
         // Before the files, so that nobody waits for the check to hear of a port
         // that is taken
         let transport = Tcp::bind(config.port)

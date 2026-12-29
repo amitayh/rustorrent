@@ -75,6 +75,7 @@ where
         geometry,
         store,
         config,
+        upload_limit,
     } = context;
     let haves = HAVE_SIZE * geometry.total_pieces();
     let max_waiting_bytes = config.max_unsent_bytes.saturating_add(haves);
@@ -84,6 +85,7 @@ where
     let mut announced = geometry.no_pieces();
     let max_reads = config.reads_ahead.get().min(Semaphore::MAX_PERMITS);
     let reads = Arc::new(Semaphore::new(max_reads));
+    let upload_limit = upload_limit.child();
     let mut failed_read_level = Level::Warn;
     loop {
         let deadline = match outbox.progress {
@@ -147,7 +149,8 @@ where
                 UploadRequest::Cancel(range) => uploads.cancel(range),
             },
             permit = Arc::clone(&reads).acquire_owned(), if uploads.next_to_read().is_some() => {
-                uploads.start_read(store, permit.expect("nobody closes the semaphore"));
+                let permit = permit.expect("nobody closes the semaphore");
+                uploads.start_read(store, &upload_limit, permit);
             }
             // One at a time, and only after looking at all of the above: what is in
             // the outbox can't be taken back when we choke the peer or it cancels

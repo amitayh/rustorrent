@@ -1,6 +1,5 @@
 mod uploads;
 
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -86,6 +85,20 @@ impl Session {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let no_limit = RateLimit::new(&[]);
+        Self::over_with_limit(ours, theirs, events, config, no_limit).await
+    }
+
+    async fn over_with_limit<S>(
+        ours: S,
+        theirs: DuplexStream,
+        events: usize,
+        config: SessionConfig,
+        upload_limit: RateLimit,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let folder = TempDir::with_alice("session");
         let info = test_metainfo().info;
         let geometry = Arc::new(Geometry::new(&info).unwrap());
@@ -101,6 +114,7 @@ impl Session {
             geometry: Arc::clone(&geometry),
             store: Arc::clone(&store),
             config,
+            upload_limit,
         };
 
         let handshake = || Handshake::new(info.info_hash.clone(), PeerId::random());

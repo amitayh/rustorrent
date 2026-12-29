@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::core::PeerId;
+use crate::core::{PeerId, TransferRate};
 use crate::discovery::config::{DhtConfig, TrackerConfig};
 use crate::session::config::SessionConfig;
 use crate::storage::config::StorageConfig;
@@ -29,6 +29,7 @@ pub struct Config {
     pub tracker: TrackerConfig,
     pub dht: DhtConfig,
     pub connections: ConnectionConfig,
+    pub rates: RateConfig,
     pub storage: StorageConfig,
     pub swarm: SwarmConfig,
     pub session: SessionConfig,
@@ -44,6 +45,7 @@ impl Config {
             tracker: TrackerConfig::default(),
             dht: DhtConfig::default(),
             connections: ConnectionConfig::default(),
+            rates: RateConfig::default(),
             storage: StorageConfig::default(),
             swarm: SwarmConfig::default(),
             session: SessionConfig::default(),
@@ -78,4 +80,24 @@ impl Default for ConnectionConfig {
             accept_retry: Duration::from_secs(1),
         }
     }
+}
+
+/// How fast block data may go. Nothing else counts, as in [`Stats`](crate::Stats).
+#[derive(Debug, Clone, Default)]
+pub struct RateConfig {
+    /// For all peers together
+    pub total: Rates,
+    /// For each peer by itself
+    pub per_peer: Rates,
+}
+
+/// `None` means no limit. With a rate below 1 byte per second,
+/// [`Client::start`](crate::Client::start) returns an error.
+///
+/// They hold on average. After a pause, a second's worth goes at once, and up to a block
+/// more.
+#[derive(Debug, Clone, Default)]
+pub struct Rates {
+    /// How fast we send blocks
+    pub upload: Option<TransferRate>,
 }

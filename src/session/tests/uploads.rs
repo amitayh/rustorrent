@@ -1,6 +1,24 @@
+use std::num::NonZeroUsize;
+
 use super::*;
+use crate::core::TransferRate;
 
 impl Session {
+    /// A session that serves the peer, with the upload limit of all sessions
+    async fn serving_within(limit: &RateLimit) -> Self {
+        let (ours, theirs) = duplex(ROOMY);
+        let config = SessionConfig::default();
+        let session = Self::over_with_limit(ours, theirs, 100, config, limit.clone());
+        let mut session = session.await;
+        session.serve().await;
+        session
+    }
+
+    /// A session that sends at most `rate` bytes of blocks per second
+    async fn serving_at(rate: u64) -> Self {
+        Self::serving_within(&RateLimit::new(&[None, bytes_per_second(rate)])).await
+    }
+
     /// The swarm announces all pieces and unchokes the peer, which knows it
     async fn serve(&mut self) {
         let all: Vec<_> = self.geometry.pieces().map(usize::from).collect();
@@ -22,6 +40,17 @@ impl Session {
         for range in ranges {
             assert_eq!(self.sent().await, block_at(*range));
         }
+    }
+
+    /// The next messages are the blocks at `ranges`. Returns when each of them reached
+    /// the peer.
+    async fn arrivals(&mut self, ranges: &[WireRange]) -> Vec<Duration> {
+        let mut times = Vec::new();
+        for range in ranges {
+            self.assert_blocks_sent(&[*range]).await;
+            times.push(self.started.elapsed());
+        }
+        times
     }
 
     /// Nothing that was sent before still has to reach the peer
@@ -61,6 +90,10 @@ impl Session {
         }
         uploaded
     }
+}
+
+fn bytes_per_second(bytes: u64) -> Option<TransferRate> {
+    Some(TransferRate::from_bytes_per_second(bytes))
 }
 
 /// The answer to a request for `range`
@@ -573,4 +606,94 @@ async fn a_peer_we_cannot_write_to_may_still_ask_for_uploads() {
     session.peer_requests(&small_ranges(300)).await;
     session.peer_sends(Message::Have(0)).await;
     assert_eq!(session.received().await, FromPeer::Have(session.piece(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocks_go_out_no_faster_than_the_limit_of_the_peer() {
+    let ranges: Vec<_> = (0..5)
+        .map(|piece| WireRange::new(piece, 0, 16_384))
+        .collect();
+    // A block is a second's worth, or two
+    for (rate, seconds) in [(16_384, [0, 0, 1, 2, 3]), (8192, [0, 1, 3, 5, 7])] {
+        let mut session = Session::serving_at(rate).await;
+        session.peer_requests(&ranges).await;
+        let arrivals = session.arrivals(&ranges).await;
+        for (arrival, seconds) in arrivals.into_iter().zip(seconds) {
+            assert_time(arrival, seconds * SECOND);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sessions_share_the_total_limit() {
+    let ranges = small_ranges(8);
+    // A block per second
+    let total = RateLimit::new(&[bytes_per_second(100)]);
+    let mut one = Session::serving_within(&total).await;
+    let mut other = Session::serving_within(&total).await;
+    one.peer_requests(&ranges).await;
+    other.peer_requests(&ranges).await;
+    let (one, other) = tokio::join!(one.arrivals(&ranges), other.arrivals(&ranges));
+
+    // One alone would take 6 seconds
+    assert_time(one[7].max(other[7]), 14 * SECOND);
+    for arrivals in [one, other] {
+        assert!(arrivals[3] < 8 * SECOND, "{arrivals:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_at_its_own_limit_takes_nothing_from_the_others() {
+    let ranges = small_ranges(8);
+    // A block per second. Each session makes a child, and only that of `slow` has a limit
+    // of its own.
+    let total = RateLimit::new(&[bytes_per_second(100), None, bytes_per_second(1)]);
+    let mut slow = Session::serving_within(&total.child()).await;
+    let mut fast = Session::serving_within(&total).await;
+    slow.peer_requests(&ranges).await;
+    fast.peer_requests(&ranges).await;
+    // The first block of the slow one goes too, but no other
+    assert_time(fast.arrivals(&ranges).await[7], 7 * SECOND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_messages_go_out_while_a_block_waits() {
+    let mut session = Session::serving_at(1).await;
+    let ranges = [WireRange::new(0, 0, 201), WireRange::new(1, 0, 201)];
+    session.peer_requests(&ranges).await;
+    session.assert_blocks_sent(&ranges[..1]).await;
+    sleep(SECOND).await;
+
+    session.send(ToPeer::Interested);
+    assert_eq!(session.sent().await, Message::Interested);
+    assert_time(session.started.elapsed(), SECOND);
+    assert_eq!(session.sent().await, Message::KeepAlive);
+    assert_time(session.started.elapsed(), SECOND + 2 * MINUTE);
+    assert_time(session.arrivals(&ranges[1..]).await[0], 200 * SECOND);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_that_is_cancelled_while_it_waits_leaves_its_turn_to_the_next() {
+    let ranges = small_ranges(4);
+    let mut session = Session::serving_at(100).await;
+    session.peer_requests(&ranges).await;
+    session.assert_blocks_sent(&ranges[..2]).await;
+    sleep(SECOND / 2).await;
+    session.peer_sends(Message::Cancel(ranges[2])).await;
+
+    assert_time(session.arrivals(&ranges[3..]).await[0], SECOND);
+    session.assert_nothing_else_sent().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_choke_drops_the_blocks_that_wait_for_the_limit() {
+    let ranges = small_ranges(8);
+    let mut session = Session::serving_at(100).await;
+    session.peer_requests(&ranges).await;
+    session.assert_blocks_sent(&ranges[..2]).await;
+    session.send(ToPeer::Choke);
+    assert_eq!(session.sent().await, Message::Choke);
+    // They would all be sent by now
+    sleep(MINUTE).await;
+    session.assert_nothing_else_sent().await;
 }

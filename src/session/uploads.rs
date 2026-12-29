@@ -10,6 +10,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::bytes::Bytes;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::core::RateLimit;
 use crate::geometry::ByteRange;
 use crate::session::SessionEnd;
 use crate::storage::PieceStore;
@@ -27,12 +28,13 @@ pub enum Uploads {
     },
 }
 
-/// A block that is being read from disk, or was read and is to be sent next.
+/// A block that waits for the limits on the upload speed, is being read from disk, or
+/// was read and is to be sent next.
 pub struct Reading {
     range: ByteRange,
-    /// Dropping this stops a read that has not started yet. One that has goes on,
-    /// and its data is dropped at the end. Until then it keeps its permit, so it
-    /// still counts as one of the few reads that a session may have.
+    /// Dropping this stops the wait, and a read that has not started yet. One that has
+    /// goes on, and its data is dropped at the end. Until then it keeps its permit, so
+    /// it still counts as one of the few reads that a session may have.
     data: AbortOnDropHandle<io::Result<(Bytes, OwnedSemaphorePermit)>>,
 }
 
@@ -87,15 +89,26 @@ impl Uploads {
         }
     }
 
-    /// Starts to read what [`Self::next_to_read`] returns. `permit` is given back
-    /// when the data is no longer in memory, or was taken by [`Self::next_block`].
-    pub fn start_read(&mut self, store: &Arc<PieceStore>, permit: OwnedSemaphorePermit) {
+    /// Starts to read what [`Self::next_to_read`] returns, as soon as `limit` lets it
+    /// go. `permit` is given back when the data is no longer in memory, or was taken by
+    /// [`Self::next_block`].
+    pub fn start_read(
+        &mut self,
+        store: &Arc<PieceStore>,
+        limit: &RateLimit,
+        permit: OwnedSemaphorePermit,
+    ) {
         match self {
             Self::WeChoke => (),
             Self::WeServe { waiting, reading } => {
                 if let Some(range) = waiting.pop_front() {
                     let store = Arc::clone(store);
-                    let read = spawn_blocking(move || Ok((store.read(range)?, permit)));
+                    let limit = limit.clone();
+                    let read = tokio::spawn(async move {
+                        limit.wait_for(range.length()).await;
+                        let read = spawn_blocking(move || Ok((store.read(range)?, permit)));
+                        AbortOnDropHandle::new(read).await?
+                    });
                     let data = AbortOnDropHandle::new(read);
                     reading.push_back(Reading { range, data });
                 }
@@ -114,7 +127,7 @@ impl Uploads {
             return pending().await;
         };
         let range = next.range;
-        // The outer error is a read that panicked
+        // The outer error is a panic
         let read = (&mut next.data).await.unwrap_or_else(|err| Err(err.into()));
         reading.pop_front();
         (range, read.map(|(data, _permit)| data))

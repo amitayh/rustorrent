@@ -17,7 +17,7 @@ use tokio_util::codec::Framed;
 
 use super::*;
 use crate::client::config::ConnectionConfig;
-use crate::core::{AsyncEncoder, PeerId, Sha1};
+use crate::core::{AsyncEncoder, PeerId, Sha1, TransferRate};
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, test_metainfo as one_file, three_files,
     with_one_blocking_thread,
@@ -385,6 +385,41 @@ async fn downloads_from_a_peer_that_dials_us() {
     leecher.completes().await;
     leecher.stop().await;
     seeder.stop().await;
+}
+
+/// How long it takes until a client with this config and two others all have every piece.
+/// The others know only that client, and not each other.
+async fn time_with_two_others(limited: Config, folders: [TempDir; 2]) -> Duration {
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let started = Instant::now();
+    let mut clients = vec![RunningLoop::start(open(&one_file(), limited), node)];
+    for (number, folder) in [2, 3].into_iter().zip(&folders) {
+        let torrent = open(&one_file(), config(folder));
+        let client = RunningLoop::start(torrent, network.join(number));
+        client.find(addr).await;
+        clients.push(client);
+    }
+    for client in &mut clients {
+        client.completes().await;
+    }
+    let elapsed = started.elapsed();
+    for client in clients {
+        client.stop().await;
+    }
+    elapsed
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_leechers_together_keep_to_the_total_upload_limit() {
+    let seeder_folder = folder_with_alice();
+    let mut config = config(&seeder_folder);
+    // They take the text twice. The first 150,000 bytes are free, and so is the last
+    // block, which has 16,384 at most. The other 174,810 take 1.2 seconds.
+    config.rates.total.upload = Some(TransferRate::from_bytes_per_second(150_000));
+    let time = time_with_two_others(config, [folder(), folder()]).await;
+    assert!(time >= SECOND, "{time:?}");
 }
 
 #[tokio::test]

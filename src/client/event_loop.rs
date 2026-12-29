@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::config::Config;
+use crate::core::RateLimit;
 use crate::geometry::{Geometry, PieceIndex, PieceSet};
 use crate::message::Handshake;
 use crate::metainfo::Metainfo;
@@ -203,6 +204,10 @@ impl<T: Transport> EventLoop<T> {
                 geometry,
                 store,
                 config: config.session,
+                upload_limit: RateLimit::new(&[
+                    config.rates.total.upload,
+                    config.rates.per_peer.upload,
+                ]),
             },
             sessions: JoinSet::new(),
             to_peers: HashMap::new(),

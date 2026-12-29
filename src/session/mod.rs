@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::{Semaphore, watch};
 
+use crate::core::RateLimit;
 use crate::geometry::Geometry;
 use crate::message::Message;
 use crate::storage::PieceStore;
@@ -28,6 +29,8 @@ pub struct SessionContext {
     pub geometry: Arc<Geometry>,
     pub store: Arc<PieceStore>,
     pub config: SessionConfig,
+    /// The limit on the block data that all sessions send. Each of them has a child of it.
+    pub upload_limit: RateLimit,
 }
 
 /// Why a session ended.
