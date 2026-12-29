@@ -5,4 +5,5 @@ pub mod config;
 pub mod dht;
 mod request;
 mod response;
+pub mod tiers;
 pub mod tracker;

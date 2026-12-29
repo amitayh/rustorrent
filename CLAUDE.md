@@ -102,7 +102,8 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
-- **Tracker** (`discovery/tracker.rs`): Announces to the torrent's `announce` URL over HTTP(S), on the interval that the tracker asks for, and with growing delays while it fails. There is no support for UDP trackers or `announce-list`
+- **Tiers** (`discovery/tiers.rs`): Decides which trackers share an announcing task. Every tier has a task of its own, but all tiers of a private torrent share one. The order within a tier is random. There is no support for UDP trackers
+- **Tracker** (`discovery/tracker.rs`): Announces over HTTP(S) to one of its trackers at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
 - **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
 
 #### 5. **Storage** (`src/storage/`)
@@ -122,7 +123,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Message Types**: Keep-alive, Choke, Unchoke, Interested, NotInterested, Have, Bitfield, Request, Block (the spec calls it "piece"), Cancel, Port
 
 #### 9. **Metainfo** (`src/metainfo/`) and **Bencoding** (`src/bencoding/`)
-- **Metainfo**: The parsed `.torrent` file: announce URL and `Info`
+- **Metainfo**: The parsed `.torrent` file: the tiers of trackers, from `announce-list` or else `announce`, and `Info`. A tracker that can't be read is left out
 - **Info**: The info dictionary: info hash, piece length, piece hashes, the `Visibility` (`Public` or `Private`), and the files as a list of `FileEntry`, each with its path in the download folder. Every path starts with the torrent's name
 - **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and tracker responses
 
@@ -198,7 +199,7 @@ An order that follows something that changes, such as a playback position, also 
 
 ### Adding a Source of Peers
 1. Write a task in `discovery/` that sends addresses into a channel and ends when its token is cancelled, like `dht::search`
-2. Spawn it next to the others in `Client::start_with`, but not for a private torrent: that one may use only its tracker
+2. Spawn it next to the others in `Client::start_with`, but not for a private torrent: that one may use only its trackers
 3. If it leaves the machine, pass it into `start_with` from `Client::start`, as `dht::search` is. Spawned inside, it would make the client tests use the real network
 
 ### Adding a New Protocol Message
@@ -213,10 +214,11 @@ An order that follows something that changes, such as a playback position, also 
 - Modify `discovery/request.rs` for new announce parameters
 - Update `discovery/response.rs` for parsing additional fields
 - When to announce, and what to do with the answer, is in `discovery/tracker.rs`
+- Which trackers are used, and which of them at the same time, is in `discovery/tiers.rs`
 
 ### Debugging Peer Communications
 - Set `RUST_LOG=debug` to see all message exchanges: `<` is from the peer, `>` is to it. The keep-alives that we send are not logged
-- With `RUST_LOG=info`, the log says who connects, why each session ends, and what the tracker and the DHT find
+- With `RUST_LOG=info`, the log says who connects, why each session ends, and what the trackers and the DHT find
 - Messages are read in `session/reader.rs` and written in `session/writer.rs`
 
 ### Performance Profiling
@@ -241,12 +243,12 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s)
 
 `TrackerConfig` in `discovery/config.rs`, as `Config::tracker`:
-- `first_retry`: The wait after the first failed announce, and the shortest wait after any other (default: 15 s; 0 is an error)
-- `max_retry`: The delay between failed announces doubles up to this (default: 30 min)
-- `max_interval`: The longest wait the tracker can ask for (default: 3 h)
+- `first_retry`: The wait after all trackers of a task failed for the first time, and the shortest wait after any other announce (default: 15 s; 0 is an error)
+- `max_retry`: The wait doubles each time that all of them fail again, up to this (default: 30 min)
+- `max_interval`: The longest wait a tracker can ask for (default: 3 h)
 - `request_timeout`: Time allowed for an announce (default: 15 s)
 - `stop_timeout`: Time allowed for the last announce, "stopped", which holds up shutdown (default: 5 s)
-- `max_answer_bytes`: The longest answer we read from the tracker (default: 1 MiB)
+- `max_answer_bytes`: The longest answer we read from a tracker (default: 1 MiB)
 
 `DhtConfig` in `discovery/config.rs`, as `Config::dht`:
 - `interval`: The time from one search to the next, while a peer is connected (default: 15 min)

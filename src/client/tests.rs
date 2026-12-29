@@ -16,6 +16,7 @@ use log::Level;
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use sha1::Digest;
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 use wiremock::matchers::method;
@@ -63,7 +64,7 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
     }
 }
 
-/// A client that finds peers only through the tracker.
+/// A client that finds peers only through trackers.
 async fn start(metainfo: Metainfo, config: Config) -> Result<Client> {
     Client::start_with(metainfo, config, |_, _, _, _| ready(())).await
 }
@@ -122,7 +123,7 @@ impl Tracker {
 
     /// The same torrent, on this tracker
     fn track(&self, mut metainfo: Metainfo) -> Metainfo {
-        metainfo.announce = self.server.uri().parse().unwrap();
+        metainfo.trackers = vec![vec![self.server.uri().parse().unwrap()]];
         metainfo
     }
 
@@ -261,10 +262,34 @@ async fn downloads_from_a_peer_that_the_dht_knows() {
 }
 
 #[tokio::test]
-async fn a_private_torrent_is_announced_only_to_its_tracker() {
+async fn downloads_from_a_peer_that_the_tracker_of_the_second_tier_knows() {
     let tracker = Tracker::start(LOOPBACK).await;
+    let (seeder_folder, folder) = (TempDir::with_alice("client"), TempDir::new("client"));
+    let config = |folder| config(folder, TICK);
+    let seeder = tracker
+        .seeder(test_metainfo(), config(&seeder_folder))
+        .await;
+    // Connects, but never answers
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", silent.local_addr().unwrap());
+    let mut metainfo = tracker.track(test_metainfo());
+    metainfo.trackers.insert(0, vec![url.parse().unwrap()]);
+
+    let leecher = start(metainfo, config(&folder)).await.unwrap();
+
+    completes(&leecher).await;
+    soon(leecher.stop()).await.unwrap();
+    soon(seeder.stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_private_torrent_is_announced_only_to_one_of_its_trackers() {
+    let tracker = Tracker::start(LOOPBACK).await;
+    let second_tier = Tracker::start(LOOPBACK).await;
     let folder = TempDir::new("client");
     let mut metainfo = tracker.track(test_metainfo());
+    let url = second_tier.server.uri().parse().unwrap();
+    metainfo.trackers.push(vec![url]);
     metainfo.info.visibility = Visibility::Private;
     let search = |_, _, _, _| -> Ready<()> { panic!("it is on the DHT") };
 
@@ -272,6 +297,7 @@ async fn a_private_torrent_is_announced_only_to_its_tracker() {
 
     tracker.has_heard(1).await;
     soon(client.unwrap().stop()).await.unwrap();
+    assert!(second_tier.announces().await.is_empty());
 }
 
 #[tokio::test]

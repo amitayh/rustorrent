@@ -14,7 +14,7 @@ pub struct Config {
     pub folder: PathBuf,
     /// Where we listen for peers. 0 picks a port that is free.
     pub port: u16,
-    /// What we call ourselves to peers and to the tracker.
+    /// What we call ourselves to peers and to trackers.
     ///
     /// Two clients of the same torrent need different ids, or they refuse each other:
     /// each takes the other for itself. A clone of a `Config` has the same id, so give it

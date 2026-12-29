@@ -1,17 +1,18 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-/// When to announce to the tracker, and how long to wait for its answer.
+/// When to announce to a tracker, and how long to wait for its answer.
 /// `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit.
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
-    /// The wait after the first failed announce. No other wait is shorter, whatever the
-    /// tracker asks for and the limits below say. With 0,
-    /// [`Client::start`](crate::Client::start) returns an error.
+    /// The first wait after all trackers of a tier have failed, or all trackers of a
+    /// private torrent. As long as there is another one to try, there is no wait. No
+    /// other wait is shorter than this, whatever the tracker asks for and the limits
+    /// below say. With 0, [`Client::start`](crate::Client::start) returns an error.
     pub first_retry: Duration,
-    /// The delay between failed announces doubles up to this
+    /// The wait doubles each time that all of them fail again, up to this
     pub max_retry: Duration,
-    /// The longest wait the tracker can ask for
+    /// The longest wait a tracker can ask for
     pub max_interval: Duration,
     /// The time allowed for each announce but the last
     pub request_timeout: Duration,

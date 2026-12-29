@@ -16,14 +16,14 @@ use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::discovery::{dht, tracker};
+use crate::discovery::{dht, tiers, tracker};
 use crate::metainfo::{Metainfo, Visibility};
 use crate::swarm::stats::Stats;
 use crate::transport::Tcp;
 use config::Config;
 use event_loop::{OpenTorrent, catch_panic};
 
-/// How many addresses can wait for the event loop. When there are more, the tracker
+/// How many addresses can wait for the event loop. When there are more, the trackers
 /// and the DHT wait.
 const FOUND_BUFFER: usize = 128;
 
@@ -31,7 +31,7 @@ const FOUND_BUFFER: usize = 128;
 /// fails.
 ///
 /// Dropping it ends that too, but then the pieces that wait for the disk are lost,
-/// and the tracker is not told.
+/// and the trackers are not told.
 pub struct Client {
     stats: watch::Receiver<Stats>,
     /// Tells the event loop to stop. Discovery stops after it.
@@ -95,19 +95,22 @@ impl Client {
         info!("listening on port {port}");
 
         let info_hash = metainfo.info.info_hash.clone();
-        let tracker = tracker::Tracker::new(
-            metainfo.announce.clone(),
-            info_hash.clone(),
-            config.peer_id.clone(),
+        let visibility = metainfo.info.visibility;
+        let tracker_groups = tiers::groups(metainfo.trackers.clone(), visibility, &mut rand::rng());
+        let http = reqwest::Client::builder()
+            .build()
+            .context("failed to set up HTTP")?;
+        let to_trackers = tracker::Announcement {
+            info_hash: info_hash.clone(),
+            peer_id: config.peer_id.clone(),
             port,
-            config.tracker.clone(),
-        );
-        let announcement = dht::Announcement {
+            config: config.tracker.clone(),
+        };
+        let to_dht = dht::Announcement {
             info_hash,
             port,
             config: config.dht.clone(),
         };
-        let visibility = metainfo.info.visibility;
         let opening = spawn_blocking(move || OpenTorrent::open(metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
@@ -117,16 +120,20 @@ impl Client {
         let stop = CancellationToken::new();
         let stop_discovery = CancellationToken::new();
         let mut discovery = JoinSet::new();
-        discovery.spawn(tracker::announce(
-            tracker,
-            stats.clone(),
-            found_tx.clone(),
-            stop_discovery.clone(),
-        ));
+        for trackers in tracker_groups {
+            discovery.spawn(tracker::announce(
+                trackers,
+                to_trackers.clone(),
+                http.clone(),
+                stats.clone(),
+                found_tx.clone(),
+                stop_discovery.clone(),
+            ));
+        }
         match visibility {
             Visibility::Public => {
                 discovery.spawn(search_dht(
-                    announcement,
+                    to_dht,
                     stats.clone(),
                     found_tx,
                     stop_discovery.clone(),
@@ -149,7 +156,7 @@ impl Client {
                 error!("the event loop failed: {err:#}");
                 Err(err.context("the event loop failed"))
             });
-            // Only now, so that the tracker gets the last stats
+            // Only now, so that the trackers get the last stats
             stop_discovery.cancel();
             while let Some(ended) = discovery.join_next().await {
                 log_panic(ended);
@@ -169,7 +176,7 @@ impl Client {
         self.stats.clone()
     }
 
-    /// Stops everything. Returns when the tracker is told, or didn't answer in time.
+    /// Stops everything. Returns when the trackers are told, or didn't answer in time.
     ///
     /// Before that, the pieces that are complete are written, however long the disk
     /// takes. If one can't be written, returns the error, after trying the others. If

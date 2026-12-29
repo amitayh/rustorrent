@@ -23,7 +23,7 @@ pub struct Info {
 pub enum Visibility {
     /// Anywhere
     Public,
-    /// Only at the torrent's own tracker
+    /// Only at the torrent's own trackers, and at one of them at a time
     Private,
 }
 

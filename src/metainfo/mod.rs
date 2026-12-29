@@ -1,4 +1,5 @@
 use anyhow::{Error, Result};
+use log::warn;
 use url::Url;
 
 mod file_entry;
@@ -13,7 +14,9 @@ use crate::core::AsyncDecoder;
 /// A parsed `.torrent` file (BEP 3 calls it the metainfo file).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metainfo {
-    pub announce: Url,
+    /// The tiers of trackers, in the order of the file (BEP 12). There may be none, but
+    /// no tier is empty.
+    pub trackers: Vec<Vec<Url>>,
     pub info: Info,
 }
 
@@ -21,10 +24,9 @@ impl TryFrom<Value> for Metainfo {
     type Error = Error;
 
     fn try_from(mut value: Value) -> Result<Self> {
-        let announce: String = value.remove_entry("announce")?.try_into()?;
-        let announce = Url::parse(&announce)?;
+        let trackers = parse_trackers(&mut value)?;
         let info = value.remove_entry("info")?.try_into()?;
-        Ok(Metainfo { announce, info })
+        Ok(Metainfo { trackers, info })
     }
 }
 
@@ -37,11 +39,47 @@ impl Metainfo {
     }
 }
 
+fn parse_trackers(metainfo: &mut Value) -> Result<Vec<Vec<Url>>> {
+    if let Some(announce_list) = metainfo.try_remove_entry("announce-list")? {
+        let tiers = parse_tiers(announce_list);
+        if !tiers.is_empty() {
+            return Ok(tiers);
+        }
+    }
+    let announce = metainfo.try_remove_entry("announce")?;
+    let url = announce.and_then(parse_url);
+    Ok(url.into_iter().map(|url| vec![url]).collect())
+}
+
+fn parse_tiers(announce_list: Value) -> Vec<Vec<Url>> {
+    let tiers: Vec<Value> = or_warn(announce_list.try_into()).unwrap_or_default();
+    let tiers = tiers.into_iter().map(parse_tier);
+    tiers.filter(|tier| !tier.is_empty()).collect()
+}
+
+fn parse_tier(tier: Value) -> Vec<Url> {
+    let urls: Vec<Value> = or_warn(tier.try_into()).unwrap_or_default();
+    urls.into_iter().filter_map(parse_url).collect()
+}
+
+fn parse_url(url: Value) -> Option<Url> {
+    or_warn(String::try_from(url).and_then(|url| Ok(Url::parse(&url)?)))
+}
+
+/// Bad trackers are no reason to refuse a torrent. The warning leaves out the URL, which
+/// may hold a passkey.
+fn or_warn<T>(parsed: Result<T>) -> Option<T> {
+    parsed
+        .inspect_err(|err| warn!("left out trackers that can't be read: {err:#}"))
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::{io::Write, os::unix::ffi::OsStrExt, path::Path};
 
     use anyhow::Result;
+    use log::Level;
     use sha1::Digest;
     use size::KiB;
     use tokio::io::AsyncReadExt;
@@ -49,7 +87,7 @@ mod tests {
     use crate::{
         bencoding::Value,
         core::{Encoder, Md5, Sha1},
-        fixtures::TempDir,
+        fixtures::{Log, TempDir},
     };
 
     use super::*;
@@ -80,8 +118,8 @@ mod tests {
         let metainfo = Metainfo::try_from(value).expect("invalid metainfo");
 
         assert_eq!(
-            metainfo.announce.to_string(),
-            "udp://tracker.opentrackr.org:1337/announce".to_string()
+            metainfo.trackers,
+            tiers(&[&["udp://tracker.opentrackr.org:1337/announce"]])
         );
         assert_eq!(metainfo.info.piece_length, 1234);
         assert_eq!(metainfo.info.piece_hashes, vec![Sha1(piece1), Sha1(piece2)]);
@@ -161,6 +199,95 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The metainfo of a torrent with one file and no trackers
+    fn trackerless() -> Value {
+        let info = Value::dictionary()
+            .with_entry("length", Value::Integer(1))
+            .with_entry("name", Value::string("a"))
+            .with_entry("piece length", Value::Integer(1))
+            .with_entry("pieces", Value::string(""));
+        Value::dictionary().with_entry("info", info)
+    }
+
+    fn list(values: impl IntoIterator<Item = Value>) -> Value {
+        Value::List(values.into_iter().collect())
+    }
+
+    fn trackers(metainfo: Value) -> Vec<Vec<Url>> {
+        Metainfo::try_from(metainfo).unwrap().trackers
+    }
+
+    fn tiers(urls: &[&[&str]]) -> Vec<Vec<Url>> {
+        let parse = |tier: &&[&str]| tier.iter().map(|url| url.parse().unwrap()).collect();
+        urls.iter().map(parse).collect()
+    }
+
+    #[test]
+    fn announce_list_goes_before_announce() {
+        let a = "http://a.example/announce";
+        let b = "udp://b.example:80/announce";
+        let c = "https://c.example/announce?passkey=1";
+        let first = list([Value::string(a), Value::string(b)]);
+        let metainfo = trackerless()
+            .with_entry("announce", Value::string("http://ignored.example/"))
+            .with_entry("announce-list", list([first, list([Value::string(c)])]));
+
+        assert_eq!(trackers(metainfo), tiers(&[&[a, b], &[c]]));
+    }
+
+    #[test]
+    fn a_torrent_needs_no_tracker() {
+        assert_eq!(trackers(trackerless()), tiers(&[]));
+        let empty = trackerless().with_entry("announce-list", Value::list());
+        assert_eq!(trackers(empty), tiers(&[]));
+    }
+
+    #[test]
+    fn trackers_that_cant_be_read_are_left_out() {
+        let good = "http://a.example/";
+        let bad = || {
+            [
+                Value::string(""),
+                Value::string("announce"),
+                Value::String(b"http://\xFF.example/".to_vec()),
+                Value::Integer(1),
+                list([Value::string(good)]),
+                Value::dictionary(),
+            ]
+        };
+        let bad_tiers = || [list(bad()), Value::list(), Value::string(good)];
+
+        let mixed = list(bad().into_iter().chain([Value::string(good)]));
+        let announce_list = list(bad_tiers().into_iter().chain([mixed]));
+        let metainfo = trackerless().with_entry("announce-list", announce_list);
+        assert_eq!(trackers(metainfo), tiers(&[&[good]]));
+
+        for announce in bad() {
+            let metainfo = trackerless().with_entry("announce", announce.clone());
+            assert_eq!(trackers(metainfo), tiers(&[]), "{announce:?}");
+        }
+        for announce_list in bad().into_iter().chain([list(bad_tiers())]) {
+            let metainfo = trackerless()
+                .with_entry("announce", Value::string(good))
+                .with_entry("announce-list", announce_list.clone());
+            assert_eq!(trackers(metainfo), tiers(&[&[good]]), "{announce_list:?}");
+        }
+    }
+
+    #[test]
+    fn the_log_says_what_is_wrong_with_a_tracker_but_not_its_url() {
+        let log = Log::start();
+        let url = Value::string("http://a.example:port/d41d8cd98f00b204");
+
+        assert_eq!(
+            trackers(trackerless().with_entry("announce", url)),
+            tiers(&[])
+        );
+
+        assert_eq!(log.levels_of("invalid port number"), [Level::Warn]);
+        assert!(log.levels_of("d41d8cd98f00b204").is_empty());
     }
 
     #[tokio::test]

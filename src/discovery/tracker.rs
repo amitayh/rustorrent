@@ -1,4 +1,4 @@
-//! Finds peers by announcing to the torrent's tracker.
+//! Finds peers by announcing to the torrent's trackers.
 
 use std::io;
 use std::net::SocketAddr;
@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use futures::future::join_all;
 use log::{error, info, warn};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -18,43 +19,27 @@ use crate::bencoding::Value;
 use crate::core::{AsyncDecoder, PeerId, Sha1};
 use crate::swarm::stats::Stats;
 
-/// A torrent's tracker, and what we tell it about ourselves.
+/// The torrent that we announce, and what we tell trackers about ourselves.
 #[derive(Debug, Clone)]
-pub struct Tracker {
-    url: Url,
-    info_hash: Sha1,
-    peer_id: PeerId,
+pub struct Announcement {
+    pub info_hash: Sha1,
+    pub peer_id: PeerId,
     /// Where we listen for peers
-    port: u16,
-    config: TrackerConfig,
+    pub port: u16,
+    pub config: TrackerConfig,
 }
 
-impl Tracker {
-    pub fn new(
-        url: Url,
-        info_hash: Sha1,
-        peer_id: PeerId,
-        port: u16,
-        config: TrackerConfig,
-    ) -> Self {
-        Self {
-            url,
-            info_hash,
-            peer_id,
-            port,
-            config,
-        }
-    }
-
+impl Announcement {
     fn request(
         &self,
+        tracker: &Tracker,
         stats: &watch::Receiver<Stats>,
         event: Option<AnnounceEvent>,
-        tracker_id: Option<Vec<u8>>,
     ) -> AnnounceRequest {
+        let registration = tracker.registration.as_ref();
         let stats = stats.borrow();
         AnnounceRequest {
-            announce: self.url.clone(),
+            announce: tracker.url.clone(),
             info_hash: self.info_hash.clone(),
             peer_id: self.peer_id.clone(),
             port: self.port,
@@ -62,80 +47,81 @@ impl Tracker {
             downloaded: stats.download.bytes,
             left: stats.left,
             event,
-            tracker_id,
+            tracker_id: registration.and_then(|known| known.tracker_id.clone()),
         }
+    }
+}
+
+struct Tracker {
+    url: Url,
+    /// `None` until the first answer
+    registration: Option<Registration>,
+}
+
+impl Tracker {
+    fn new(url: Url) -> Self {
+        Self {
+            url,
+            registration: None,
+        }
+    }
+
+    /// What the log calls it. The rest of the URL may hold a passkey.
+    fn host(&self) -> &str {
+        self.url.host_str().unwrap_or_default()
     }
 }
 
 /// An announce succeeded, so the tracker knows of us.
+#[derive(Default)]
 struct Registration {
     tracker_id: Option<Vec<u8>>,
 }
 
-/// Announces to `tracker` until `stop`: on the interval it asks for, and with
-/// growing delays while it fails. The peers it knows go into `found`. On the way
-/// out it tells the tracker that we "stopped", if the tracker ever answered.
+/// Announces to one of `trackers` at a time until `stop`: on the interval it asks
+/// for, and with growing delays while all of them fail. The peers it knows go into
+/// `found`. On the way out it tells every tracker that ever answered that we "stopped".
 pub async fn announce(
-    tracker: Tracker,
+    trackers: Vec<Url>,
+    announcement: Announcement,
+    client: reqwest::Client,
     stats: watch::Receiver<Stats>,
     found: mpsc::Sender<SocketAddr>,
     stop: CancellationToken,
 ) {
-    let client = reqwest::Client::new();
-    let mut registration = None;
+    let mut trackers: Vec<_> = trackers.into_iter().map(Tracker::new).collect();
     tokio::select! {
         biased;
         () = stop.cancelled() => {}
-        () = keep_announcing(&client, &tracker, &stats, &found, &mut registration) => {}
+        () = keep_announcing(&client, &announcement, &mut trackers, &stats, &found) => {}
     }
 
-    if let Some(Registration { tracker_id }) = registration {
-        info!("telling the tracker we stopped");
-        let request = tracker.request(&stats, Some(AnnounceEvent::Stopped), tracker_id);
-        if let Err(err) = send_stopped(&client, request, &tracker.config).await {
-            error!("failed to tell the tracker we stopped: {err:#}");
+    let tell = async |tracker: &Tracker| {
+        let host = tracker.host();
+        info!("telling {host} we stopped");
+        let request = announcement.request(tracker, &stats, Some(AnnounceEvent::Stopped));
+        if let Err(err) = send_stopped(&client, request, &announcement.config).await {
+            error!("failed to tell {host} we stopped: {err:#}");
         }
-    }
+    };
+    trackers.retain(|tracker| tracker.registration.is_some());
+    // All at once, so that shutdown takes one `stop_timeout` at most
+    join_all(trackers.iter().map(tell)).await;
 }
 
 /// Never returns: it is dropped to stop it, whatever it is waiting for.
 async fn keep_announcing(
     client: &reqwest::Client,
-    tracker: &Tracker,
+    announcement: &Announcement,
+    trackers: &mut [Tracker],
     stats: &watch::Receiver<Stats>,
     found: &mpsc::Sender<SocketAddr>,
-    registration: &mut Option<Registration>,
 ) {
-    let config = &tracker.config;
+    let config = &announcement.config;
     let mut retry = config.first_retry;
     loop {
-        // "started" until the tracker has heard it
-        let event = match registration {
-            Some(_) => None,
-            None => Some(AnnounceEvent::Started),
-        };
-        let tracker_id = registration
-            .as_ref()
-            .and_then(|known| known.tracker_id.clone());
-        let request = tracker.request(stats, event, tracker_id.clone());
-
-        info!("announcing to the tracker...");
-        let limit = config.max_answer_bytes;
-        let answer = send(client, request, config.request_timeout, limit)
-            .await
-            .and_then(|answer| AnnounceResponse::try_from(answer?));
-        let wait = match answer {
-            Ok(response) => {
-                info!("got {} peers from the tracker", response.peers.len());
-                if response.skipped_peers > 0 {
-                    warn!(
-                        "skipped {} unreadable peers from the tracker",
-                        response.skipped_peers
-                    );
-                }
-                *registration = Some(Registration {
-                    tracker_id: response.tracker_id.or(tracker_id),
-                });
+        let wait = match first_answer(client, announcement, trackers, stats).await {
+            Some(response) => {
                 retry = config.first_retry;
                 for peer in response.peers {
                     // Nobody wants peers any more, but the tracker still wants
@@ -151,8 +137,8 @@ async fn keep_announcing(
                     .min(config.max_interval)
                     .max(config.first_retry)
             }
-            Err(err) => {
-                error!("announce failed, retrying in {retry:?}: {err:#}");
+            None => {
+                error!("no tracker left to try, retrying in {retry:?}");
                 let wait = retry;
                 retry = retry
                     .saturating_mul(2)
@@ -163,6 +149,52 @@ async fn keep_announcing(
         };
         tokio::time::sleep(wait).await;
     }
+}
+
+/// Announces to one tracker after the other until one answers. That one goes to the
+/// front, so that it is the first to be tried the next time (BEP 12).
+async fn first_answer(
+    client: &reqwest::Client,
+    announcement: &Announcement,
+    trackers: &mut [Tracker],
+    stats: &watch::Receiver<Stats>,
+) -> Option<AnnounceResponse> {
+    let timeout = announcement.config.request_timeout;
+    let limit = announcement.config.max_answer_bytes;
+    for index in 0..trackers.len() {
+        let tracker = &mut trackers[index];
+        // "started" until the tracker has heard it
+        let event = match tracker.registration {
+            Some(_) => None,
+            None => Some(AnnounceEvent::Started),
+        };
+        let request = announcement.request(tracker, stats, event);
+
+        info!("announcing to {}...", tracker.host());
+        let answer = send(client, request, timeout, limit)
+            .await
+            .and_then(|answer| AnnounceResponse::try_from(answer?));
+        match answer {
+            Ok(response) => {
+                info!("got {} peers from {}", response.peers.len(), tracker.host());
+                if response.skipped_peers > 0 {
+                    warn!(
+                        "skipped {} unreadable peers from {}",
+                        response.skipped_peers,
+                        tracker.host()
+                    );
+                }
+                let registration = tracker.registration.get_or_insert_default();
+                if let Some(id) = &response.tracker_id {
+                    registration.tracker_id = Some(id.clone());
+                }
+                trackers[..=index].rotate_right(1);
+                return Some(response);
+            }
+            Err(err) => error!("announce to {} failed: {err:#}", tracker.host()),
+        }
+    }
+    None
 }
 
 /// Sends the last announce. The tracker owes us no peers for it, so all that
@@ -219,12 +251,14 @@ async fn send(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::{Instant, sleep, timeout};
-    use wiremock::matchers::method;
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
     use crate::core::Encoder;
@@ -282,6 +316,24 @@ mod tests {
             .await;
     }
 
+    /// The tracker at this path gives each answer in `once`, and from then on `last`.
+    async fn script<const N: usize>(
+        server: &MockServer,
+        tracker: &str,
+        once: [ResponseTemplate; N],
+        last: ResponseTemplate,
+    ) {
+        let mock = |answer| Mock::given(path(tracker)).respond_with(answer);
+        for answer in once {
+            mock(answer).up_to_n_times(1).mount(server).await;
+        }
+        mock(last).mount(server).await;
+    }
+
+    fn failure() -> ResponseTemplate {
+        ResponseTemplate::new(500)
+    }
+
     /// Retries soon
     fn config() -> TrackerConfig {
         TrackerConfig {
@@ -290,22 +342,31 @@ mod tests {
         }
     }
 
-    fn tracker_at(url: &str, config: TrackerConfig) -> Tracker {
-        Tracker::new(
-            url.parse().unwrap(),
-            Sha1([1; 20]),
-            PeerId([b'p'; 20]),
-            PORT,
+    /// The trackers of one task, and what to tell them
+    type Group = (Vec<Url>, Announcement);
+
+    fn group(trackers: Vec<Url>, config: TrackerConfig) -> Group {
+        let announcement = Announcement {
+            info_hash: Sha1([1; 20]),
+            peer_id: PeerId([b'p'; 20]),
+            port: PORT,
             config,
-        )
+        };
+        (trackers, announcement)
     }
 
-    fn tracker(server: &MockServer, path: &str) -> Tracker {
-        tracker_at(&format!("{}{path}", server.uri()), config())
+    /// A tracker at each path
+    fn trackers(server: &MockServer, paths: &[&str], config: TrackerConfig) -> Group {
+        let url = |path: &&str| format!("{}{path}", server.uri()).parse().unwrap();
+        group(paths.iter().map(url).collect(), config)
     }
 
-    fn tracker_with(server: &MockServer, config: TrackerConfig) -> Tracker {
-        tracker_at(&format!("{}/announce", server.uri()), config)
+    fn tracker(server: &MockServer, path: &str) -> Group {
+        trackers(server, &[path], config())
+    }
+
+    fn tracker_with(server: &MockServer, config: TrackerConfig) -> Group {
+        trackers(server, &["/announce"], config)
     }
 
     struct Announcing {
@@ -316,11 +377,19 @@ mod tests {
     }
 
     impl Announcing {
-        fn start(tracker: Tracker, left: u64, room: usize) -> Self {
+        fn start((trackers, announcement): Group, left: u64, room: usize) -> Self {
             let (found_tx, found) = mpsc::channel(room);
             let stop = CancellationToken::new();
             let (stats, stats_rx) = self::stats(left);
-            let task = tokio::spawn(announce(tracker, stats_rx, found_tx, stop.clone()));
+            let client = reqwest::Client::new();
+            let task = tokio::spawn(announce(
+                trackers,
+                announcement,
+                client,
+                stats_rx,
+                found_tx,
+                stop.clone(),
+            ));
             Self {
                 task,
                 found,
@@ -618,12 +687,13 @@ mod tests {
     async fn gives_up_on_an_endless_answer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let url = url.parse().unwrap();
         let config = TrackerConfig {
             // Longer than we wait for the next announce
             request_timeout: Duration::from_secs(60),
             ..config()
         };
-        let announcing = Announcing::start(tracker_at(&url, config), 100, 8);
+        let announcing = Announcing::start(group(vec![url], config), 100, 8);
 
         let (mut connection, _) = listener.accept().await.unwrap();
         let endless = tokio::spawn(async move {
@@ -675,10 +745,11 @@ mod tests {
             stop_timeout: PATIENCE,
             ..config()
         };
-        let tracker = tracker_with(&server, config);
-        let request = tracker.request(&stats(0).1, Some(AnnounceEvent::Stopped), None);
+        let (mut trackers, announcement) = tracker_with(&server, config);
+        let tracker = Tracker::new(trackers.remove(0));
+        let request = announcement.request(&tracker, &stats(0).1, Some(AnnounceEvent::Stopped));
 
-        send_stopped(&reqwest::Client::new(), request, &tracker.config).await
+        send_stopped(&reqwest::Client::new(), request, &announcement.config).await
     }
 
     #[tokio::test]
@@ -832,23 +903,152 @@ mod tests {
         announcing.stop().await;
     }
 
+    /// Every announce so far: the path of the tracker, the event, and the tracker id
+    async fn announces(server: &MockServer) -> Vec<String> {
+        let requests = server.received_requests().await.unwrap();
+        let announce = |request: &Request| {
+            let query: HashMap<_, _> = request.url.query_pairs().collect();
+            let value = |key| query.get(key).map_or("-", |value| value);
+            let (event, id) = (value("event"), value("trackerid"));
+            format!("{} {event} {id}", request.url.path())
+        };
+        requests.iter().map(announce).collect()
+    }
+
+    /// An answer with one peer
+    fn known_as(tracker_id: char, interval: u32) -> ResponseTemplate {
+        let body = format!("d8:intervali{interval}e5:peers6:aaaaaa10:tracker id1:{tracker_id}e");
+        raw(body.as_bytes())
+    }
+
+    #[tokio::test]
+    async fn the_next_tracker_is_tried_at_once_after_a_failure() {
+        let server = MockServer::start().await;
+        script(&server, "/a", [], failure()).await;
+        script(&server, "/b", [], peers(600)).await;
+        let config = TrackerConfig {
+            first_retry: Duration::from_secs(60),
+            ..config()
+        };
+
+        let group = trackers(&server, &["/a", "/b"], config);
+        let mut announcing = Announcing::start(group, 100, 8);
+
+        assert_eq!(announcing.next_peer().await, PEER.parse().unwrap());
+        announcing.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_delay_comes_after_all_trackers_have_failed() {
+        let server = MockServer::start().await;
+        script(&server, "/a", [], failure()).await;
+        script(&server, "/b", [], failure()).await;
+        let config = TrackerConfig {
+            first_retry: SHORT * 4,
+            ..config()
+        };
+        let started = Instant::now();
+
+        let announcing = Announcing::start(trackers(&server, &["/a", "/b"], config), 100, 8);
+        wait_for_requests(&server, 4).await;
+
+        assert!(started.elapsed() >= SHORT * 4, "{:?}", started.elapsed());
+        let announces = announces(&server).await;
+        assert_eq!(
+            announces[..4],
+            [
+                "/a started -",
+                "/b started -",
+                "/a started -",
+                "/b started -"
+            ]
+        );
+        announcing.stop().await;
+    }
+
+    /// The second example of BEP 12
+    #[tokio::test]
+    async fn a_tracker_that_answers_moves_to_the_front() {
+        let server = MockServer::start().await;
+        script(&server, "/a", [], failure()).await;
+        let known = || known_as('b', 0);
+        script(&server, "/b", [known(), failure()], known()).await;
+        script(&server, "/c", [known_as('c', 0)], failure()).await;
+
+        let group = trackers(&server, &["/a", "/b", "/c"], config());
+        let announcing = Announcing::start(group, 100, 100);
+        wait_for_requests(&server, 8).await;
+
+        let announces = announces(&server).await;
+        assert_eq!(
+            announces[..8],
+            [
+                "/a started -",
+                "/b started -",
+                // b, a, c
+                "/b - b",
+                "/a started -",
+                "/c started -",
+                // c, b, a
+                "/c - c",
+                "/b - b",
+                // b, c, a
+                "/b - b",
+            ]
+        );
+        announcing.stop().await;
+    }
+
+    #[tokio::test]
+    async fn all_trackers_that_ever_answered_are_told_at_once_that_we_stopped() {
+        let server = MockServer::start().await;
+        let hangs = || known_as('x', 0).set_delay(Duration::from_secs(60));
+        script(&server, "/a", [], failure()).await;
+        script(&server, "/b", [known_as('b', 0), failure()], hangs()).await;
+        script(&server, "/c", [known_as('c', 600)], hangs()).await;
+        let config = TrackerConfig {
+            stop_timeout: Duration::MAX,
+            ..config()
+        };
+
+        let group = trackers(&server, &["/a", "/b", "/c"], config);
+        let mut announcing = Announcing::start(group, 100, 100);
+        announcing.next_peer().await;
+        announcing.next_peer().await;
+        announcing.stop.cancel();
+        wait_for_requests(&server, 7).await;
+
+        let mut announces = announces(&server).await;
+        announces[5..].sort();
+        assert_eq!(
+            announces,
+            [
+                "/a started -",
+                "/b started -",
+                "/b - b",
+                "/a started -",
+                "/c started -",
+                "/b stopped b",
+                "/c stopped c",
+            ]
+        );
+        announcing.task.abort();
+    }
+
     #[tokio::test]
     async fn spaces_in_the_info_hash_are_sent_as_percent_20() {
         let server = MockServer::start().await;
         answer(&server, peers(600)).await;
-        let url = Url::parse(&format!("{}/announce", server.uri())).unwrap();
         let mut info_hash = [b' '; 20];
         info_hash[0] = b'+';
-        let peer_id = PeerId([b' '; 20]);
-        let tracker = Tracker::new(
-            url,
-            Sha1(info_hash),
-            peer_id,
-            PORT,
-            TrackerConfig::default(),
-        );
+        let (trackers, announcement) = tracker(&server, "/announce");
+        let announcement = Announcement {
+            info_hash: Sha1(info_hash),
+            peer_id: PeerId([b' '; 20]),
+            ..announcement
+        };
 
-        let announcing = Announcing::start(tracker, 100, 8);
+        let announcing = Announcing::start((trackers, announcement), 100, 8);
         let queries = wait_for_requests(&server, 1).await;
 
         let spaces = "%20".repeat(19);
