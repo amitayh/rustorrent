@@ -16,7 +16,6 @@ use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::core::Sha1;
 use crate::discovery::{dht, tracker};
 use crate::metainfo::Metainfo;
 use crate::swarm::stats::Stats;
@@ -60,7 +59,12 @@ impl Client {
     async fn start_with<Searching>(
         metainfo: Metainfo,
         config: Config,
-        search_dht: impl FnOnce(Sha1, u16, mpsc::Sender<SocketAddr>, CancellationToken) -> Searching,
+        search_dht: impl FnOnce(
+            dht::Announcement,
+            watch::Receiver<Stats>,
+            mpsc::Sender<SocketAddr>,
+            CancellationToken,
+        ) -> Searching,
     ) -> Result<Self>
     where
         Searching: Future<Output = ()> + Send + 'static,
@@ -69,6 +73,10 @@ impl Client {
         ensure!(
             !config.tracker.first_retry.is_zero(),
             "the wait to retry announcing is 0"
+        );
+        ensure!(
+            !config.dht.first_retry.is_zero(),
+            "the wait to retry the DHT search is 0"
         );
         ensure!(
             !config.connections.accept_retry.is_zero(),
@@ -90,6 +98,11 @@ impl Client {
             port,
             config.tracker.clone(),
         );
+        let announcement = dht::Announcement {
+            info_hash,
+            port,
+            config: config.dht.clone(),
+        };
         let opening = spawn_blocking(move || OpenTorrent::open(metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
@@ -106,8 +119,8 @@ impl Client {
             stop_discovery.clone(),
         ));
         discovery.spawn(search_dht(
-            info_hash,
-            port,
+            announcement,
+            stats.clone(),
             found_tx,
             stop_discovery.clone(),
         ));

@@ -23,7 +23,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::bencoding::Value;
-use crate::core::Encoder;
+use crate::core::{Encoder, Sha1};
+use crate::discovery::dht::Announcement;
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, SlowDisk, TempDir, alice, test_metainfo, three_files,
     with_one_blocking_thread,
@@ -179,11 +180,14 @@ async fn retrying_without_a_pause_is_refused() {
     let folder = TempDir::new("client");
     let mut announcing = config(&folder, TICK);
     announcing.tracker.first_retry = Duration::ZERO;
+    let mut searching = config(&folder, TICK);
+    searching.dht.first_retry = Duration::ZERO;
     let mut accepting = config(&folder, TICK);
     accepting.connections.accept_retry = Duration::ZERO;
 
     for (config, reason) in [
         (announcing, "retry announcing"),
+        (searching, "retry the DHT search"),
         (accepting, "retry accepting"),
     ] {
         let error = refusal(test_metainfo(), config).await;
@@ -231,13 +235,13 @@ async fn downloads_from_a_peer_that_the_tracker_knows() {
 async fn downloads_from_a_peer_that_the_dht_knows() {
     let (seeder_folder, folder) = (TempDir::with_alice("client"), TempDir::new("client"));
     let (tell_port, port) = oneshot::channel();
-    let search = |_, port, _, _| async move { tell_port.send(port).unwrap() };
+    let search = |us: Announcement, _, _, _| async move { tell_port.send(us.port).unwrap() };
     let seeder = Client::start_with(test_metainfo(), config(&seeder_folder, TICK), search).await;
     let addr = SocketAddr::from((LOOPBACK, soon(port).await.unwrap()));
 
     let (tell_end, mut has_ended) = oneshot::channel();
-    let search = move |info_hash, _, found: mpsc::Sender<_>, stop: CancellationToken| async move {
-        assert_eq!(info_hash, test_metainfo().info.info_hash);
+    let search = |us: Announcement, _, found: mpsc::Sender<_>, stop: CancellationToken| async move {
+        assert_eq!(us.info_hash, test_metainfo().info.info_hash);
         found.send(addr).await.unwrap();
         stop.cancelled().await;
         sleep(5 * TICK).await;
@@ -409,9 +413,9 @@ async fn dropping_it_stops_everything() {
     let (tell_port, port) = oneshot::channel();
     // Dropped together with the search
     let (searching, search_ends) = oneshot::channel::<()>();
-    let search = |_, port, _, _| async move {
+    let search = |us: Announcement, _, _, _| async move {
         let _searching = searching;
-        tell_port.send(port).unwrap();
+        tell_port.send(us.port).unwrap();
         pending().await
     };
     let client = Client::start_with(test_metainfo(), config(&folder, TICK), search).await;

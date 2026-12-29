@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::core::PeerId;
-use crate::discovery::config::TrackerConfig;
+use crate::discovery::config::{DhtConfig, TrackerConfig};
 use crate::session::config::SessionConfig;
 use crate::storage::config::StorageConfig;
 use crate::swarm::config::SwarmConfig;
@@ -25,6 +25,7 @@ pub struct Config {
     /// `Duration::MAX` means never, and then we don't serve any peer either.
     pub tick_interval: Duration,
     pub tracker: TrackerConfig,
+    pub dht: DhtConfig,
     pub connections: ConnectionConfig,
     pub storage: StorageConfig,
     pub swarm: SwarmConfig,
@@ -39,6 +40,7 @@ impl Config {
             peer_id: PeerId::random(),
             tick_interval: Duration::from_secs(1),
             tracker: TrackerConfig::default(),
+            dht: DhtConfig::default(),
             connections: ConnectionConfig::default(),
             storage: StorageConfig::default(),
             swarm: SwarmConfig::default(),

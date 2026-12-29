@@ -33,3 +33,23 @@ impl Default for TrackerConfig {
         }
     }
 }
+
+/// When to search the DHT again. `Duration::MAX` means never.
+#[derive(Debug, Clone)]
+pub struct DhtConfig {
+    /// The time from one search to the next, while a peer is connected
+    pub interval: Duration,
+    /// The first wait while no peer is connected. Each one after it is twice as long,
+    /// up to `interval`. No two searches are closer than this, whatever `interval`
+    /// says. With 0, [`Client::start`](crate::Client::start) returns an error.
+    pub first_retry: Duration,
+}
+
+impl Default for DhtConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(15 * 60),
+            first_retry: Duration::from_secs(60),
+        }
+    }
+}

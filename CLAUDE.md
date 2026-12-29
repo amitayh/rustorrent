@@ -63,7 +63,7 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `ConnectionConfig`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase` and `TransferRate`.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `DhtConfig`, `ConnectionConfig`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase` and `TransferRate`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
@@ -102,7 +102,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
 - **Tracker** (`discovery/tracker.rs`): Announces to the torrent's `announce` URL over HTTP(S), on the interval that the tracker asks for, and with growing delays while it fails. There is no support for UDP trackers or `announce-list`
-- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, once at start
+- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts
 
 #### 5. **Storage** (`src/storage/`)
 - **PieceStore** (`storage/piece_store.rs`): Finds the valid pieces at start by hashing the files, writes pieces that match their SHA-1, and reads blocks to upload. Its calls block the thread
@@ -246,6 +246,10 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `request_timeout`: Time allowed for an announce (default: 15 s)
 - `stop_timeout`: Time allowed for the last announce, "stopped", which holds up shutdown (default: 5 s)
 - `max_answer_bytes`: The longest answer we read from the tracker (default: 1 MiB)
+
+`DhtConfig` in `discovery/config.rs`, as `Config::dht`:
+- `interval`: The time from one search to the next, while a peer is connected (default: 15 min)
+- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter (default: 1 min; 0 is an error)
 
 `ConnectionConfig` in `client/config.rs`, as `Config::connections`:
 - `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
