@@ -103,6 +103,9 @@ pub struct Rates {
     /// With a [`tick_interval`](crate::Config::tick_interval) of more than a second,
     /// downloads can be slower than this.
     pub download: Option<TransferRate>,
-    /// How fast we send blocks
+    /// How fast we send blocks.
+    ///
+    /// With less than about 10 KB/s for all peers together, a block can take so long that
+    /// peers stop waiting for it.
     pub upload: Option<TransferRate>,
 }

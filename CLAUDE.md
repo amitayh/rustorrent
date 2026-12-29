@@ -274,7 +274,7 @@ The app uses the defaults for everything but the folder. Each part of the client
 
 `Rates` in `client/config.rs`. Less than 1 byte per second is an error:
 - `download`: How fast peers send us blocks. We ask for no more than that, and with a `tick_interval` of more than a second it can be less (default: no limit)
-- `upload`: How fast we send blocks (default: no limit)
+- `upload`: How fast we send blocks. With less than about 10 KB/s for all peers together, peers may stop waiting for them (default: no limit)
 
 `StorageConfig` in `storage/config.rs`, as `Config::storage`:
 - `max_concurrent_stores`: The most pieces hashed and written to disk at once (default: one per core)
