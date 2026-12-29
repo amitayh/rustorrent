@@ -32,7 +32,6 @@ This project is under active development. While it implements the core BitTorren
 
 ## Future Plans
 
-- [ ] DHT support
 - [ ] UPnP port mapping
 - [ ] WebTorrent support
 - [ ] Magnet link support
