@@ -82,6 +82,10 @@ impl Client {
             !config.connections.accept_retry.is_zero(),
             "the wait to retry accepting is 0"
         );
+        ensure!(
+            !config.swarm.first_redial.is_zero(),
+            "the wait to dial again is 0"
+        );
         // Before the files, so that nobody waits for the check to hear of a port
         // that is taken
         let transport = Tcp::bind(config.port)

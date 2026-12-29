@@ -1,5 +1,6 @@
 //! What to download from whom, and whom to serve. No I/O happens here.
 
+mod addresses;
 mod availability;
 mod choker;
 pub mod config;
@@ -14,7 +15,7 @@ pub mod stats;
 mod tests;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::iter;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
+use addresses::Addresses;
 use availability::Availability;
 use choker::Choker;
 use config::SwarmConfig;
@@ -45,8 +47,8 @@ pub struct Swarm {
     availability: Availability,
     /// The sessions that have not ended
     peers: BTreeMap<SessionId, Peer>,
-    /// Addresses with a dial that has neither connected nor failed yet
-    dialing: HashSet<SocketAddr>,
+    /// Where peers were found. One that dialed us may have an address that is not here.
+    addresses: Addresses,
     choker: Choker,
     rng: StdRng,
     /// When the last choking round was due, or when we started
@@ -89,7 +91,11 @@ impl Swarm {
             states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
             availability: Availability::new(&geometry),
             peers: BTreeMap::new(),
-            dialing: HashSet::new(),
+            addresses: Addresses::new(
+                config.first_redial,
+                config.max_failed_dials,
+                config.max_addresses,
+            ),
             choker: Choker::new(config.upload_slots, config.rounds_per_rotation),
             rng,
             last_round: now,
@@ -104,13 +110,13 @@ impl Swarm {
     pub fn handle(&mut self, now: Instant, event: Event) -> Vec<Command> {
         let mut commands = Vec::new();
         let refill = match event {
-            Event::PeerFound(addr) => self.found(addr, &mut commands),
+            Event::PeerFound(addr) => self.found(now, addr, &mut commands),
             Event::DialFailed(addr) => {
-                self.dialing.remove(&addr);
+                self.lost(now, addr, &mut commands);
                 Refill::Nobody
             }
-            Event::Connected(id, addr) => self.connected(id, addr, &mut commands),
-            Event::Disconnected(id) => self.disconnected(id),
+            Event::Connected(id, addr) => self.connected(now, id, addr, &mut commands),
+            Event::Disconnected(id) => self.disconnected(now, id, &mut commands),
             Event::Received(id, message) => self.received(now, id, message, &mut commands),
             Event::Uploaded { to, bytes } => self.sent(to, bytes),
             Event::PieceStored(piece) => self.stored(piece, &mut commands),
@@ -119,6 +125,10 @@ impl Swarm {
                 Refill::Everyone
             }
             Event::Tick => self.tick(now, &mut commands),
+            Event::Stopping => {
+                self.addresses.clear();
+                Refill::Nobody
+            }
         };
         self.refill(now, refill, &mut commands);
         commands
@@ -146,21 +156,21 @@ impl Swarm {
         Phase::new(self.states.have().len(), self.geometry.total_pieces())
     }
 
-    fn found(&mut self, addr: SocketAddr, commands: &mut Vec<Command>) -> Refill {
-        let connected = self.peers.values().any(|peer| peer.addr == addr);
-        if !connected && self.dialing.insert(addr) {
-            commands.push(Command::Dial(addr));
+    fn found(&mut self, now: Instant, addr: SocketAddr, commands: &mut Vec<Command>) -> Refill {
+        if !self.is_connected(addr) && self.addresses.insert(now, addr) {
+            self.dial(now, commands);
         }
         Refill::Nobody
     }
 
     fn connected(
         &mut self,
+        now: Instant,
         id: SessionId,
         addr: SocketAddr,
         commands: &mut Vec<Command>,
     ) -> Refill {
-        self.dialing.remove(&addr);
+        self.addresses.connected(now, addr);
         let peer = Peer::new(addr, self.geometry.no_pieces(), self.config.rate_window);
         self.peers.insert(id, peer);
         let have = self.states.have();
@@ -170,13 +180,34 @@ impl Swarm {
         Refill::Nobody
     }
 
-    fn disconnected(&mut self, id: SessionId) -> Refill {
+    fn disconnected(&mut self, now: Instant, id: SessionId, commands: &mut Vec<Command>) -> Refill {
         let Some(peer) = self.peers.remove(&id) else {
             return Refill::Nobody;
         };
         self.availability.remove(&peer.has);
         self.states.release(id);
+        self.lost(now, peer.addr, commands);
         Refill::Everyone
+    }
+
+    /// A dial to `addr` failed, or a session with it ended.
+    fn lost(&mut self, now: Instant, addr: SocketAddr, commands: &mut Vec<Command>) {
+        // There can be another session, if the peer dialed us too
+        if !self.is_connected(addr) {
+            self.addresses.lost(now, addr);
+        }
+        self.dial(now, commands);
+    }
+
+    fn is_connected(&self, addr: SocketAddr) -> bool {
+        self.peers.values().any(|peer| peer.addr == addr)
+    }
+
+    /// Dials the addresses that are due, as far as there is room for more peers.
+    fn dial(&mut self, now: Instant, commands: &mut Vec<Command>) {
+        let max_dials = self.config.max_peers.get().saturating_sub(self.peers.len());
+        let addrs = self.addresses.dial(now, max_dials);
+        commands.extend(addrs.into_iter().map(Command::Dial));
     }
 
     fn received(
@@ -323,6 +354,7 @@ impl Swarm {
             self.rechoke(commands);
         }
 
+        self.dial(now, commands);
         self.release_stalled(now, commands)
     }
 

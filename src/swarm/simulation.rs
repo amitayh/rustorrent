@@ -6,8 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -38,9 +39,12 @@ const MAX_PEERS: usize = 8;
 /// Shorter than by default, because every stall takes many steps
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Shorter than by default too, because the download may have to wait for it
+const FIRST_REDIAL: Duration = Duration::from_secs(1);
+
 /// How long a download may take in simulated time. The longest of 100,000 took less
 /// than a quarter of this.
-const TIME_LIMIT: Duration = STALL_TIMEOUT.saturating_mul(400);
+const TIME_LIMIT: Duration = STALL_TIMEOUT.saturating_mul(800);
 
 /// What is hard to get right, and has to happen often for this to prove anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +59,10 @@ enum Case {
     LateBlock,
     /// So many pieces were being stored that the next one could not start
     StoringLimit,
+    /// An address was found while there were enough peers
+    PeerLimit,
+    /// An address was dialed again, after it failed or its peer left
+    Redial,
 }
 
 #[test]
@@ -81,6 +89,8 @@ fn finish_random_downloads(order: PieceOrder) {
         Case::CorruptPiece,
         Case::LateBlock,
         Case::StoringLimit,
+        Case::PeerLimit,
+        Case::Redial,
     ] {
         let count = cases.iter().filter(|other| **other == case).count();
         println!("{case:?}: {count}");
@@ -100,6 +110,8 @@ struct Simulation {
     swarm: Swarm,
     rules: Rules,
     ids: SessionIds,
+    /// The peers that will come, in this order
+    newcomers: Vec<(Role, Dialer)>,
     peers: Vec<Peer>,
     /// The pieces that the disk has not answered for
     disk: Vec<(PieceIndex, PieceData)>,
@@ -111,14 +123,28 @@ impl Simulation {
     fn new(seed: u64, order: PieceOrder) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
         let geometry = Arc::new(random_geometry(&mut rng));
+        let newcomers: Vec<_> = random_roles(&mut rng)
+            .into_iter()
+            .map(|role| (role, random_dialer(role, &mut rng)))
+            .collect();
+        let dial_us = newcomers
+            .iter()
+            .filter(|(_, dialer)| *dialer == Dialer::Peer);
         // Low, so that they are reached often
         let limits = Limits {
+            // The peers that dial us get in anyway, and some never leave. One place
+            // more, and the seeder gets it in the end.
+            peers: dial_us.count() + 1,
             requests_per_peer: rng.random_range(1..=6),
             end_game_requesters: rng.random_range(1..=3),
             storing: rng.random_range(1..=3),
         };
         let first_piece = geometry.piece(0).unwrap();
         let config = SwarmConfig {
+            max_peers: NonZeroUsize::new(limits.peers).unwrap(),
+            first_redial: FIRST_REDIAL,
+            // No address is found twice, so none may be forgotten
+            max_failed_dials: NonZeroU32::MAX,
             requests_per_peer: NonZeroUsize::new(limits.requests_per_peer).unwrap(),
             end_game_requesters: NonZeroUsize::new(limits.end_game_requesters).unwrap(),
             piece_order: order,
@@ -141,6 +167,7 @@ impl Simulation {
             geometry,
             rng,
             ids: SessionIds::default(),
+            newcomers,
             peers: Vec::new(),
             disk: Vec::new(),
             started: now,
@@ -149,8 +176,8 @@ impl Simulation {
     }
 
     fn run(&mut self) {
-        for role in random_roles(&mut self.rng) {
-            self.add_peer(role);
+        for (role, dialer) in mem::take(&mut self.newcomers) {
+            self.add_peer(role, dialer);
             // Long enough for some to stop for good before the next one connects
             for _ in 0..self.rng.random_range(0..=60) {
                 self.step();
@@ -171,13 +198,16 @@ impl Simulation {
         self.now - self.started
     }
 
-    fn add_peer(&mut self, role: Role) {
+    fn add_peer(&mut self, role: Role, dialer: Dialer) {
         let number = self.peers.len() as u8 + 1;
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, number)), 6881);
-        let mut peer = Peer::new(role, addr, &self.geometry, &mut self.rng);
-        let connected = peer.connect(self.ids.next_id(), &mut self.rng);
+        let mut peer = Peer::new(role, dialer, addr, &self.geometry, &mut self.rng);
+        let event = match dialer {
+            Dialer::Peer => peer.connect(self.ids.next_id(), &mut self.rng),
+            Dialer::Swarm => Event::PeerFound(addr),
+        };
         self.peers.push(peer);
-        self.handle(connected);
+        self.handle(event);
     }
 
     /// A moment later, one random thing happens.
@@ -188,10 +218,12 @@ impl Simulation {
         let event = match self.rng.random_range(0..20) {
             0 => Some(Event::Tick),
             1 => self.answer_from_disk(),
+            2 => self.answer_dial(),
             _ => {
                 let now = self.elapsed();
                 let awake = self.peers.iter_mut().filter(|peer| match peer.activity {
-                    Activity::Awake => true,
+                    // Else it can only wait for the swarm to dial it
+                    Activity::Awake => peer.session.is_some() || peer.dialer == Dialer::Peer,
                     Activity::PausedUntil(end) => end <= now,
                     Activity::StoppedForGood => false,
                 });
@@ -219,12 +251,22 @@ impl Simulation {
         })
     }
 
+    /// Ends one of the dials, well or not.
+    fn answer_dial(&mut self) -> Option<Event> {
+        let addr = self.rules.dialing.iter().copied().choose(&mut self.rng)?;
+        if self.rng.random_ratio(1, 3) {
+            return Some(Event::DialFailed(addr));
+        }
+        let peer = self.peers.iter_mut().find(|peer| peer.addr == addr)?;
+        Some(peer.connect(self.ids.next_id(), &mut self.rng))
+    }
+
     /// Tells the swarm about `event`, then checks its commands and carries them out.
     fn handle(&mut self, event: Event) {
         self.rules.observe(self.now, &event);
         for command in self.swarm.handle(self.now, event) {
             match command {
-                Command::Dial(addr) => panic!("dialed {addr}, which nobody found"),
+                Command::Dial(addr) => self.rules.check_dial(addr),
                 Command::Send(to, message) => {
                     self.rules.check_message(to, &message);
                     let mut sessions = self.peers.iter_mut().flat_map(|peer| &mut peer.session);
@@ -287,6 +329,7 @@ fn bad_data(geometry: &Geometry, block: BlockId) -> Bytes {
 struct Peer {
     addr: SocketAddr,
     role: Role,
+    dialer: Dialer,
     chokes_us_again: ChokesUsAgain,
     pieces: PieceSet,
     activity: Activity,
@@ -297,13 +340,21 @@ struct Peer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     /// Has every piece and sends only valid data. It may choke us or pause, but it
-    /// always comes back, and it never leaves.
+    /// always comes back. It leaves only if it is up to the swarm to get it back.
     HonestSeeder,
     /// May also leave, connect again, and send bad data
     Unreliable,
     /// Like `Unreliable`, but some time after it unchoked us it stops for good, and
     /// stays connected
     Doomed,
+}
+
+/// Who starts the sessions of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialer {
+    Peer,
+    /// It hears of the address only once, and has to remember it
+    Swarm,
 }
 
 /// Whether a peer that has unchoked us ever chokes us again.
@@ -343,8 +394,8 @@ enum Requests {
     Kept(Vec<BlockId>),
 }
 
-/// The peers in the order in which they connect. Exactly one is an honest seeder, and
-/// if any are doomed, at least one of them goes before it.
+/// The peers in the order in which they come. Exactly one is an honest seeder, and if
+/// any are doomed, at least one of them goes before it.
 fn random_roles(rng: &mut StdRng) -> Vec<Role> {
     // Often nobody but the seeder is left to finish the download
     let doomed = *[0.2, 1.0].choose(rng).unwrap();
@@ -364,8 +415,28 @@ fn random_roles(rng: &mut StdRng) -> Vec<Role> {
     roles
 }
 
+fn random_dialer(role: Role, rng: &mut StdRng) -> Dialer {
+    let swarm = match role {
+        Role::HonestSeeder => 0.5,
+        Role::Unreliable => 0.8,
+        // It could keep the place that the seeder needs
+        Role::Doomed => 0.0,
+    };
+    if rng.random_bool(swarm) {
+        Dialer::Swarm
+    } else {
+        Dialer::Peer
+    }
+}
+
 impl Peer {
-    fn new(role: Role, addr: SocketAddr, geometry: &Geometry, rng: &mut StdRng) -> Self {
+    fn new(
+        role: Role,
+        dialer: Dialer,
+        addr: SocketAddr,
+        geometry: &Geometry,
+        rng: &mut StdRng,
+    ) -> Self {
         let share = match role {
             Role::HonestSeeder => 1.0,
             Role::Unreliable | Role::Doomed => *[0.5, 1.0].choose(rng).unwrap(),
@@ -382,6 +453,7 @@ impl Peer {
         Self {
             addr,
             role,
+            dialer,
             chokes_us_again: *chokes_us_again.choose(rng).unwrap(),
             pieces,
             activity: Activity::Awake,
@@ -450,9 +522,10 @@ impl Peer {
 
     /// What it sent and has not arrived yet is lost.
     fn leave(&mut self) -> Option<Event> {
-        match self.role {
-            Role::HonestSeeder => None,
-            Role::Unreliable | Role::Doomed => {
+        match (self.role, self.dialer) {
+            (Role::HonestSeeder, Dialer::Peer) => None,
+            (Role::HonestSeeder, Dialer::Swarm)
+            | (Role::Unreliable | Role::Doomed, Dialer::Peer | Dialer::Swarm) => {
                 let session = self.session.take()?;
                 Some(Event::Disconnected(session.id))
             }
@@ -474,7 +547,10 @@ impl Peer {
 
     fn print(&self) {
         let ip = self.addr.ip();
-        eprint!("{ip}: {:?}, {:?}, ", self.role, self.activity);
+        eprint!(
+            "{ip}: {:?}, dialed by {:?}, {:?}, ",
+            self.role, self.dialer, self.activity
+        );
         let Some(session) = &self.session else {
             eprintln!("away");
             return;
@@ -571,6 +647,10 @@ struct Rules {
     limits: Limits,
     /// When the latest event happened
     now: Instant,
+    /// The addresses that were found, and how often each was dialed
+    dials: BTreeMap<SocketAddr, u32>,
+    /// The dials that have neither connected nor failed yet
+    dialing: BTreeSet<SocketAddr>,
     /// The sessions that have not ended
     suppliers: BTreeMap<SessionId, Supplier>,
     /// The pieces on disk
@@ -591,6 +671,7 @@ struct Rules {
 /// As in the config, but `storing` is in pieces.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
+    peers: usize,
     requests_per_peer: usize,
     end_game_requesters: usize,
     storing: usize,
@@ -598,6 +679,7 @@ struct Limits {
 
 /// One session, as the swarm has to see it.
 struct Supplier {
+    addr: SocketAddr,
     has: PieceSet,
     pipeline: Pipeline,
     requested: BTreeSet<BlockId>,
@@ -622,6 +704,8 @@ impl Rules {
         Self {
             limits,
             now,
+            dials: BTreeMap::new(),
+            dialing: BTreeSet::new(),
             suppliers: BTreeMap::new(),
             have: geometry.no_pieces(),
             started: BTreeSet::new(),
@@ -637,8 +721,19 @@ impl Rules {
     fn observe(&mut self, now: Instant, event: &Event) {
         self.now = now;
         match event {
-            Event::Connected(id, _) => {
+            Event::PeerFound(addr) => {
+                self.dials.insert(*addr, 0);
+                if self.free_places() == 0 {
+                    self.cases.push(Case::PeerLimit);
+                }
+            }
+            Event::DialFailed(addr) => {
+                self.dialing.remove(addr);
+            }
+            Event::Connected(id, addr) => {
+                self.dialing.remove(addr);
                 let supplier = Supplier {
+                    addr: *addr,
                     has: self.geometry.no_pieces(),
                     pipeline: Pipeline::Closed,
                     requested: BTreeSet::new(),
@@ -659,7 +754,7 @@ impl Rules {
                 self.cases.push(Case::CorruptPiece);
             }
             Event::Tick => self.find_stalled(),
-            Event::PeerFound(_) | Event::DialFailed(_) | Event::Uploaded { to: _, bytes: _ } => {}
+            Event::Uploaded { to: _, bytes: _ } | Event::Stopping => {}
         }
     }
 
@@ -709,6 +804,27 @@ impl Rules {
         self.storing.remove(&piece);
         self.started.remove(&piece);
         self.received.retain(|block, _| block.piece() != piece);
+    }
+
+    /// How many more peers the swarm may dial
+    fn free_places(&self) -> usize {
+        let taken = self.suppliers.len() + self.dialing.len();
+        self.limits.peers.saturating_sub(taken)
+    }
+
+    fn check_dial(&mut self, addr: SocketAddr) {
+        assert!(self.free_places() > 0, "dialed {addr}: too many peers");
+        let mut sessions = self.suppliers.values();
+        let connected = sessions.any(|supplier| supplier.addr == addr);
+        assert!(!connected, "dialed {addr}: it is connected");
+        assert!(self.dialing.insert(addr), "dialed {addr}: twice");
+
+        let dials = self.dials.get_mut(&addr);
+        let dials = dials.unwrap_or_else(|| panic!("dialed {addr}, which nobody found"));
+        if *dials > 0 {
+            self.cases.push(Case::Redial);
+        }
+        *dials += 1;
     }
 
     fn check_message(&mut self, to: SessionId, message: &ToPeer) {
@@ -792,6 +908,12 @@ impl Rules {
 
     /// The swarm has done everything it wants to do about an event.
     fn check_nothing_is_forgotten(&self) {
+        let undialed = self.dials.iter().find(|(_, dials)| **dials == 0);
+        if let Some((addr, _)) = undialed
+            && self.free_places() > 0
+        {
+            panic!("there is room for {addr}, but it is not dialed");
+        }
         if let Some((id, block)) = self.overdue.first() {
             panic!("{id:?} has stalled, but still has to send {}", name(*block));
         }
@@ -866,6 +988,7 @@ impl Rules {
             self.have.len(),
             self.geometry.total_pieces(),
         );
+        eprintln!("being dialed: {}", list(self.dialing.iter()));
         eprintln!("being stored: {}", list(self.storing.iter()));
         let unrequested = self.unrequested(self.geometry.pieces());
         eprintln!(

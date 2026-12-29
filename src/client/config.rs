@@ -22,7 +22,8 @@ pub struct Config {
     pub peer_id: PeerId,
     /// How often the stats are published. The times in `swarm` are only as exact
     /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
-    /// `Duration::MAX` means never, and then we don't serve any peer either.
+    /// `Duration::MAX` means never, and then we don't serve any peer, and may not dial
+    /// anyone again.
     pub tick_interval: Duration,
     pub tracker: TrackerConfig,
     pub dht: DhtConfig,

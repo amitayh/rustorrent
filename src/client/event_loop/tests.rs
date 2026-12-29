@@ -382,6 +382,25 @@ async fn downloads_from_a_peer_that_dials_us() {
     seeder.stop().await;
 }
 
+#[tokio::test]
+async fn a_lost_peer_that_still_listens_is_dialed_again() {
+    let folder = folder();
+    let network = Network::default();
+    let node = network.join(1);
+    let mut config = config(&folder);
+    config.swarm.first_redial = TICK;
+    let mut client = RunningLoop::start(open(&one_file(), config), network.join(2));
+
+    client.find(node.addr).await;
+    drop(Peer::accept(&node).await);
+    let mut peer = Peer::accept(&node).await;
+    let requests = peer.offer_all().await;
+    peer.deliver(&requests).await;
+
+    client.completes().await;
+    client.stop().await;
+}
+
 /// The DHT also finds us, once we are announced there.
 #[tokio::test(start_paused = true)]
 async fn our_own_address_makes_no_peer() {
@@ -558,8 +577,8 @@ where
     }
 }
 
-/// The client dials an address again when it is found again, after a connection
-/// that `connect` makes has failed in less than `time`. Until then, it does not.
+/// The client dials an address again by itself, after a connection that `connect` makes
+/// has failed in less than `time`.
 async fn is_dialed_again<S, F, Connecting>(connect: F, time: Duration)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -568,19 +587,18 @@ where
 {
     let folder = folder();
     let (dialed, mut dials) = mpsc::unbounded_channel();
-    let config = Config {
-        tick_interval: SECOND,
-        ..config(&folder)
-    };
+    let config = config(&folder);
+    let first_redial = config.swarm.first_redial;
     let client = RunningLoop::start(open(&one_file(), config), Dialer { connect, dialed });
     let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
 
-    for _ in 0..3 {
-        client.find(addr).await;
-        assert_eq!(soon(dials.recv()).await, Some(addr));
-        sleep(time).await;
-        assert!(dials.is_empty(), "dialed without being found");
-    }
+    client.find(addr).await;
+    assert_eq!(soon(dials.recv()).await, Some(addr));
+    let first = Instant::now();
+    let second = timeout(first_redial + time, dials.recv()).await;
+    assert_eq!(second.expect("it is not dialed again"), Some(addr));
+    assert!(first.elapsed() >= first_redial);
+
     let stats = client.stop().await;
     assert_eq!(stats.connected_peers, 0);
 }
@@ -1229,6 +1247,26 @@ async fn stopping_ends_sessions_and_handshakes() {
     let (client, peer, silent) = busy_client(&folder).await;
     client.stop().await;
     assert_hung_up(peer, silent).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_dials_nobody_in_the_place_of_a_peer() {
+    let folder = folder();
+    let network = Network::default();
+    let (node, other) = (network.join(1), network.join(2));
+    let mut config = config(&folder);
+    config.swarm.max_peers = NonZeroUsize::MIN;
+    let client = RunningLoop::start(open(&one_file(), config), network.join(3));
+
+    client.find(node.addr).await;
+    let mut peer = Peer::accept(&node).await;
+    client.find(other.addr).await;
+    // Until the client knows the address
+    sleep(SECOND).await;
+
+    // Fails if a dial goes on after it
+    client.stop().await;
+    peer.is_left().await;
 }
 
 #[tokio::test]

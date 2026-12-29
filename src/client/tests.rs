@@ -184,11 +184,14 @@ async fn retrying_without_a_pause_is_refused() {
     searching.dht.first_retry = Duration::ZERO;
     let mut accepting = config(&folder, TICK);
     accepting.connections.accept_retry = Duration::ZERO;
+    let mut dialing = config(&folder, TICK);
+    dialing.swarm.first_redial = Duration::ZERO;
 
     for (config, reason) in [
         (announcing, "retry announcing"),
         (searching, "retry the DHT search"),
         (accepting, "retry accepting"),
+        (dialing, "dial again"),
     ] {
         let error = refusal(test_metainfo(), config).await;
         assert!(error.contains(reason), "{error}");

@@ -46,8 +46,10 @@ pub enum Event {
     /// A piece from [`Command::Store`] did not match its hash
     PieceCorrupt(PieceIndex),
     /// Some time passed. Whatever depends on the time waits for the next one of
-    /// these: stalls, choking rounds and rates.
+    /// these: stalls, choking rounds, rates and dialing again.
     Tick,
+    /// The client stops. All sessions are about to end, and nobody is dialed any more.
+    Stopping,
 }
 
 /// What to do about it.

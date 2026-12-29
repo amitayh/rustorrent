@@ -253,6 +253,7 @@ impl<T: Transport> EventLoop<T> {
 
     /// Ends all connections, and handles the last events of the sessions.
     async fn hang_up(&mut self) {
+        self.handle(Event::Stopping);
         self.accepting.shutdown().await;
         self.handshakes.shutdown().await;
         // The sessions end now, but may first need room in `events`

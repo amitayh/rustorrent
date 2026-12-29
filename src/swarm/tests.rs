@@ -69,8 +69,31 @@ impl Client {
         Self::new(torrent, &[], config)
     }
 
+    /// Has no pieces yet, and dials nobody while there are `max_peers` peers
+    fn with_max_peers(max_peers: usize) -> Self {
+        let config = SwarmConfig {
+            max_peers: non_zero(max_peers),
+            ..SwarmConfig::default()
+        };
+        Self::new((1, 1), &[], config)
+    }
+
     fn handle(&mut self, event: Event) -> Vec<Command> {
         self.swarm.handle(self.now, event)
+    }
+
+    fn find(&mut self, addr: SocketAddr) -> Vec<Command> {
+        self.handle(Event::PeerFound(addr))
+    }
+
+    fn fail_dial(&mut self, addr: SocketAddr) -> Vec<Command> {
+        self.handle(Event::DialFailed(addr))
+    }
+
+    /// Fails unless nothing happens for `minutes`, and then [`ADDR`] is dialed.
+    fn redials_after(&mut self, minutes: u64) {
+        assert_eq!(self.wait(minutes * 60 - 1), []);
+        assert_eq!(self.wait(1), [Command::Dial(ADDR)]);
     }
 
     /// `seconds` pass, with a tick after each one. Returns the commands of all ticks.
@@ -180,6 +203,11 @@ impl Client {
     }
 }
 
+/// Other addresses than [`ADDR`], the lowest first
+fn addrs<const N: usize>() -> [SocketAddr; N] {
+    std::array::from_fn(|index| SocketAddr::from(([10, 0, 1, index as u8], 6881)))
+}
+
 fn interested(to: SessionId) -> Command {
     Command::Send(to, ToPeer::Interested)
 }
@@ -203,44 +231,210 @@ fn non_zero(value: usize) -> NonZeroUsize {
 // Connecting
 
 #[test]
-fn address_is_dialed_once_while_dialing_or_connected() {
+fn address_that_is_found_again_keeps_its_state() {
     let mut client = Client::with_default_config((1, 1));
-    let a = client.ids.next_id();
-    let dial = [Command::Dial(ADDR)];
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), dial);
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), []);
-    assert_eq!(
-        client.handle(Event::PeerFound(OTHER_ADDR)),
-        [Command::Dial(OTHER_ADDR)]
-    );
+    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), []);
+    assert_eq!(client.find(OTHER_ADDR), [Command::Dial(OTHER_ADDR)]);
 
-    assert_eq!(client.handle(Event::Connected(a, ADDR)), []);
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), []);
+    let a = client.connect(&[]);
+    assert_eq!(client.find(ADDR), []);
 
     assert_eq!(client.disconnect(a), []);
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), dial);
+    assert_eq!(client.wait(59), []);
+    assert_eq!(client.find(ADDR), []);
+    assert_eq!(client.wait(1), [Command::Dial(ADDR)]);
 }
 
 #[test]
-fn address_is_dialed_again_when_found_after_it_failed() {
+fn address_that_fails_is_dialed_less_and_less_often_and_then_forgotten() {
     let mut client = Client::with_default_config((1, 1));
-    client.handle(Event::PeerFound(ADDR));
+    client.find(ADDR);
+    for minutes in [1, 2, 4, 8] {
+        assert_eq!(client.fail_dial(ADDR), []);
+        client.redials_after(minutes);
+    }
+    assert_eq!(client.fail_dial(ADDR), []);
+    assert_eq!(client.wait(60 * 60), []);
 
-    assert_eq!(client.handle(Event::DialFailed(ADDR)), []);
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.fail_dial(ADDR), []);
+    client.redials_after(1);
+}
+
+#[test]
+fn connection_that_is_lost_within_the_first_redial_is_a_failure() {
+    let mut client = Client::with_default_config((1, 1));
+    client.find(ADDR);
+    for minutes in [1, 2, 4, 8] {
+        let a = client.connect(&[]);
+        assert_eq!(client.wait(59), []);
+        assert_eq!(client.disconnect(a), []);
+        client.redials_after(minutes);
+    }
+    let a = client.connect(&[]);
+    assert_eq!(client.disconnect(a), []);
+    assert_eq!(client.wait(60 * 60), []);
+}
+
+#[test]
+fn connection_that_lasts_clears_the_failures() {
+    let mut client = Client::with_default_config((1, 1));
+    client.find(ADDR);
+    for minutes in [1, 2, 4, 8] {
+        client.fail_dial(ADDR);
+        client.redials_after(minutes);
+    }
+
+    let a = client.connect(&[]);
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.disconnect(a), []);
+    client.redials_after(1);
+    for minutes in [1, 2, 4, 8] {
+        client.fail_dial(ADDR);
+        client.redials_after(minutes);
+    }
+}
+
+#[test]
+fn address_is_forgotten_at_once_if_it_is_never_dialed_again() {
+    let config = SwarmConfig {
+        first_redial: Duration::MAX,
+        ..SwarmConfig::default()
+    };
+    let mut client = Client::new((1, 1), &[], config);
+    client.find(ADDR);
+    assert_eq!(client.fail_dial(ADDR), []);
+    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+
+    let a = client.connect(&[]);
+    client.wait(60 * 60);
+    assert_eq!(client.disconnect(a), []);
+    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
 }
 
 #[test]
 fn address_of_a_peer_that_dialed_us_is_not_dialed_while_any_session_has_it() {
     let mut client = Client::with_default_config((1, 1));
     let [a, b] = [client.connect(&[]), client.connect(&[])];
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), []);
+    assert_eq!(client.find(ADDR), []);
 
     client.disconnect(a);
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), []);
+    assert_eq!(client.find(ADDR), []);
 
     client.disconnect(b);
-    assert_eq!(client.handle(Event::PeerFound(ADDR)), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+}
+
+#[test]
+fn peer_that_dialed_us_is_dialed_when_it_left_only_if_its_address_was_found() {
+    let mut client = Client::with_default_config((1, 1));
+    let a = client.connect(&[]);
+    client.disconnect(a);
+    assert_eq!(client.wait(60 * 60), []);
+
+    client.find(ADDR);
+    client.fail_dial(ADDR);
+    let [a, b] = [client.connect(&[]), client.connect(&[])];
+    assert_eq!(client.wait(60 * 60), []);
+    client.disconnect(a);
+    assert_eq!(client.wait(60 * 60), []);
+    client.disconnect(b);
+    client.redials_after(1);
+}
+
+#[test]
+fn dial_that_fails_after_the_peer_dialed_us_changes_nothing() {
+    let mut client = Client::with_default_config((1, 1));
+    client.find(ADDR);
+    let a = client.connect(&[]);
+    assert_eq!(client.fail_dial(ADDR), []);
+    assert_eq!(client.wait(60 * 60), []);
+    client.disconnect(a);
+    client.redials_after(1);
+
+    // Or even after it has left again
+    let a = client.connect(&[]);
+    client.disconnect(a);
+    assert_eq!(client.fail_dial(ADDR), []);
+    client.redials_after(1);
+}
+
+#[test]
+fn nobody_is_dialed_while_there_are_enough_peers() {
+    let mut client = Client::with_max_peers(2);
+    let [first, second, third] = addrs();
+    let a = client.connect(&[]);
+    assert_eq!(client.find(first), [Command::Dial(first)]);
+    assert_eq!(client.find(second), []);
+    assert_eq!(client.find(third), []);
+
+    // Every place that gets free is used at once
+    assert_eq!(client.fail_dial(first), [Command::Dial(second)]);
+    let b = client.ids.next_id();
+    assert_eq!(client.handle(Event::Connected(b, second)), []);
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.disconnect(b), [Command::Dial(third)]);
+
+    // Peers that dial us get in anyway, and take the places of others
+    let [c, d] = [client.connect(&[]), client.connect(&[])];
+    assert_eq!(client.fail_dial(third), []);
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.disconnect(a), []);
+    assert_eq!(client.disconnect(c), [Command::Dial(first)]);
+    assert_eq!(client.disconnect(d), [Command::Dial(second)]);
+}
+
+#[test]
+fn address_that_is_due_first_is_dialed_first() {
+    let mut client = Client::with_max_peers(1);
+    let [first, second, third] = addrs();
+    client.find(second);
+    client.wait(1);
+    assert_eq!(client.find(third), []);
+    client.wait(1);
+    assert_eq!(client.find(first), []);
+    assert_eq!(client.fail_dial(second), [Command::Dial(third)]);
+
+    // `second` is due again now, but `first` has waited for longer
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.fail_dial(third), [Command::Dial(first)]);
+    assert_eq!(client.fail_dial(first), [Command::Dial(second)]);
+}
+
+#[test]
+fn new_addresses_are_ignored_while_the_list_is_full() {
+    let config = SwarmConfig {
+        max_peers: non_zero(1),
+        max_failed_dials: NonZeroU32::MIN,
+        max_addresses: non_zero(2),
+        ..SwarmConfig::default()
+    };
+    let mut client = Client::new((1, 1), &[], config);
+    let [first, second, third] = addrs();
+    client.find(first);
+    client.find(second);
+    assert_eq!(client.find(third), []);
+
+    // The first is forgotten, which makes room for another
+    assert_eq!(client.fail_dial(first), [Command::Dial(second)]);
+    assert_eq!(client.find(first), []);
+    assert_eq!(client.find(third), []);
+    assert_eq!(client.fail_dial(second), [Command::Dial(first)]);
+    assert_eq!(client.fail_dial(first), []);
+}
+
+#[test]
+fn nobody_is_dialed_once_the_client_stops() {
+    let mut client = Client::with_max_peers(1);
+    let [waiting] = addrs();
+    client.find(ADDR);
+    let a = client.connect(&[]);
+    client.find(waiting);
+
+    assert_eq!(client.handle(Event::Stopping), []);
+    assert_eq!(client.disconnect(a), []);
+    assert_eq!(client.wait(60 * 60), []);
 }
 
 #[test]
@@ -1078,8 +1272,8 @@ fn nothing_is_left_once_the_last_piece_is_stored() {
 fn only_sessions_count_as_connected() {
     let mut client = Client::with_default_config((1, 1));
     let connected = |client: &Client| client.swarm.stats().connected_peers;
-    client.handle(Event::PeerFound(ADDR));
-    client.handle(Event::PeerFound(OTHER_ADDR));
+    client.find(ADDR);
+    client.find(OTHER_ADDR);
     assert_eq!(connected(&client), 0);
 
     let [a, _] = [client.connect(&[]), client.connect(&[])];

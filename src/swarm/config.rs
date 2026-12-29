@@ -4,9 +4,24 @@ use std::time::Duration;
 use crate::geometry::Geometry;
 use crate::swarm::order::PieceOrder;
 
-/// What to ask of all the peers together, and whom to serve.
+/// Whom to connect to, what to ask of all the peers together, and whom to serve.
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
+    /// Nobody is dialed while this many peers are connected or being dialed. Peers that
+    /// dial us count too, but are never refused.
+    pub max_peers: NonZeroUsize,
+    /// The wait before an address is dialed again, after its peer was lost or could not
+    /// be reached. It doubles with every failure after the first in a row. A
+    /// connection that is lost sooner than this is a failure too.
+    ///
+    /// With 0, [`Client::start`](crate::Client::start) returns an error. `Duration::MAX`
+    /// means never, and then the address is forgotten at once.
+    pub first_redial: Duration,
+    /// After this many failures in a row, an address is forgotten until it is found again
+    pub max_failed_dials: NonZeroU32,
+    /// The most addresses to remember, also those of peers that are connected. While
+    /// there are this many, new ones are ignored.
+    pub max_addresses: NonZeroUsize,
     /// The most blocks one peer is asked for at a time. A request takes 17 bytes, and
     /// the session ends when more than
     /// [`max_unsent_bytes`](crate::SessionConfig::max_unsent_bytes) wait to be sent.
@@ -41,6 +56,11 @@ pub struct SwarmConfig {
 impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
+            // Well below the 256 files that macOS lets a program open by default
+            max_peers: const { NonZeroUsize::new(100).unwrap() },
+            first_redial: Duration::from_secs(60),
+            max_failed_dials: const { NonZeroU32::new(5).unwrap() },
+            max_addresses: const { NonZeroUsize::new(1000).unwrap() },
             // 64 x 16 KiB = 1 MiB in flight, or about 10 MB/s from a peer 100 ms away
             requests_per_peer: const { NonZeroUsize::new(64).unwrap() },
             // Enough to get around a slow peer, and each of the last blocks is

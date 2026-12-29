@@ -86,6 +86,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Events and commands** (`swarm/event.rs`): `Event`, `Command` (`Dial`, `Send`, `Store`), and the messages from and to a peer (`FromPeer`, `ToPeer`)
 - **PieceStates** (`swarm/piece_states.rs`): Which pieces we have, which are active, and who was asked for each block
 - **PieceOrder** (`swarm/order.rs`): Ranks the pieces: `RarestFirst` or `InOrder`. Active pieces always go before new ones
+- **Addresses** (`swarm/addresses.rs`): Where peers were found, and when to dial each one. An address that fails is dialed again later and later, and then forgotten. Peers that dial us are not in there, unless their address was found too
 - **Availability** (`swarm/availability.rs`): How many connected peers have each piece
 - **Choker** (`swarm/choker.rs`): Chooses whom to serve: the fastest interested peers, plus a random one that changes every few rounds. Peers are ranked by what they give us while leeching, and by what they take while seeding
 - **Stats** (`swarm/stats.rs`): Torrent-wide progress and rates, and the `Phase`: `Leeching` or `Seeding`
@@ -262,6 +263,10 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `check_threads`: How many threads hash the files at start (default: one per core)
 
 `SwarmConfig` in `swarm/config.rs`, as `Config::swarm`:
+- `max_peers`: Nobody is dialed while this many peers are connected or being dialed. Peers that dial us count, but are never refused (default: 100)
+- `first_redial`: The wait before a lost or failed address is dialed again. It doubles with every failure in a row, and a connection that is lost sooner than this is one too (default: 1 min; 0 is an error)
+- `max_failed_dials`: After this many failures in a row, an address is forgotten until it is found again (default: 5)
+- `max_addresses`: The most addresses to remember; more are ignored (default: 1000)
 - `requests_per_peer`: The most blocks one peer is asked for at a time (default: 64)
 - `end_game_requesters`: In end game, the most peers one block is requested from at once (default: 2)
 - `piece_order`: Which pieces to download first (default: `RarestFirst`)
