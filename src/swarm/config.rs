@@ -58,7 +58,7 @@ impl Default for SwarmConfig {
         Self {
             // Well below the 256 files that macOS lets a program open by default
             max_peers: const { NonZeroUsize::new(100).unwrap() },
-            first_redial: Duration::from_secs(60),
+            first_redial: Duration::from_mins(1),
             max_failed_dials: const { NonZeroU32::new(5).unwrap() },
             max_addresses: const { NonZeroUsize::new(1000).unwrap() },
             // 64 x 16 KiB = 1 MiB in flight, or about 10 MB/s from a peer 100 ms away

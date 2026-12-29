@@ -42,7 +42,7 @@ use crate::transport::Transport;
 const EVENTS_BUFFER: usize = 128;
 
 /// 30 years, which is as good as never. The time of a tick has to fit in an [`Instant`].
-const MAX_TICK_INTERVAL: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+const MAX_TICK_INTERVAL: Duration = Duration::from_hours(30 * 365 * 24);
 
 /// A torrent whose files are open and checked, ready to [`run`].
 pub struct OpenTorrent {

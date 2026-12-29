@@ -160,7 +160,7 @@ mod tests {
     const SHORT: Duration = Duration::from_millis(50);
     /// For what should happen: long, so that a starved machine passes too
     const PATIENCE: Duration = Duration::from_secs(10);
-    const MINUTE: Duration = Duration::from_secs(60);
+    const MINUTE: Duration = Duration::from_mins(1);
 
     fn stats(connected_peers: usize) -> Stats {
         Stats {

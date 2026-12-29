@@ -33,8 +33,8 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             // Twice the time after which peers usually send a keep-alive
-            idle_timeout: Duration::from_secs(4 * 60),
-            keep_alive_interval: Duration::from_secs(2 * 60),
+            idle_timeout: Duration::from_mins(4),
+            keep_alive_interval: Duration::from_mins(2),
             // As many as clients usually ask one peer for at a time
             max_upload_requests: const { NonZeroUsize::new(250).unwrap() },
             // Enough to keep the connection busy while the next block is read

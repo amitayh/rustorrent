@@ -598,7 +598,7 @@ mod tests {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
         let config = TrackerConfig {
-            first_retry: Duration::from_secs(60),
+            first_retry: Duration::from_mins(1),
             ..config()
         };
         let tracker = tracker_with(&server, config);
@@ -793,7 +793,7 @@ mod tests {
         script(&server, "/a", [], failure()).await;
         script(&server, "/b", [], peers(600)).await;
         let config = TrackerConfig {
-            first_retry: Duration::from_secs(60),
+            first_retry: Duration::from_mins(1),
             ..config()
         };
 
@@ -868,7 +868,7 @@ mod tests {
     #[tokio::test]
     async fn all_trackers_that_ever_answered_are_told_at_once_that_we_stopped() {
         let server = MockServer::start().await;
-        let hangs = || known_as('x', 0).set_delay(Duration::from_secs(60));
+        let hangs = || known_as('x', 0).set_delay(Duration::from_mins(1));
         script(&server, "/a", [], failure()).await;
         script(&server, "/b", [known_as('b', 0), failure()], hangs()).await;
         script(&server, "/c", [known_as('c', 600)], hangs()).await;

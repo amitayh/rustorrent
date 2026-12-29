@@ -36,7 +36,7 @@ const TICK: Duration = Duration::from_millis(20);
 const SECOND: Duration = Duration::from_secs(1);
 
 /// Longer than any test takes
-const NEVER: Duration = Duration::from_secs(60 * 60);
+const NEVER: Duration = Duration::from_hours(1);
 
 /// The Alice torrent: 6 pieces of 2 blocks, but the last one has a single block
 const ALICE_SIZE: usize = 170_597;

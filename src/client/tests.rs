@@ -42,7 +42,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(20);
 
 /// Longer than any test takes
-const NEVER: Duration = Duration::from_secs(60 * 60);
+const NEVER: Duration = Duration::from_hours(1);
 
 async fn soon<R>(what: impl Future<Output = R>) -> R {
     timeout(PATIENCE, what).await.expect("it takes too long")
@@ -580,7 +580,7 @@ async fn loopback_speed() {
 
     let started = Instant::now();
     let (mut stats, mut seeder_stats) = (leecher.stats(), seeder.stats());
-    let ended = timeout(Duration::from_secs(600), async {
+    let ended = timeout(Duration::from_mins(10), async {
         tokio::select! {
             _ = stats.wait_for(|stats| stats.phase() == Phase::Seeding) => {}
             // Only when the seeder has ended

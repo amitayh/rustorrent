@@ -32,8 +32,8 @@ impl Default for TrackerConfig {
     fn default() -> Self {
         Self {
             first_retry: Duration::from_secs(15),
-            max_retry: Duration::from_secs(30 * 60),
-            max_interval: Duration::from_secs(3 * 60 * 60),
+            max_retry: Duration::from_mins(30),
+            max_interval: Duration::from_hours(3),
             request_timeout: Duration::from_secs(15),
             stop_timeout: Duration::from_secs(5),
             // BEP 15 says 15 s, which would hold up the next tracker
@@ -57,8 +57,8 @@ pub struct DhtConfig {
 impl Default for DhtConfig {
     fn default() -> Self {
         Self {
-            interval: Duration::from_secs(15 * 60),
-            first_retry: Duration::from_secs(60),
+            interval: Duration::from_mins(15),
+            first_retry: Duration::from_mins(1),
         }
     }
 }

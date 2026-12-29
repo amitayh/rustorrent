@@ -27,10 +27,10 @@ use crate::storage::config::StorageConfig;
 use crate::swarm::event::{FromPeer, SessionIds};
 
 const SECOND: Duration = Duration::from_secs(1);
-const MINUTE: Duration = Duration::from_secs(60);
+const MINUTE: Duration = Duration::from_mins(1);
 
 /// Longer than any test lets a session run
-const FOREVER: Duration = Duration::from_secs(100 * 60);
+const FOREVER: Duration = Duration::from_mins(100);
 
 /// Room for everything a test sends
 const ROOMY: usize = 1024 * 1024;
