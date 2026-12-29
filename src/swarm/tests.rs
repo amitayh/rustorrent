@@ -224,6 +224,10 @@ fn choke(to: SessionId) -> Command {
     Command::Send(to, ToPeer::Choke)
 }
 
+fn hang_up(id: SessionId) -> Command {
+    Command::HangUp(id)
+}
+
 fn non_zero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
 }
@@ -1192,7 +1196,8 @@ fn slots_go_by_download_rate_and_while_seeding_by_upload_rate() {
         rounds_per_rotation: NonZeroU32::MAX,
         ..SwarmConfig::default()
     };
-    let mut client = Client::new((1, 2), &[], config);
+    // Neither has every piece, so both stay when we seed
+    let mut client = Client::new((2, 2), &[1], config);
     let [a, b] = [client.connect(&[]), client.connect(&[0])];
     client.interested(a);
     client.interested(b);
@@ -1225,6 +1230,52 @@ fn optimistic_peer_that_loses_interest_is_choked() {
     client.not_interested(slow);
     assert_eq!(client.wait(10), [choke(slow)]);
     assert_eq!(client.wait(100), []);
+}
+
+// Hanging up
+
+#[test]
+fn seeder_is_hung_up_on_once_we_have_every_piece() {
+    let mut client = Client::with_default_config((2, 1));
+    let [seeder, leecher] = [client.connect(&[0, 1]), client.connect(&[1])];
+    client.unchoke(seeder);
+    client.deliver(seeder, (0, 0));
+    client.deliver(seeder, (1, 0));
+    assert_eq!(
+        client.stored(0),
+        [client.announce(seeder, 0), client.announce(leecher, 0)]
+    );
+    assert_eq!(
+        client.stored(1),
+        [
+            client.announce(seeder, 1),
+            not_interested(seeder),
+            client.announce(leecher, 1),
+            not_interested(leecher),
+            hang_up(seeder),
+        ]
+    );
+}
+
+#[test]
+fn peer_is_hung_up_on_once_it_has_every_piece_while_we_seed() {
+    let mut client = Client::new((3, 1), &[0, 1, 2], SwarmConfig::default());
+    let [a, b] = [client.connect(&[]), client.connect(&[])];
+    assert_eq!(client.bitfield(a, &[0, 1, 2]), [hang_up(a)]);
+
+    assert_eq!(client.bitfield(b, &[0]), []);
+    assert_eq!(client.have(b, 2), []);
+    assert_eq!(client.have(b, 1), [hang_up(b)]);
+}
+
+#[test]
+fn seeder_that_was_hung_up_on_is_dialed_only_if_it_is_found_again() {
+    let mut client = Client::new((1, 1), &[0], SwarmConfig::default());
+    client.find(ADDR);
+    let a = client.connect(&[0]);
+    assert_eq!(client.disconnect(a), []);
+    assert_eq!(client.wait(60 * 60), []);
+    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
 }
 
 // Stats

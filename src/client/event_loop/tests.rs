@@ -259,10 +259,15 @@ impl Peer {
         message.expect("the client hung up").unwrap()
     }
 
+    /// Tells the client that it has all pieces.
+    async fn has_all(&mut self) {
+        let all = BitSet::from_bytes(&[0b1111_1100]);
+        self.send(Message::Bitfield(all)).await;
+    }
+
     /// Offers all pieces, and waits until the client asked for every block.
     async fn offer_all(&mut self) -> Vec<WireRange> {
-        self.send(Message::Bitfield(BitSet::from_bytes(&[0b1111_1100])))
-            .await;
+        self.has_all().await;
         self.send(Message::Unchoke).await;
         self.requests(TOTAL_BLOCKS).await
     }
@@ -610,6 +615,20 @@ async fn a_peer_that_leaves_makes_room_for_another() {
 
     let mut next = Peer::dial(&network.join(3), addr).await;
     assert!(matches!(next.received().await, Message::Bitfield(_)));
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seeder_hangs_up_on_another_to_make_room() {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let (client, addr) = crowded(&folder, &network, 1);
+
+    let mut seeder = Peer::dial(&network.join(2), addr).await;
+    seeder.has_all().await;
+    seeder.is_left().await;
+
+    Peer::dial(&network.join(3), addr).await;
     client.stop().await;
 }
 

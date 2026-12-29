@@ -20,7 +20,7 @@ use std::iter;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use log::warn;
+use log::{info, warn};
 use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
@@ -272,6 +272,7 @@ impl Swarm {
                 }
             }
         }
+        self.hang_up_on_seeders(&[id], commands);
         Refill::Peers(vec![id])
     }
 
@@ -324,7 +325,27 @@ impl Swarm {
                 commands.extend(message.map(|message| Command::Send(*id, message)));
             }
         }
+        let ids: Vec<_> = self.peers.keys().copied().collect();
+        self.hang_up_on_seeders(&ids, commands);
         Refill::Everyone
+    }
+
+    /// Once we have every piece, ends the sessions of those in `ids` that have them
+    /// too: neither side needs the other, and someone who needs us can have the place.
+    fn hang_up_on_seeders(&mut self, ids: &[SessionId], commands: &mut Vec<Command>) {
+        match self.phase() {
+            Phase::Leeching => return,
+            Phase::Seeding => {}
+        }
+        for id in ids {
+            let peer = connected_peer(&mut self.peers, *id);
+            if peer.has.len() == self.geometry.total_pieces() {
+                info!("{id:?} has every piece too, hanging up");
+                // Or we would dial it again
+                self.addresses.forget(peer.addr);
+                commands.push(Command::HangUp(*id));
+            }
+        }
     }
 
     /// We sent block data to a peer.

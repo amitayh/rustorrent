@@ -84,7 +84,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 2. **Swarm** (`src/swarm/`)
 - **Swarm** (`swarm/mod.rs`): A state machine that knows every peer and every piece. `handle(now, event)` returns the commands
-- **Events and commands** (`swarm/event.rs`): `Event`, `Command` (`Dial`, `Send`, `Store`), and the messages from and to a peer (`FromPeer`, `ToPeer`)
+- **Events and commands** (`swarm/event.rs`): `Event`, `Command` (`Dial`, `Send`, `Store`, `HangUp`), and the messages from and to a peer (`FromPeer`, `ToPeer`)
 - **PieceStates** (`swarm/piece_states.rs`): Which pieces we have, which are active, and who was asked for each block
 - **PieceOrder** (`swarm/order.rs`): Ranks the pieces: `RarestFirst` or `InOrder`. Active pieces always go before new ones
 - **Addresses** (`swarm/addresses.rs`): Where peers were found, and when to dial each one. An address that fails is dialed again later and later, and then forgotten. Peers that dial us are not in there, unless their address was found too
@@ -92,6 +92,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Choker** (`swarm/choker.rs`): Chooses whom to serve: the fastest interested peers, plus a random one that changes every few rounds. Peers are ranked by what they give us while leeching, and by what they take while seeding
 - **Stats** (`swarm/stats.rs`): Torrent-wide progress and rates, and the `Phase`: `Leeching` or `Seeding`
 - **Stalls**: A peer that delivers nothing for `stall_timeout` loses its requests to others, and gets one at a time until it delivers again
+- **Seeders**: Once we have every piece, the swarm hangs up on every peer that has them too, and forgets its address until it is found again. Neither side needs the other, and the peer would take the place of one that needs us
 - **End game**: Once every missing block is requested, peers with free slots are asked for copies of blocks in flight at others. The first to arrive wins, and the others are cancelled
 
 #### 3. **Session** (`src/session/`)
@@ -107,7 +108,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Tracker** (`discovery/tracker.rs`): Announces to one of its trackers at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
 - **HTTP** (`discovery/http.rs`): Sends one announce over HTTP(S), and reads the answer
 - **UDP** (`discovery/udp.rs`): The same over UDP (BEP 15). Every announce has its own socket and connection id. A request that isn't answered is sent again, and packets that can't be the answer are ignored
-- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
+- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. While we seed, a peer that connects doesn't make it hurry again: it may be a seeder, which we hang up on. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
 
 #### 5. **Storage** (`src/storage/`)
 - **PieceStore** (`storage/piece_store.rs`): Finds the valid pieces at start by hashing the files, writes pieces that match their SHA-1, and reads blocks to upload. Its calls block the thread
@@ -153,7 +154,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
                                ↓ Commands
                           event loop
                  ┌─────────────┼─────────────┐
-                 ↓ Dial        ↓ Send        ↓ Store
+                 ↓ Dial        ↓ Send/HangUp ↓ Store
              Transport      Session      PieceStore
                  ↓             ↓             ↓
               Network         Peer          Disk
@@ -257,7 +258,7 @@ The app uses the defaults for everything but the folder. Each part of the client
 
 `DhtConfig` in `discovery/config.rs`, as `Config::dht`:
 - `interval`: The time from one search to the next, while a peer is connected (default: 15 min)
-- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter (default: 1 min; 0 is an error)
+- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter. A peer that connects starts the waits over, but not while we seed (default: 1 min; 0 is an error)
 
 `ConnectionConfig` in `client/config.rs`, as `Config::connections`:
 - `max_connections`: The most connections at once, with those that are not ready yet. With this many, a peer that dials us is refused, and our own dials wait for the next free place. Keep it above `max_peers`, or there may be no room for peers that dial us (default: 150)

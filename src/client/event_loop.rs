@@ -310,6 +310,9 @@ impl<T: Transport> EventLoop<T> {
                     }
                 }
                 Command::Store { piece, data } => self.store(piece, data),
+                Command::HangUp(id) => {
+                    self.to_peers.remove(&id);
+                }
             }
         }
     }

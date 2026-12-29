@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::DhtConfig;
 use crate::core::Sha1;
-use crate::swarm::stats::Stats;
+use crate::swarm::stats::{Phase, Stats};
 
 /// The torrent that we announce on the DHT and search for there.
 #[derive(Debug, Clone)]
@@ -87,8 +87,14 @@ async fn pause(
     let searched = Instant::now();
     let interval = config.interval.max(config.first_retry);
     loop {
-        let (wait, next_retry) = if stats.borrow_and_update().connected_peers > 0 {
-            retry = config.first_retry;
+        let latest = stats.borrow_and_update().clone();
+        let (wait, next_retry) = if latest.connected_peers > 0 {
+            match latest.phase() {
+                Phase::Leeching => retry = config.first_retry,
+                // It may be another seeder, which we hang up on. The next search would
+                // find it again, and so on.
+                Phase::Seeding => {}
+            }
             (interval, retry)
         } else {
             (retry, retry.saturating_mul(2).min(interval))
@@ -170,6 +176,14 @@ mod tests {
             left: 100,
             download: Traffic::EMPTY,
             upload: Traffic::EMPTY,
+        }
+    }
+
+    fn seeding(connected_peers: usize) -> Stats {
+        Stats {
+            completed_pieces: 6,
+            left: 0,
+            ..stats(connected_peers)
         }
     }
 
@@ -395,15 +409,15 @@ mod tests {
         searching.stop().await;
     }
 
-    /// The minutes when it searches, if it never reaches the DHT. `peers` says how many
-    /// are connected from which minute on. Before that, nobody is.
-    async fn searches(config: DhtConfig, peers: &[(u32, usize)]) -> Vec<u64> {
+    /// The minutes when it searches, if it never reaches the DHT. `changes` are the stats
+    /// from some minutes on. Before that, nobody is connected.
+    async fn searches(config: DhtConfig, changes: &[(u32, Stats)]) -> Vec<u64> {
         let (start, mut attempts) = offline();
         let searching = Searching::start(start, config);
         let started = Instant::now();
-        for (minute, connected_peers) in peers {
+        for (minute, stats) in changes {
             sleep_until(started + *minute * MINUTE).await;
-            searching.stats.send_replace(stats(*connected_peers));
+            searching.stats.send_replace(stats.clone());
         }
 
         let mut minutes = Vec::new();
@@ -424,11 +438,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_connects_during_the_wait_starts_the_waits_over() {
-        let stays = searches(DhtConfig::default(), &[(10, 1)]).await;
-        let leaves = searches(DhtConfig::default(), &[(10, 1), (12, 0)]).await;
+        let stays = searches(DhtConfig::default(), &[(10, stats(1))]).await;
+        let leaves = searches(DhtConfig::default(), &[(10, stats(1)), (12, stats(0))]).await;
 
         assert_eq!(stays, [0, 1, 3, 7, 22, 37, 52]);
         assert_eq!(leaves, [0, 1, 3, 7, 12, 14, 18]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_comes_and_goes_while_we_seed_doesnt_start_the_waits_over() {
+        let changes = [(10, seeding(1)), (12, seeding(0))];
+        let minutes = searches(DhtConfig::default(), &changes).await;
+
+        assert_eq!(minutes, [0, 1, 3, 7, 15, 30, 45]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -438,9 +460,9 @@ mod tests {
             first_retry: 5 * MINUTE,
         };
 
-        for peers in [&[][..], &[(1, 1)], &[(1, 1), (2, 0)]] {
-            let minutes = searches(config.clone(), peers).await;
-            assert_eq!(minutes, [0, 5, 10, 15, 20, 25, 30], "{peers:?}");
+        for changes in [&[][..], &[(1, stats(1))], &[(1, stats(1)), (2, stats(0))]] {
+            let minutes = searches(config.clone(), changes).await;
+            assert_eq!(minutes, [0, 5, 10, 15, 20, 25, 30], "{changes:?}");
         }
     }
 }

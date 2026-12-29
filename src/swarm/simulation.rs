@@ -63,6 +63,8 @@ enum Case {
     PeerLimit,
     /// An address was dialed again, after it failed or its peer left
     Redial,
+    /// A peer with every piece was hung up on, because we have them too
+    HangUp,
 }
 
 #[test]
@@ -91,6 +93,7 @@ fn finish_random_downloads(order: PieceOrder) {
         Case::StoringLimit,
         Case::PeerLimit,
         Case::Redial,
+        Case::HangUp,
     ] {
         let count = cases.iter().filter(|other| **other == case).count();
         println!("{case:?}: {count}");
@@ -101,7 +104,7 @@ fn finish_random_downloads(order: PieceOrder) {
     }
 }
 
-/// One download, from the first peer to the last piece.
+/// One download, from the first peer to some time after the last piece.
 struct Simulation {
     seed: u64,
     order: PieceOrder,
@@ -192,6 +195,10 @@ impl Simulation {
             self.geometry.total_pieces(),
             "seeding without all pieces"
         );
+        // Seeders that come back have to be hung up on too
+        for _ in 0..100 {
+            self.step();
+        }
     }
 
     fn elapsed(&self) -> Duration {
@@ -219,6 +226,7 @@ impl Simulation {
             0 => Some(Event::Tick),
             1 => self.answer_from_disk(),
             2 => self.answer_dial(),
+            3 if !self.rules.hung_up.is_empty() => self.end_session(),
             _ => {
                 let now = self.elapsed();
                 let awake = self.peers.iter_mut().filter(|peer| match peer.activity {
@@ -261,6 +269,15 @@ impl Simulation {
         Some(peer.connect(self.ids.next_id(), &mut self.rng))
     }
 
+    /// Ends one of the sessions that the swarm hung up on.
+    fn end_session(&mut self) -> Option<Event> {
+        let id = *self.rules.hung_up.first()?;
+        for peer in &mut self.peers {
+            peer.session.take_if(|session| session.id == id);
+        }
+        Some(Event::Disconnected(id))
+    }
+
     /// Tells the swarm about `event`, then checks its commands and carries them out.
     fn handle(&mut self, event: Event) {
         self.rules.observe(self.now, &event);
@@ -277,6 +294,7 @@ impl Simulation {
                     self.rules.check_store(piece, &data);
                     self.disk.push((piece, data));
                 }
+                Command::HangUp(id) => self.rules.check_hang_up(id),
             }
         }
         self.rules.check_nothing_is_forgotten();
@@ -647,12 +665,15 @@ struct Rules {
     limits: Limits,
     /// When the latest event happened
     now: Instant,
-    /// The addresses that were found, and how often each was dialed
+    /// The addresses that were found, and how often each was dialed. Without those of
+    /// the peers that were hung up on.
     dials: BTreeMap<SocketAddr, u32>,
     /// The dials that have neither connected nor failed yet
     dialing: BTreeSet<SocketAddr>,
     /// The sessions that have not ended
     suppliers: BTreeMap<SessionId, Supplier>,
+    /// Those of `suppliers` that were hung up on
+    hung_up: BTreeSet<SessionId>,
     /// The pieces on disk
     have: PieceSet,
     /// The pieces that are not on disk, but some block of them was requested
@@ -707,6 +728,7 @@ impl Rules {
             dials: BTreeMap::new(),
             dialing: BTreeSet::new(),
             suppliers: BTreeMap::new(),
+            hung_up: BTreeSet::new(),
             have: geometry.no_pieces(),
             started: BTreeSet::new(),
             storing: BTreeSet::new(),
@@ -743,6 +765,7 @@ impl Rules {
             }
             Event::Disconnected(id) => {
                 self.suppliers.remove(id);
+                self.hung_up.remove(id);
             }
             Event::Received(from, message) => self.observe_message(*from, message),
             Event::PieceStored(piece) => {
@@ -906,6 +929,25 @@ impl Rules {
         }
     }
 
+    fn check_hang_up(&mut self, id: SessionId) {
+        let supplier = &self.suppliers[&id];
+        assert!(
+            self.has_all(&self.have),
+            "hung up on {id:?}: we miss a piece"
+        );
+        assert!(
+            self.has_all(&supplier.has),
+            "hung up on {id:?}: it misses a piece"
+        );
+        self.dials.remove(&supplier.addr);
+        self.hung_up.insert(id);
+        self.cases.push(Case::HangUp);
+    }
+
+    fn has_all(&self, pieces: &PieceSet) -> bool {
+        pieces.len() == self.geometry.total_pieces()
+    }
+
     /// The swarm has done everything it wants to do about an event.
     fn check_nothing_is_forgotten(&self) {
         let undialed = self.dials.iter().find(|(_, dials)| **dials == 0);
@@ -918,6 +960,9 @@ impl Rules {
             panic!("{id:?} has stalled, but still has to send {}", name(*block));
         }
         for (id, supplier) in &self.suppliers {
+            if self.has_all(&self.have) && self.has_all(&supplier.has) {
+                assert!(self.hung_up.contains(id), "{id:?} stays, but has all too");
+            }
             let mut requested = supplier.requested.iter();
             let received = requested.find(|block| self.received.contains_key(block));
             if let Some(block) = received {

@@ -64,6 +64,8 @@ pub enum Command {
         piece: PieceIndex,
         data: PieceData,
     },
+    /// End a session. [`Event::Disconnected`] follows, as after every session.
+    HangUp(SessionId),
 }
 
 /// A message from a peer, checked against the torrent. The session handles the

@@ -98,6 +98,11 @@ impl Addresses {
         }
     }
 
+    /// Nobody is dialed at `addr` any more, unless it is found again.
+    pub fn forget(&mut self, addr: SocketAddr) {
+        self.known.remove(&addr);
+    }
+
     /// Returns the addresses to dial now: those that have been due for the longest, but
     /// only so many that at most `max_dials` are in progress together. This goes over
     /// all addresses, so it is not for every event.

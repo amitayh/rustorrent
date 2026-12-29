@@ -49,8 +49,9 @@ pub struct DhtConfig {
     /// The time from one search to the next, while a peer is connected
     pub interval: Duration,
     /// The first wait while no peer is connected. Each one after it is twice as long,
-    /// up to `interval`. No two searches are closer than this, whatever `interval`
-    /// says. With 0, [`Client::start`](crate::Client::start) returns an error.
+    /// up to `interval`. A peer that connects starts the waits over, but not while we
+    /// seed. No two searches are closer than this, whatever `interval` says. With 0,
+    /// [`Client::start`](crate::Client::start) returns an error.
     pub first_retry: Duration,
 }
 
