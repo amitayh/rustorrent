@@ -185,6 +185,7 @@ impl<T: Transport> EventLoop<T> {
                 Arc::clone(&geometry),
                 config.swarm,
                 have,
+                RateLimit::new(&[config.rates.total.download, config.rates.per_peer.download]),
                 StdRng::from_os_rng(),
                 Instant::now(),
             ),

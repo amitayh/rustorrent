@@ -25,6 +25,7 @@ use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
+use crate::core::RateLimit;
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
 use addresses::Addresses;
 use availability::Availability;
@@ -43,6 +44,12 @@ pub struct Swarm {
     geometry: Arc<Geometry>,
     config: SwarmConfig,
     states: PieceStates,
+    /// The limit on what we ask all peers for together. A download has no other brake:
+    /// whatever we ask for, the peers send as fast as they can.
+    ///
+    /// Each peer has a child of it, which has to agree with `states`: a request takes its
+    /// size from there, and gives it back if we stop waiting for the block.
+    download_limit: RateLimit,
     /// The sum of what all `peers` have
     availability: Availability,
     /// The sessions that have not ended
@@ -83,12 +90,14 @@ impl Swarm {
         geometry: Arc<Geometry>,
         config: SwarmConfig,
         have: PieceSet,
+        download_limit: RateLimit,
         rng: StdRng,
         now: Instant,
     ) -> Self {
         let max_storing = config.max_storing(&geometry);
         Self {
             states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
+            download_limit,
             availability: Availability::new(&geometry),
             peers: BTreeMap::new(),
             addresses: Addresses::new(
@@ -171,7 +180,12 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> Refill {
         self.addresses.connected(now, addr);
-        let peer = Peer::new(addr, self.geometry.no_pieces(), self.config.rate_window);
+        let peer = Peer::new(
+            addr,
+            self.geometry.no_pieces(),
+            self.config.rate_window,
+            self.download_limit.child(),
+        );
         self.peers.insert(id, peer);
         let have = self.states.have();
         if !have.is_empty() {
@@ -181,11 +195,12 @@ impl Swarm {
     }
 
     fn disconnected(&mut self, now: Instant, id: SessionId, commands: &mut Vec<Command>) -> Refill {
+        // First, because it needs the limit of the peer
+        self.release(id);
         let Some(peer) = self.peers.remove(&id) else {
             return Refill::Nobody;
         };
         self.availability.remove(&peer.has);
-        self.states.release(id);
         self.lost(now, peer.addr, commands);
         Refill::Everyone
     }
@@ -226,7 +241,7 @@ impl Swarm {
                 Supply::ChokesUs => Refill::Nobody,
                 Supply::Serves { .. } => {
                     peer.supply = Supply::ChokesUs;
-                    self.states.release(id);
+                    self.release(id);
                     Refill::Everyone
                 }
             },
@@ -289,7 +304,13 @@ impl Swarm {
             // Such as a copy that crossed our cancel. The peer did deliver, but its
             // clock and pace stay as they are: we can't tell this from data that
             // we never asked for.
-            Delivery::Unexpected => return Refill::Nobody,
+            Delivery::Unexpected => {
+                // If anything was taken for it, that was given back
+                let size = self.geometry.wire_range(block).length;
+                let peer = connected_peer(&mut self.peers, from);
+                peer.download_limit.take(now, size);
+                return Refill::Nobody;
+            }
             Delivery::Accepted { others } => (others, None),
             Delivery::Completed { others, data } => {
                 let piece = block.piece();
@@ -306,6 +327,7 @@ impl Swarm {
         for other in &others {
             let (_, in_flight) = self.serving(*other);
             in_flight.cancelled();
+            self.give_back(*other, block);
             commands.push(Command::Send(*other, ToPeer::Cancel(block)));
         }
         commands.extend(store);
@@ -376,7 +398,9 @@ impl Swarm {
         }
 
         self.dial(now, commands);
-        self.release_stalled(now, commands)
+        self.release_stalled(now, commands);
+        // Even if nobody stalled: there may be room again under the limits
+        Refill::Everyone
     }
 
     /// One choking round: chooses anew whom to serve.
@@ -408,8 +432,8 @@ impl Swarm {
 
     /// Takes back all requests of the peers that make us wait too long, so that
     /// others can have them.
-    fn release_stalled(&mut self, now: Instant, commands: &mut Vec<Command>) -> Refill {
-        let mut refill = Refill::Nobody;
+    fn release_stalled(&mut self, now: Instant, commands: &mut Vec<Command>) {
+        let mut stalled = Vec::new();
         for (id, peer) in &mut self.peers {
             let (pace, in_flight) = match &mut peer.supply {
                 Supply::ChokesUs => continue,
@@ -422,14 +446,32 @@ impl Swarm {
             warn!("{id:?} has stalled, taking back its requests");
             *pace = Pace::Probe { stalled: now };
             *in_flight = InFlight::Nothing;
-            let released = self.states.release(*id).into_iter();
-            commands.extend(released.map(|block| Command::Send(*id, ToPeer::Cancel(block))));
-            refill = Refill::Everyone;
+            stalled.push(*id);
         }
-        refill
+        for id in stalled {
+            let released = self.release(id).into_iter();
+            commands.extend(released.map(|block| Command::Send(id, ToPeer::Cancel(block))));
+        }
     }
 
-    /// Asks the peers in `refill` for as many blocks as they have free slots.
+    /// `from` will not deliver what it was asked for. Returns those blocks.
+    fn release(&mut self, from: SessionId) -> Vec<BlockId> {
+        let released = self.states.release(from);
+        for block in &released {
+            self.give_back(from, *block);
+        }
+        released
+    }
+
+    /// We no longer wait for `block` from `id`.
+    fn give_back(&mut self, id: SessionId, block: BlockId) {
+        let size = self.geometry.wire_range(block).length;
+        let peer = connected_peer(&mut self.peers, id);
+        peer.download_limit.give_back(size);
+    }
+
+    /// Asks the peers in `refill` for as many blocks as they have free slots, and as the
+    /// limits allow.
     fn refill(&mut self, now: Instant, refill: Refill, commands: &mut Vec<Command>) {
         let mut ids = match refill {
             Refill::Nobody => return,
@@ -452,8 +494,8 @@ impl Swarm {
         }
     }
 
-    /// Asks one peer for as many `wanted` blocks as it has free slots. Returns
-    /// how many that were.
+    /// Asks one peer for as many `wanted` blocks as it has free slots, and as the limits
+    /// allow. Returns how many that were.
     fn request(
         &mut self,
         now: Instant,
@@ -474,26 +516,25 @@ impl Swarm {
         if free_slots == 0 {
             return 0;
         }
-        let commands_before = commands.len();
-        match wanted {
+        let blocks: &mut dyn Iterator<Item = BlockId> = match wanted {
             Wanted::Unrequested => {
-                commands.extend(
-                    iter::from_fn(|| self.states.request_new(id, &peer.has, &self.availability))
-                        .take(free_slots)
-                        .map(|block| Command::Send(id, ToPeer::Request(block))),
-                );
+                &mut iter::from_fn(|| self.states.request_new(id, &peer.has, &self.availability))
             }
             Wanted::Copies => {
                 let max_requesters = self.config.end_game_requesters;
-                commands.extend(
-                    self.states
-                        .request_copies(id, &peer.has, max_requesters, free_slots)
-                        .into_iter()
-                        .map(|block| Command::Send(id, ToPeer::Request(block))),
-                );
+                &mut self.states.request_copies(id, &peer.has, max_requesters)
             }
+        };
+        let mut requested = 0;
+        while requested < free_slots
+            && peer.download_limit.has_room(now)
+            && let Some(block) = blocks.next()
+        {
+            let size = self.geometry.wire_range(block).length;
+            peer.download_limit.take(now, size);
+            commands.push(Command::Send(id, ToPeer::Request(block)));
+            requested += 1;
         }
-        let requested = commands.len() - commands_before;
         in_flight.requested(requested, now);
         requested
     }

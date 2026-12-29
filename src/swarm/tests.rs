@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use super::config::SwarmConfig;
 use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::piece_states::tests::{At, data};
 use super::stats::{Phase, Stats, Traffic};
-use crate::core::TransferRate;
+use crate::core::{RateLimit, TransferRate};
 use crate::geometry::tests::{geometry, pieces_at};
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
 use crate::piece_data::PieceData;
@@ -32,13 +33,20 @@ struct Client {
 
 impl Client {
     /// For a torrent of `pieces` pieces with `blocks` blocks each
-    fn new((pieces, blocks): (usize, usize), have: &[usize], config: SwarmConfig) -> Self {
-        let piece_length = blocks * BLOCK_SIZE as usize;
-        let geometry = geometry(piece_length, pieces, &[pieces * piece_length]);
-        Self::with_geometry(geometry, have, config)
+    fn new(torrent: (usize, usize), have: &[usize], config: SwarmConfig) -> Self {
+        Self::with_geometry(full_blocks(torrent), have, config)
     }
 
     fn with_geometry(geometry: Geometry, have: &[usize], config: SwarmConfig) -> Self {
+        Self::with_limits(geometry, have, config, [None, None])
+    }
+
+    fn with_limits(
+        geometry: Geometry,
+        have: &[usize],
+        config: SwarmConfig,
+        rates: [Option<TransferRate>; 2],
+    ) -> Self {
         let geometry = Arc::new(geometry);
         let now = Instant::now();
         Self {
@@ -46,6 +54,7 @@ impl Client {
                 Arc::clone(&geometry),
                 config,
                 pieces_at(&geometry, have),
+                RateLimit::new(&rates),
                 StdRng::seed_from_u64(0),
                 now,
             ),
@@ -67,6 +76,12 @@ impl Client {
             ..SwarmConfig::default()
         };
         Self::new(torrent, &[], config)
+    }
+
+    /// Has no pieces yet, and downloads no faster than `rates`: the one for all peers
+    /// together, and the one for each peer
+    fn with_rates(rates: [Option<TransferRate>; 2], torrent: (usize, usize)) -> Self {
+        Self::with_limits(full_blocks(torrent), &[], SwarmConfig::default(), rates)
     }
 
     /// Has no pieces yet, and dials nobody while there are `max_peers` peers
@@ -182,6 +197,11 @@ impl Client {
         Command::Send(to, ToPeer::Request(self.block(at)))
     }
 
+    /// Requests for these `blocks` of the first piece
+    fn requests(&self, to: SessionId, blocks: Range<usize>) -> Vec<Command> {
+        blocks.map(|index| self.request(to, (0, index))).collect()
+    }
+
     fn cancel(&self, to: SessionId, at: At) -> Command {
         Command::Send(to, ToPeer::Cancel(self.block(at)))
     }
@@ -201,6 +221,12 @@ impl Client {
             data: PieceData::from(blocks),
         }
     }
+}
+
+/// `pieces` pieces with `blocks` blocks each
+fn full_blocks((pieces, blocks): (usize, usize)) -> Geometry {
+    let piece_length = blocks * BLOCK_SIZE as usize;
+    geometry(piece_length, pieces, &[pieces * piece_length])
 }
 
 /// Other addresses than [`ADDR`], the lowest first
@@ -1115,6 +1141,144 @@ fn recovered_peer_is_asked_again_in_end_game() {
     );
     client.stored(0);
     assert_eq!(client.swarm.stats().phase(), Phase::Seeding);
+}
+
+// Limits
+
+/// For all peers together
+fn total(rate: TransferRate) -> [Option<TransferRate>; 2] {
+    [Some(rate), None]
+}
+
+fn per_peer(rate: TransferRate) -> [Option<TransferRate>; 2] {
+    [None, Some(rate)]
+}
+
+fn blocks_per_second(blocks: u32) -> TransferRate {
+    TransferRate::from_bytes_per_second(u64::from(blocks * BLOCK_SIZE))
+}
+
+/// The rate at which a block takes this many seconds
+fn block_every(seconds: u64) -> TransferRate {
+    TransferRate::new(u64::from(BLOCK_SIZE), Duration::from_secs(seconds))
+}
+
+#[test]
+fn total_limit_lets_one_second_go_at_once() {
+    let mut client = Client::with_rates(total(blocks_per_second(4)), (1, 20));
+    let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+    // Not more than that, however long there was nobody to ask
+    assert_eq!(client.wait(100), []);
+    assert_eq!(client.unchoke(a), client.requests(a, 0..4));
+    assert_eq!(client.unchoke(b), []);
+    assert_eq!(client.deliver(a, (0, 0)), []);
+    assert_eq!(client.wait(1), client.requests(a, 4..8));
+
+    // A delivery doesn't have to wait for the tick
+    client.now += Duration::from_millis(500);
+    assert_eq!(client.deliver(a, (0, 1)), client.requests(a, 8..10));
+    assert_eq!(client.deliver(a, (0, 2)), []);
+}
+
+#[test]
+fn peer_at_its_own_limit_leaves_blocks_to_the_others() {
+    let mut client = Client::with_rates(per_peer(blocks_per_second(2)), (1, 20));
+    let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+    assert_eq!(client.unchoke(a), client.requests(a, 0..2));
+    assert_eq!(client.unchoke(b), client.requests(b, 2..4));
+    let mut next = client.requests(a, 4..6);
+    next.extend(client.requests(b, 6..8));
+    assert_eq!(client.wait(1), next);
+}
+
+#[test]
+fn both_limits_hold_together() {
+    let rates = [Some(blocks_per_second(4)), Some(blocks_per_second(2))];
+    let mut client = Client::with_rates(rates, (1, 20));
+    let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
+    assert_eq!(client.unchoke(a), client.requests(a, 0..2));
+    assert_eq!(client.unchoke(b), client.requests(b, 2..4));
+    assert_eq!(client.unchoke(c), []);
+}
+
+#[test]
+fn block_that_takes_longer_than_a_second_is_requested_too() {
+    for rates in [total(block_every(4)), per_peer(block_every(4))] {
+        let mut client = Client::with_rates(rates, (1, 20));
+        let a = client.connect(&[0]);
+        assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+        for index in 0..10 {
+            assert_eq!(client.deliver(a, (0, index)), []);
+            assert_eq!(client.wait(3), []);
+            assert_eq!(client.wait(1), client.requests(a, index + 1..index + 2));
+        }
+    }
+}
+
+#[test]
+fn others_get_what_a_peer_that_stops_serving_us_was_asked_for_despite_the_limit() {
+    let endings: [fn(&mut Client, SessionId) -> Vec<Command>; 3] =
+        [Client::choke, Client::disconnect, |client, id| {
+            let mut stall = client.wait(30);
+            assert_eq!(stall.remove(0), client.cancel(id, (0, 0)));
+            stall
+        }];
+    for ending in endings {
+        // Nobody has piece 1, so there is no end game
+        let mut client = Client::with_rates(total(block_every(60)), (2, 3));
+        let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+        assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+        assert_eq!(client.unchoke(b), []);
+        assert_eq!(ending(&mut client, a), client.requests(b, 0..1));
+        assert_eq!(client.wait(29), []);
+    }
+}
+
+#[test]
+fn peer_that_did_not_deliver_can_be_asked_again_despite_its_limit() {
+    let mut client = Client::with_rates(per_peer(block_every(60)), (1, 3));
+    let a = client.connect(&[0]);
+    assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    client.choke(a);
+    assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    assert_eq!(
+        client.wait(30),
+        [client.cancel(a, (0, 0)), client.request(a, (0, 0))]
+    );
+}
+
+#[test]
+fn copies_use_up_the_limits_until_they_are_cancelled() {
+    // `a` has room for so many blocks, and `b` is asked for the rest
+    for (rates, room) in [
+        (total(blocks_per_second(4)), 3),
+        (per_peer(blocks_per_second(2)), 2),
+    ] {
+        let mut client = Client::with_rates(rates, (1, 3));
+        let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+        assert_eq!(client.unchoke(a), client.requests(a, 0..room));
+        // There is no room for a second copy
+        let mut rest = client.requests(b, room..3);
+        rest.push(client.request(b, (0, 0)));
+        assert_eq!(client.unchoke(b), rest);
+        assert_eq!(
+            client.deliver(a, (0, 0)),
+            [client.cancel(b, (0, 0)), client.request(b, (0, 1))]
+        );
+    }
+}
+
+#[test]
+fn block_that_we_do_not_wait_for_uses_up_the_limits() {
+    for rates in [total(blocks_per_second(2)), per_peer(blocks_per_second(2))] {
+        let mut client = Client::with_rates(rates, (1, 20));
+        let a = client.connect(&[0]);
+        assert_eq!(client.unchoke(a), client.requests(a, 0..2));
+        client.choke(a);
+        // It was already on the way
+        assert_eq!(client.deliver(a, (0, 0)), []);
+        assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    }
 }
 
 // Choking

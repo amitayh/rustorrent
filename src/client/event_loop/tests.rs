@@ -412,6 +412,17 @@ async fn time_with_two_others(limited: Config, folders: [TempDir; 2]) -> Duratio
 }
 
 #[tokio::test(start_paused = true)]
+async fn two_seeders_together_keep_to_the_total_download_limit() {
+    let folder = folder();
+    let mut config = config(&folder);
+    // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
+    // most. The other 84,213 take 1.2 seconds.
+    config.rates.total.download = Some(TransferRate::from_bytes_per_second(70_000));
+    let time = time_with_two_others(config, [folder_with_alice(), folder_with_alice()]).await;
+    assert!(time >= SECOND, "{time:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_leechers_together_keep_to_the_total_upload_limit() {
     let seeder_folder = folder_with_alice();
     let mut config = config(&seeder_folder);

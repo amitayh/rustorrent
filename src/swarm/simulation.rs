@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Display;
+use std::iter;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -25,6 +26,7 @@ use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::order::PieceOrder;
 use super::peer::Interest;
 use super::stats::Phase;
+use crate::core::{RateLimit, TransferRate};
 use crate::geometry::tests::geometry;
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
 use crate::piece_data::PieceData;
@@ -46,6 +48,13 @@ const FIRST_REDIAL: Duration = Duration::from_secs(1);
 /// than a quarter of this.
 const TIME_LIMIT: Duration = STALL_TIMEOUT.saturating_mul(800);
 
+/// The same for a download with a limit on the rate
+const SLOW_TIME_LIMIT: Duration = STALL_TIMEOUT.saturating_mul(4000);
+
+/// By how many bytes the swarm and [`Rules`] may disagree on what a limit allows, because
+/// they don't round the same
+const ROUNDING: f64 = 1.0;
+
 /// What is hard to get right, and has to happen often for this to prove anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Case {
@@ -65,6 +74,8 @@ enum Case {
     Redial,
     /// A peer with every piece was hung up on, because we have them too
     HangUp,
+    /// A peer could have been asked for a block, if there were no limit on the rate
+    RateLimit,
 }
 
 #[test]
@@ -94,6 +105,7 @@ fn finish_random_downloads(order: PieceOrder) {
         Case::PeerLimit,
         Case::Redial,
         Case::HangUp,
+        Case::RateLimit,
     ] {
         let count = cases.iter().filter(|other| **other == case).count();
         println!("{case:?}: {count}");
@@ -141,6 +153,8 @@ impl Simulation {
             requests_per_peer: rng.random_range(1..=6),
             end_game_requesters: rng.random_range(1..=3),
             storing: rng.random_range(1..=3),
+            total_rate: random_rate(&mut rng),
+            rate_per_peer: random_rate(&mut rng),
         };
         let first_piece = geometry.piece(0).unwrap();
         let config = SwarmConfig {
@@ -163,6 +177,7 @@ impl Simulation {
                 Arc::clone(&geometry),
                 config,
                 geometry.no_pieces(),
+                RateLimit::new(&[limits.total_rate, limits.rate_per_peer]),
                 StdRng::seed_from_u64(seed),
                 now,
             ),
@@ -186,8 +201,13 @@ impl Simulation {
                 self.step();
             }
         }
+        let limits = self.rules.limits;
+        let time_limit = match limits.total_rate.or(limits.rate_per_peer) {
+            None => TIME_LIMIT,
+            Some(_) => SLOW_TIME_LIMIT,
+        };
         while self.swarm.stats().phase() == Phase::Leeching {
-            assert!(self.elapsed() < TIME_LIMIT, "the download never finishes");
+            assert!(self.elapsed() < time_limit, "the download never finishes");
             self.step();
         }
         assert_eq!(
@@ -327,6 +347,17 @@ fn random_geometry(rng: &mut StdRng) -> Geometry {
     let last_piece = rng.random_range(1..=piece_length);
     let total_size = (pieces - 1) * piece_length + last_piece;
     geometry(piece_length, pieces, &[total_size])
+}
+
+/// Often no limit, and otherwise something between a block in 8 seconds, which is longer
+/// than a stall, and 4 blocks per second.
+fn random_rate(rng: &mut StdRng) -> Option<TransferRate> {
+    if rng.random() {
+        return None;
+    }
+    let blocks_per_second = 2f64.powf(rng.random_range(-3.0..2.0));
+    let bytes_per_second = blocks_per_second * f64::from(BLOCK_SIZE);
+    Some(TransferRate::from_bytes_per_second(bytes_per_second as u64))
 }
 
 /// Every block has other data, so that none can be taken for another.
@@ -685,6 +716,11 @@ struct Rules {
     /// The requests of the peers that have stalled as of this event, and that have not
     /// been cancelled yet
     overdue: BTreeSet<(SessionId, BlockId)>,
+    /// For all peers together
+    budget: Budget,
+    /// The peers that a limit left idle. Once there is room again, they may have to wait
+    /// for the next tick.
+    held_back: BTreeSet<SessionId>,
     /// What came up so far
     cases: Vec<Case>,
 }
@@ -696,6 +732,8 @@ struct Limits {
     requests_per_peer: usize,
     end_game_requesters: usize,
     storing: usize,
+    total_rate: Option<TransferRate>,
+    rate_per_peer: Option<TransferRate>,
 }
 
 /// One session, as the swarm has to see it.
@@ -707,6 +745,15 @@ struct Supplier {
     /// While anything is requested: its last delivery, or our first request if that
     /// was later
     waiting_since: Instant,
+    budget: Budget,
+}
+
+/// How many bytes we may ask for. It grows at some rate, up to a second's worth. The last
+/// block can be too much for it, and then it is less than nothing.
+struct Budget {
+    /// Bytes per second
+    rate: f64,
+    bytes: f64,
 }
 
 /// How many requests a peer may have at once.
@@ -734,6 +781,8 @@ impl Rules {
             storing: BTreeSet::new(),
             received: BTreeMap::new(),
             overdue: BTreeSet::new(),
+            budget: Budget::new(limits.total_rate),
+            held_back: BTreeSet::new(),
             cases: Vec::new(),
             geometry,
         }
@@ -741,7 +790,12 @@ impl Rules {
 
     /// The swarm is about to be told of `event`.
     fn observe(&mut self, now: Instant, event: &Event) {
+        let elapsed = now - self.now;
         self.now = now;
+        self.budget.grow(elapsed);
+        for supplier in self.suppliers.values_mut() {
+            supplier.budget.grow(elapsed);
+        }
         match event {
             Event::PeerFound(addr) => {
                 self.dials.insert(*addr, 0);
@@ -760,11 +814,16 @@ impl Rules {
                     pipeline: Pipeline::Closed,
                     requested: BTreeSet::new(),
                     waiting_since: now,
+                    budget: Budget::new(self.limits.rate_per_peer),
                 };
                 self.suppliers.insert(*id, supplier);
             }
             Event::Disconnected(id) => {
-                self.suppliers.remove(id);
+                let supplier = self.suppliers.remove(id).unwrap();
+                for block in supplier.requested {
+                    self.budget
+                        .give_back(self.geometry.wire_range(block).length);
+                }
                 self.hung_up.remove(id);
             }
             Event::Received(from, message) => self.observe_message(*from, message),
@@ -776,7 +835,10 @@ impl Rules {
                 self.end_storing(*piece);
                 self.cases.push(Case::CorruptPiece);
             }
-            Event::Tick => self.find_stalled(),
+            Event::Tick => {
+                self.held_back.clear();
+                self.find_stalled();
+            }
             Event::Uploaded { to: _, bytes: _ } | Event::Stopping => {}
         }
     }
@@ -800,7 +862,11 @@ impl Rules {
         match message {
             FromPeer::Choke => {
                 supplier.pipeline = Pipeline::Closed;
-                supplier.requested.clear();
+                for block in mem::take(&mut supplier.requested) {
+                    let bytes = self.geometry.wire_range(block).length;
+                    self.budget.give_back(bytes);
+                    supplier.budget.give_back(bytes);
+                }
             }
             FromPeer::Unchoke => match supplier.pipeline {
                 Pipeline::Closed => supplier.pipeline = Pipeline::Full,
@@ -816,6 +882,9 @@ impl Rules {
                     supplier.waiting_since = self.now;
                     self.received.insert(*block, data.clone());
                 } else {
+                    let bytes = self.geometry.wire_range(*block).length;
+                    self.budget.take(bytes);
+                    supplier.budget.take(bytes);
                     self.cases.push(Case::LateBlock);
                 }
             }
@@ -899,12 +968,26 @@ impl Rules {
         let max_requests = supplier.pipeline.max_requests(self.limits);
         let requests = supplier.requested.len();
         assert!(requests <= max_requests, "{request}: {requests} at once");
+
+        for (budget, whose) in [
+            (&mut self.budget, "of all peers"),
+            (&mut supplier.budget, "of this one"),
+        ] {
+            assert!(
+                budget.bytes > -ROUNDING,
+                "{request}: above the limit {whose}"
+            );
+            budget.take(self.geometry.wire_range(block).length);
+        }
     }
 
     fn check_cancel(&mut self, to: SessionId, block: BlockId) {
         let supplier = self.suppliers.get_mut(&to).unwrap();
         let cancel = format!("cancelled {} at {to:?}", name(block));
         assert!(supplier.requested.remove(&block), "{cancel}: not asked");
+        let bytes = self.geometry.wire_range(block).length;
+        self.budget.give_back(bytes);
+        supplier.budget.give_back(bytes);
         if self.received.contains_key(&block) {
             self.cases.push(Case::CancelledCopy);
         } else {
@@ -949,7 +1032,7 @@ impl Rules {
     }
 
     /// The swarm has done everything it wants to do about an event.
-    fn check_nothing_is_forgotten(&self) {
+    fn check_nothing_is_forgotten(&mut self) {
         let undialed = self.dials.iter().find(|(_, dials)| **dials == 0);
         if let Some((addr, _)) = undialed
             && self.free_places() > 0
@@ -959,6 +1042,7 @@ impl Rules {
         if let Some((id, block)) = self.overdue.first() {
             panic!("{id:?} has stalled, but still has to send {}", name(*block));
         }
+        let mut held_back = BTreeSet::new();
         for (id, supplier) in &self.suppliers {
             if self.has_all(&self.have) && self.has_all(&supplier.has) {
                 assert!(self.hung_up.contains(id), "{id:?} stays, but has all too");
@@ -976,13 +1060,22 @@ impl Rules {
             if supplier.requested.len() >= self.limits.requests_per_peer {
                 continue;
             }
-            if let Some(block) = self.new_block_for(supplier) {
-                panic!("{id:?} is idle, but could send {}", name(block));
-            }
-            if let Some(block) = self.copy_for(supplier) {
-                panic!("{id:?} is idle, but could copy {}", name(block));
-            }
+            let new = self.new_block_for(supplier).map(|block| ("send", block));
+            let copy = || self.copy_for(supplier).map(|block| ("copy", block));
+            let Some((what, block)) = new.or_else(copy) else {
+                continue;
+            };
+            let has_room = self.budget.bytes.min(supplier.budget.bytes) > ROUNDING;
+            assert!(
+                !has_room || self.held_back.contains(id),
+                "{id:?} is idle, but could {what} {}",
+                name(block)
+            );
+            held_back.insert(*id);
         }
+        let newly = held_back.difference(&self.held_back).count();
+        self.cases.extend(iter::repeat_n(Case::RateLimit, newly));
+        self.held_back = held_back;
     }
 
     /// A block that nobody was asked for and `supplier` can be.
@@ -1033,6 +1126,7 @@ impl Rules {
             self.have.len(),
             self.geometry.total_pieces(),
         );
+        eprintln!("room for {:.0} bytes", self.budget.bytes);
         eprintln!("being dialed: {}", list(self.dialing.iter()));
         eprintln!("being stored: {}", list(self.storing.iter()));
         let unrequested = self.unrequested(self.geometry.pieces());
@@ -1043,6 +1137,7 @@ impl Rules {
         eprintln!("not requested: {}", list(unrequested.map(name)));
         for (id, supplier) in &self.suppliers {
             eprint!("{id:?}: pipeline {:?}, ", supplier.pipeline);
+            eprint!("room for {:.0} bytes, ", supplier.budget.bytes);
             if supplier.requested.is_empty() {
                 eprintln!("asked for nothing");
             } else {
@@ -1051,6 +1146,26 @@ impl Rules {
                 eprintln!("waiting {waiting:?} for {requested}");
             }
         }
+    }
+}
+
+impl Budget {
+    fn new(rate: Option<TransferRate>) -> Self {
+        // Without a limit, more than any download takes
+        let rate = rate.map_or(1e12, |rate| rate.bytes_per_second());
+        Self { rate, bytes: rate }
+    }
+
+    fn grow(&mut self, time: Duration) {
+        self.bytes = (self.bytes + self.rate * time.as_secs_f64()).min(self.rate);
+    }
+
+    fn take(&mut self, bytes: usize) {
+        self.bytes -= bytes as f64;
+    }
+
+    fn give_back(&mut self, bytes: usize) {
+        self.bytes = (self.bytes + bytes as f64).min(self.rate);
     }
 }
 

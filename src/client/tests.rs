@@ -207,13 +207,19 @@ async fn retrying_without_a_pause_is_refused() {
 #[tokio::test]
 async fn a_rate_limit_below_1_byte_per_second_is_refused() {
     let folder = TempDir::new("client");
+    let mut total_download = config(&folder, TICK);
+    total_download.rates.total.download = Some(TransferRate::EMPTY);
     let mut total_upload = config(&folder, TICK);
     total_upload.rates.total.upload = Some(TransferRate::EMPTY);
+    let mut peer_download = config(&folder, TICK);
+    peer_download.rates.per_peer.download = Some(TransferRate::EMPTY);
     let mut peer_upload = config(&folder, TICK);
     peer_upload.rates.per_peer.upload = Some(TransferRate::EMPTY);
 
     for (config, limit) in [
+        (total_download, "total download"),
         (total_upload, "total upload"),
+        (peer_download, "download per peer"),
         (peer_upload, "upload per peer"),
     ] {
         let error = refusal(test_metainfo(), config).await;
@@ -257,18 +263,20 @@ async fn downloads_from_a_peer_that_the_tracker_knows() {
     assert!(std::fs::read(folder.path().join(ALICE)).unwrap() == alice());
 }
 
-/// How long a download from a seeder with these limits takes
-async fn download_time(seeder_rates: RateConfig) -> Duration {
+/// How long a download from a seeder takes, if both have these limits
+async fn download_time(seeder_rates: RateConfig, leecher_rates: RateConfig) -> Duration {
     let tracker = Tracker::start(LOOPBACK).await;
     let (seeder_folder, folder) = (TempDir::with_alice("client"), TempDir::new("client"));
-    let seeder_config = Config {
-        rates: seeder_rates,
-        ..config(&seeder_folder, TICK)
+    let config = |folder, rates| Config {
+        rates,
+        ..config(folder, TICK)
     };
+    let seeder_config = config(&seeder_folder, seeder_rates);
     let seeder = tracker.seeder(test_metainfo(), seeder_config).await;
 
     let started = Instant::now();
-    let leecher = start(tracker.track(test_metainfo()), config(&folder, TICK)).await;
+    let leecher_config = config(&folder, leecher_rates);
+    let leecher = start(tracker.track(test_metainfo()), leecher_config).await;
     let leecher = leecher.unwrap();
     completes(&leecher).await;
     let elapsed = started.elapsed();
@@ -278,24 +286,45 @@ async fn download_time(seeder_rates: RateConfig) -> Duration {
     elapsed
 }
 
+/// Asserts that a download takes a second or longer with these limits for all peers
+/// together, and also with the same ones for each peer.
+async fn assert_takes_a_second(seeder: Rates, leecher: Rates) {
+    let total = |rates: &Rates| RateConfig {
+        total: rates.clone(),
+        ..RateConfig::default()
+    };
+    let per_peer = |rates: &Rates| RateConfig {
+        per_peer: rates.clone(),
+        ..RateConfig::default()
+    };
+    let (total, per_peer) = tokio::join!(
+        download_time(total(&seeder), total(&leecher)),
+        download_time(per_peer(&seeder), per_peer(&leecher)),
+    );
+    assert!(total >= Duration::from_secs(1), "total: {total:?}");
+    assert!(per_peer >= Duration::from_secs(1), "per peer: {per_peer:?}");
+}
+
 #[tokio::test]
 async fn a_seeder_keeps_to_its_upload_limits() {
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
     let limited = Rates {
         upload: Some(TransferRate::from_bytes_per_second(70_000)),
+        ..Rates::default()
     };
-    let total = RateConfig {
-        total: limited.clone(),
-        ..RateConfig::default()
+    assert_takes_a_second(limited, Rates::default()).await;
+}
+
+#[tokio::test]
+async fn a_leecher_keeps_to_its_download_limits() {
+    // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
+    // most. The other 84,213 take 1.2 seconds.
+    let limited = Rates {
+        download: Some(TransferRate::from_bytes_per_second(70_000)),
+        ..Rates::default()
     };
-    let per_peer = RateConfig {
-        per_peer: limited,
-        ..RateConfig::default()
-    };
-    let (total, per_peer) = tokio::join!(download_time(total), download_time(per_peer));
-    assert!(total >= Duration::from_secs(1), "total: {total:?}");
-    assert!(per_peer >= Duration::from_secs(1), "per peer: {per_peer:?}");
+    assert_takes_a_second(Rates::default(), limited).await;
 }
 
 #[tokio::test]

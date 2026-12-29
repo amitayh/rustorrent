@@ -121,16 +121,17 @@ impl PieceStates {
         Some(block)
     }
 
-    /// Asks `from` for up to `slots` blocks that others were already asked for,
-    /// so that a slow peer can't hold up the end of the download. The blocks with
-    /// the fewest requesters go first, and none gets more than `max_requesters`.
+    /// Asks `from` for blocks that others were already asked for, so that a slow
+    /// peer can't hold up the end of the download. The blocks with the fewest
+    /// requesters go first, and none gets more than `max_requesters`.
+    ///
+    /// A block is only requested once the iterator returns it.
     pub fn request_copies(
         &mut self,
         from: SessionId,
         offered: &PieceSet,
         max_requesters: NonZeroUsize,
-        slots: usize,
-    ) -> Vec<BlockId> {
+    ) -> impl Iterator<Item = BlockId> {
         let mut candidates = Vec::new();
         for (piece, active) in &mut self.active {
             let Some(partial) = active.downloading_mut() else {
@@ -152,14 +153,10 @@ impl PieceStates {
             }
         }
         candidates.sort_unstable_by_key(|(total, block, _)| (*total, *block));
-        candidates
-            .into_iter()
-            .take(slots)
-            .map(|(_, block, requesters)| {
-                requesters.others.push(from);
-                block
-            })
-            .collect()
+        candidates.into_iter().map(move |(_, block, requesters)| {
+            requesters.others.push(from);
+            block
+        })
     }
 
     /// `data` arrived from `from`, and has the size of `block`. After
@@ -454,10 +451,8 @@ pub mod tests {
         ) -> Vec<At> {
             let offered = pieces_at(&self.geometry, offered);
             let max_requesters = NonZeroUsize::new(max_requesters).unwrap();
-            let copies = self
-                .states
-                .request_copies(from, &offered, max_requesters, slots);
-            copies.into_iter().map(at).collect()
+            let copies = self.states.request_copies(from, &offered, max_requesters);
+            copies.take(slots).map(at).collect()
         }
 
         fn deliver(&mut self, from: SessionId, block: At) -> Delivery {

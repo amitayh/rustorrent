@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::core::RateLimit;
 use crate::geometry::PieceSet;
 use crate::swarm::event::ToPeer;
 use crate::swarm::stats::RateMeter;
@@ -18,6 +19,8 @@ pub struct Peer {
     pub supply: Supply,
     /// Of the blocks it sent us, if we had asked for them
     pub download: RateMeter,
+    /// The limit on what we ask it for
+    pub download_limit: RateLimit,
     /// What it last told us
     pub their_interest: Interest,
     /// What we last told it
@@ -77,13 +80,19 @@ pub enum InFlight {
 
 impl Peer {
     /// A peer that just connected. `has` is empty: it tells us later.
-    pub fn new(addr: SocketAddr, has: PieceSet, rate_window: Duration) -> Self {
+    pub fn new(
+        addr: SocketAddr,
+        has: PieceSet,
+        rate_window: Duration,
+        download_limit: RateLimit,
+    ) -> Self {
         Self {
             addr,
             has,
             our_interest: Interest::NotInterested,
             supply: Supply::ChokesUs,
             download: RateMeter::new(rate_window),
+            download_limit,
             their_interest: Interest::NotInterested,
             service: Service::WeChoke,
             upload: RateMeter::new(rate_window),

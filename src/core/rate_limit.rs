@@ -14,6 +14,9 @@ const BURST: Duration = Duration::from_secs(1);
 /// There can be limits at several levels, such as one for all peers together and one for
 /// each peer. Bytes go only when every level has room, and count for all of them.
 ///
+/// Don't [`take`](Self::take) while somebody waits for any of the same levels: they may
+/// not notice.
+///
 /// A clone is the same limit, and shares what is left.
 #[derive(Clone)]
 pub struct RateLimit {
@@ -48,9 +51,24 @@ impl RateLimit {
         }
     }
 
-    fn take(&self, now: Instant, bytes: usize) {
+    /// Is anything left? Then a block may go, even if it is larger than that. The next one
+    /// has to wait for longer in return.
+    pub fn has_room(&self, now: Instant) -> bool {
+        self.levels
+            .iter()
+            .all(|level| level.time_until_room(now).is_none())
+    }
+
+    pub fn take(&self, now: Instant, bytes: usize) {
         for level in &self.levels {
             level.take(now, bytes);
+        }
+    }
+
+    /// Undoes a [`Self::take`] of as many bytes.
+    pub fn give_back(&self, bytes: usize) {
+        for level in &self.levels {
+            level.give_back(bytes);
         }
     }
 
@@ -103,6 +121,12 @@ impl Level {
         *full_at = Some(full_at.map_or(now, |full_at| full_at.max(now)) + time);
     }
 
+    fn give_back(&self, bytes: usize) {
+        let time = self.time(bytes);
+        let mut full_at = self.full_at.lock().expect("no holder panics");
+        *full_at = full_at.map(|full_at| full_at - time);
+    }
+
     /// The time that `bytes` need at `rate`
     fn time(&self, bytes: usize) -> Duration {
         Duration::from_secs_f64(bytes as f64 / self.rate.bytes_per_second())
@@ -116,13 +140,29 @@ mod tests {
 
     use super::*;
 
+    const MILLISECOND: Duration = Duration::from_millis(1);
     const HOUR: Duration = Duration::from_hours(1);
 
     fn rate(bytes_per_second: u64) -> Option<TransferRate> {
         Some(TransferRate::from_bytes_per_second(bytes_per_second))
     }
 
-    /// When each of `blocks` goes, in seconds from now
+    /// When each of `blocks` goes if we ask every millisecond, in seconds from now
+    fn ask(limit: &RateLimit, bytes: usize, blocks: usize) -> Vec<f64> {
+        let started = Instant::now();
+        let mut now = started;
+        let mut times = Vec::new();
+        for _ in 0..blocks {
+            while !limit.has_room(now) {
+                now += MILLISECOND;
+            }
+            limit.take(now, bytes);
+            times.push((now - started).as_secs_f64());
+        }
+        times
+    }
+
+    /// When each of `blocks` goes if we wait for it, in seconds from now
     async fn wait(limit: &RateLimit, bytes: usize, blocks: usize) -> Vec<f64> {
         let started = Instant::now();
         let mut times = Vec::new();
@@ -133,9 +173,13 @@ mod tests {
         times
     }
 
-    /// Blocks of so many `bytes` go at the `expected` times, in seconds from now
+    /// Blocks of so many `bytes` go at the `expected` times, in seconds from now, both if
+    /// we ask and if we wait. `limit` makes a new limit for each.
     async fn assert_times(limit: impl Fn() -> RateLimit, bytes: usize, expected: &[f64]) {
-        assert_on_time(&wait(&limit(), bytes, expected.len()).await, expected);
+        let asked = ask(&limit(), bytes, expected.len());
+        assert_on_time(&asked, expected);
+        let waited = wait(&limit(), bytes, expected.len()).await;
+        assert_eq!(waited, asked);
     }
 
     /// The paused clock goes in steps of a millisecond, so that much later is fine
@@ -188,6 +232,30 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn what_is_given_back_can_go_again_at_once() {
+        let limit = || {
+            let limit = RateLimit::new(&[rate(100), rate(100)]).child();
+            limit.take(Instant::now(), 1000);
+            limit.give_back(950);
+            limit
+        };
+        assert_times(limit, 100, &[0.0, 0.5, 1.5, 2.5]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_given_back_late_makes_room_for_one_second_at_most() {
+        let before = Instant::now();
+        sleep(HOUR).await;
+        let limit = || {
+            let limit = RateLimit::new(&[rate(1000)]);
+            limit.take(before, 5000);
+            limit.give_back(5000);
+            limit
+        };
+        assert_times(limit, 500, &[0.0, 0.0, 0.0, 0.5, 1.0]).await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_slowest_level_decides() {
         let (slow, fast) = (rate(100), rate(1000));
         for rates in [
@@ -203,10 +271,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn children_share_only_the_wider_level() {
+        let now = Instant::now();
+        let total = RateLimit::new(&[rate(200), rate(100)]);
+        let (one, other) = (total.child(), total.child());
+        one.take(now, 100);
+        assert!(!one.has_room(now));
+        assert!(other.has_room(now), "they share the narrower level");
+        other.take(now, 100);
+        assert!(!total.has_room(now), "they don't share the wider level");
+    }
+
+    #[test]
+    fn a_clone_shares_every_level() {
+        let now = Instant::now();
+        for rates in [[rate(100), None], [None, rate(100)]] {
+            let limit = RateLimit::new(&rates).child();
+            limit.clone().take(now, 100);
+            assert!(!limit.has_room(now), "at {rates:?}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_child_below_the_last_rate_has_only_the_wider_limits() {
         let limit = || RateLimit::new(&[rate(100)]).child().child();
         assert_times(limit, 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
+
+        let now = Instant::now();
+        let total = RateLimit::new(&[rate(100)]);
+        total.child().take(now, 100);
+        assert!(!total.has_room(now), "it doesn't count for the wider level");
     }
 
     #[tokio::test(start_paused = true)]

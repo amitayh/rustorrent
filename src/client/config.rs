@@ -23,8 +23,8 @@ pub struct Config {
     pub peer_id: PeerId,
     /// How often the stats are published. The times in `swarm` are only as exact
     /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
-    /// `Duration::MAX` means never, and then we don't serve any peer, and may not dial
-    /// anyone again.
+    /// `Duration::MAX` means never, and then we don't serve any peer, may not dial anyone
+    /// again, and may never finish a download that has a limit in `rates`.
     pub tick_interval: Duration,
     pub tracker: TrackerConfig,
     pub dht: DhtConfig,
@@ -91,13 +91,18 @@ pub struct RateConfig {
     pub per_peer: Rates,
 }
 
-/// `None` means no limit. With a rate below 1 byte per second,
-/// [`Client::start`](crate::Client::start) returns an error.
+/// The limits for each direction. `None` means no limit. With a rate below 1 byte per
+/// second, [`Client::start`](crate::Client::start) returns an error.
 ///
 /// They hold on average. After a pause, a second's worth goes at once, and up to a block
 /// more.
 #[derive(Debug, Clone, Default)]
 pub struct Rates {
+    /// How fast peers send us blocks. We ask for no more than that.
+    ///
+    /// With a [`tick_interval`](crate::Config::tick_interval) of more than a second,
+    /// downloads can be slower than this.
+    pub download: Option<TransferRate>,
     /// How fast we send blocks
     pub upload: Option<TransferRate>,
 }

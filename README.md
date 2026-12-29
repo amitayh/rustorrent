@@ -36,7 +36,6 @@ This project is under active development. While it implements the core BitTorren
 - [ ] WebTorrent support
 - [ ] Magnet link support
 - [ ] Web interface
-- [ ] Rate limiting
 - [ ] Encryption support
 
 ## Contact

@@ -92,7 +92,9 @@ impl Client {
         );
         let rates = &config.rates;
         for (limit, rate) in [
+            ("total download", rates.total.download),
             ("total upload", rates.total.upload),
+            ("download per peer", rates.per_peer.download),
             ("upload per peer", rates.per_peer.upload),
         ] {
             ensure!(

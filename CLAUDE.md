@@ -91,6 +91,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Availability** (`swarm/availability.rs`): How many connected peers have each piece
 - **Choker** (`swarm/choker.rs`): Chooses whom to serve: the fastest interested peers, plus a random one that changes every few rounds. Peers are ranked by what they give us while leeching, and by what they take while seeding
 - **Stats** (`swarm/stats.rs`): Torrent-wide progress and rates, and the `Phase`: `Leeching` or `Seeding`
+- **Download limit**: A request takes its size from the peer's `RateLimit`, a child of the one for all peers, and gives it back when we stop waiting for the block. What arrives unasked takes from it too
 - **Stalls**: A peer that delivers nothing for `stall_timeout` loses its requests to others, and gets one at a time until it delivers again
 - **Seeders**: Once we have every piece, the swarm hangs up on every peer that has them too, and forgets its address until it is found again. Neither side needs the other, and the peer would take the place of one that needs us
 - **End game**: Once every missing block is requested, peers with free slots are asked for copies of blocks in flight at others. The first to arrive wins, and the others are cancelled
@@ -134,7 +135,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 10. **Core Utilities** (`src/core/`)
 - Traits for encoding and decoding, the `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
-- **RateLimit** (`core/rate_limit.rs`): Lets so many bytes per second go, at several levels: all peers together, and each peer by itself. The limit of a peer is a `child` of the total. A block goes when every level has something left, even if it is larger, and counts for all of them. Blocks that wait for the same level go in the order in which they came, and take nothing until then
+- **RateLimit** (`core/rate_limit.rs`): Lets so many bytes per second go, at several levels: all peers together, and each peer by itself. The limit of a peer is a `child` of the total. A block goes when every level has something left, even if it is larger, and counts for all of them. Uploads wait for that, and the swarm only asks. Don't `take` while somebody waits for the same level: they may not notice. Blocks that wait for the same level go in the order in which they came, and take nothing until then
 
 #### 11. **Terminal UI** (`src/ui/`, binary only)
 - **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `Stats` once the files are checked, and whether the client is shutting down
@@ -272,6 +273,7 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `per_peer`: The `Rates` of each peer by itself
 
 `Rates` in `client/config.rs`. Less than 1 byte per second is an error:
+- `download`: How fast peers send us blocks. We ask for no more than that, and with a `tick_interval` of more than a second it can be less (default: no limit)
 - `upload`: How fast we send blocks (default: no limit)
 
 `StorageConfig` in `storage/config.rs`, as `Config::storage`:
