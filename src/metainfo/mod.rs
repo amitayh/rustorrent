@@ -218,6 +218,7 @@ mod tests {
                     size: 170597,
                     md5sum: Some(Md5::from_hex("1399df3245f0d70f4b25d4ae748f008e").unwrap())
                 }],
+                visibility: Visibility::Public,
             }
         );
     }

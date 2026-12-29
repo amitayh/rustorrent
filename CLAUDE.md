@@ -103,7 +103,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
 - **Tracker** (`discovery/tracker.rs`): Announces to the torrent's `announce` URL over HTTP(S), on the interval that the tracker asks for, and with growing delays while it fails. There is no support for UDP trackers or `announce-list`
-- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts
+- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
 
 #### 5. **Storage** (`src/storage/`)
 - **PieceStore** (`storage/piece_store.rs`): Finds the valid pieces at start by hashing the files, writes pieces that match their SHA-1, and reads blocks to upload. Its calls block the thread
@@ -123,7 +123,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 9. **Metainfo** (`src/metainfo/`) and **Bencoding** (`src/bencoding/`)
 - **Metainfo**: The parsed `.torrent` file: announce URL and `Info`
-- **Info**: The info dictionary: info hash, piece length, piece hashes and the files as a list of `FileEntry`, each with its path in the download folder. Every path starts with the torrent's name
+- **Info**: The info dictionary: info hash, piece length, piece hashes, the `Visibility` (`Public` or `Private`), and the files as a list of `FileEntry`, each with its path in the download folder. Every path starts with the torrent's name
 - **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and tracker responses
 
 #### 10. **Core Utilities** (`src/core/`)
@@ -198,7 +198,7 @@ An order that follows something that changes, such as a playback position, also 
 
 ### Adding a Source of Peers
 1. Write a task in `discovery/` that sends addresses into a channel and ends when its token is cancelled, like `dht::search`
-2. Spawn it next to the others in `Client::start_with`
+2. Spawn it next to the others in `Client::start_with`, but not for a private torrent: that one may use only its tracker
 3. If it leaves the machine, pass it into `start_with` from `Client::start`, as `dht::search` is. Spawned inside, it would make the client tests use the real network
 
 ### Adding a New Protocol Message

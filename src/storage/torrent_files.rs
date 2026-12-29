@@ -339,7 +339,7 @@ mod tests {
     use super::*;
     use crate::core::Sha1;
     use crate::fixtures::TempDir;
-    use crate::metainfo::{FileEntry, Info};
+    use crate::metainfo::{FileEntry, Info, Visibility};
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
 
@@ -356,6 +356,7 @@ mod tests {
                     md5sum: None,
                 })
                 .collect(),
+            visibility: Visibility::Public,
         }
     }
 

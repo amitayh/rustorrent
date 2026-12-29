@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::discovery::{dht, tracker};
-use crate::metainfo::Metainfo;
+use crate::metainfo::{Metainfo, Visibility};
 use crate::swarm::stats::Stats;
 use crate::transport::Tcp;
 use config::Config;
@@ -107,6 +107,7 @@ impl Client {
             port,
             config: config.dht.clone(),
         };
+        let visibility = metainfo.info.visibility;
         let opening = spawn_blocking(move || OpenTorrent::open(metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
@@ -122,12 +123,17 @@ impl Client {
             found_tx.clone(),
             stop_discovery.clone(),
         ));
-        discovery.spawn(search_dht(
-            announcement,
-            stats.clone(),
-            found_tx,
-            stop_discovery.clone(),
-        ));
+        match visibility {
+            Visibility::Public => {
+                discovery.spawn(search_dht(
+                    announcement,
+                    stats.clone(),
+                    found_tx,
+                    stop_discovery.clone(),
+                ));
+            }
+            Visibility::Private => info!("the torrent is private, so it stays off the DHT"),
+        }
         let event_loop =
             event_loop::run(torrent, Arc::new(transport), found, stats_tx, stop.clone());
         let running = tokio::spawn(async move {

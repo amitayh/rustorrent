@@ -278,7 +278,7 @@ pub mod tests {
     use super::*;
     use crate::core::Sha1;
     use crate::fixtures::test_metainfo;
-    use crate::metainfo::FileEntry;
+    use crate::metainfo::{FileEntry, Visibility};
 
     /// The Alice torrent: 170,597 bytes in 6 pieces of 32 KiB
     fn alice() -> Geometry {
@@ -299,6 +299,7 @@ pub mod tests {
                     md5sum: None,
                 })
                 .collect(),
+            visibility: Visibility::Public,
         }
     }
 

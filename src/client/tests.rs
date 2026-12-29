@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::future::{pending, ready};
+use std::future::{Ready, pending, ready};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroUsize;
@@ -29,7 +29,7 @@ use crate::fixtures::{
     ALICE, LOOPBACK, Log, SlowDisk, TempDir, alice, test_metainfo, three_files,
     with_one_blocking_thread,
 };
-use crate::metainfo::{FileEntry, Info};
+use crate::metainfo::{FileEntry, Info, Visibility};
 use crate::swarm::config::SwarmConfig;
 use crate::swarm::stats::Phase;
 use crate::transport::Tcp;
@@ -258,6 +258,20 @@ async fn downloads_from_a_peer_that_the_dht_knows() {
     soon(leecher.stop()).await.unwrap();
     has_ended.try_recv().expect("nobody waited for the search");
     soon(seeder.unwrap().stop()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_private_torrent_is_announced_only_to_its_tracker() {
+    let tracker = Tracker::start(LOOPBACK).await;
+    let folder = TempDir::new("client");
+    let mut metainfo = tracker.track(test_metainfo());
+    metainfo.info.visibility = Visibility::Private;
+    let search = |_, _, _, _| -> Ready<()> { panic!("it is on the DHT") };
+
+    let client = Client::start_with(metainfo, config(&folder, TICK), search).await;
+
+    tracker.has_heard(1).await;
+    soon(client.unwrap().stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -495,6 +509,7 @@ async fn loopback_speed() {
                 size: SIZE,
                 md5sum: None,
             }],
+            visibility: Visibility::Public,
         },
         ..test_metainfo()
     };

@@ -15,6 +15,16 @@ pub struct Info {
     pub piece_hashes: Vec<Sha1>,
     /// In torrent order. Parsing checked that there is at least one.
     pub files: Vec<FileEntry>,
+    pub visibility: Visibility,
+}
+
+/// Where we may look for peers, and tell others about us (BEP 27).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Visibility {
+    /// Anywhere
+    Public,
+    /// Only at the torrent's own tracker
+    Private,
 }
 
 impl Info {
@@ -46,6 +56,10 @@ impl TryFrom<Value> for Info {
         let piece_length = value.remove_entry("piece length")?.try_into()?;
         let pieces: Vec<_> = value.remove_entry("pieces")?.try_into()?;
         let piece_hashes = build_piece_hashes(&pieces)?;
+        let visibility = match value.try_remove_entry("private")? {
+            Some(Value::Integer(1)) => Visibility::Private,
+            Some(_) | None => Visibility::Public,
+        };
         let files = parse_files(value)?;
         files
             .iter()
@@ -56,6 +70,7 @@ impl TryFrom<Value> for Info {
             piece_length,
             piece_hashes,
             files,
+            visibility,
         })
     }
 }
@@ -78,8 +93,47 @@ fn build_piece_hashes(pieces: &[u8]) -> Result<Vec<Sha1>> {
 
 #[cfg(test)]
 mod tests {
+    use sha1::Digest;
+
     use super::*;
     use crate::fixtures::test_metainfo;
+
+    fn dictionary() -> Value {
+        Value::dictionary()
+            .with_entry("length", Value::Integer(1))
+            .with_entry("name", Value::string("a"))
+            .with_entry("piece length", Value::Integer(1))
+            .with_entry("pieces", Value::string(""))
+    }
+
+    #[test]
+    fn only_the_integer_1_makes_a_torrent_private() {
+        let visibility = |dictionary| Info::try_from(dictionary).unwrap().visibility;
+        let with = |private| dictionary().with_entry("private", private);
+
+        assert_eq!(visibility(with(Value::Integer(1))), Visibility::Private);
+        assert_eq!(visibility(dictionary()), Visibility::Public);
+        for strange in [
+            Value::Integer(0),
+            Value::Integer(2),
+            Value::Integer(-1),
+            Value::string("1"),
+            Value::list().with_value(Value::Integer(1)),
+        ] {
+            let private = with(strange.clone());
+            assert_eq!(visibility(private), Visibility::Public, "{strange:?}");
+        }
+    }
+
+    #[test]
+    fn the_info_hash_covers_the_private_key() {
+        let private = dictionary().with_entry("private", Value::Integer(1));
+
+        let info = Info::try_from(private).unwrap();
+
+        let encoded = b"d6:lengthi1e4:name1:a12:piece lengthi1e6:pieces0:7:privatei1ee";
+        assert_eq!(info.info_hash, Sha1(sha1::Sha1::digest(encoded).into()));
+    }
 
     #[test]
     fn without_files_the_name_is_empty() {

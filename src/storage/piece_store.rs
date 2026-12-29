@@ -165,7 +165,7 @@ mod tests {
     use crate::fixtures::{ALICE, TempDir, alice, test_metainfo, three_files};
     use crate::geometry::BLOCK_SIZE;
     use crate::message::WireRange;
-    use crate::metainfo::FileEntry;
+    use crate::metainfo::{FileEntry, Visibility};
 
     const PIECE_LENGTH: usize = 32 * 1024;
     const ALL_PIECES: [usize; 6] = [0, 1, 2, 3, 4, 5];
@@ -184,6 +184,7 @@ mod tests {
                 size: data.len(),
                 md5sum: None,
             }],
+            visibility: Visibility::Public,
         }
     }
 
