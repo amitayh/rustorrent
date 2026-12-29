@@ -102,9 +102,10 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
-- **Tiers** (`discovery/tiers.rs`): Decides which trackers share an announcing task. Every tier has a task of its own, but all tiers of a private torrent share one. The order within a tier is random. There is no support for UDP trackers
+- **Tiers** (`discovery/tiers.rs`): Decides which trackers share an announcing task. Every tier has a task of its own, but all tiers of a private torrent share one. The order within a tier is random. A tracker that is neither HTTP(S) nor UDP is left out
 - **Tracker** (`discovery/tracker.rs`): Announces to one of its trackers at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
 - **HTTP** (`discovery/http.rs`): Sends one announce over HTTP(S), and reads the answer
+- **UDP** (`discovery/udp.rs`): The same over UDP (BEP 15). Every announce has its own socket and connection id. A request that isn't answered is sent again, and packets that can't be the answer are ignored
 - **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
 
 #### 5. **Storage** (`src/storage/`)
@@ -126,7 +127,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 #### 9. **Metainfo** (`src/metainfo/`) and **Bencoding** (`src/bencoding/`)
 - **Metainfo**: The parsed `.torrent` file: the tiers of trackers, from `announce-list` or else `announce`, and `Info`. A tracker that can't be read is left out
 - **Info**: The info dictionary: info hash, piece length, piece hashes, the `Visibility` (`Public` or `Private`), and the files as a list of `FileEntry`, each with its path in the download folder. Every path starts with the torrent's name
-- **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and tracker responses
+- **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and the answers of HTTP trackers
 
 #### 10. **Core Utilities** (`src/core/`)
 - Traits for encoding and decoding, the `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
@@ -174,7 +175,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 - **Session** (`session/tests.rs`): One session over an in-memory stream, where the test plays the peer and the swarm
 - **Event loop** (`client/event_loop/tests.rs`): Whole downloads over an in-memory `Transport` and over TCP, of one file and of several
 - **Client** (`client/tests.rs`): `Client` with a mock tracker
-- **Mock tracker**: Uses `wiremock` to stub tracker HTTP responses
+- **Mock tracker**: Uses `wiremock` to stub tracker HTTP responses. For a UDP tracker, the test says what `UdpTracker` in the fixtures answers
 - **No real network**: Client tests call `Client::start_with`, which takes the DHT search as an argument, because `Client::start` searches the real DHT. The DHT's own tests run on a `mainline` testnet on loopback
 - **Fixtures** (`src/fixtures.rs`): What several modules' tests share, such as temp folders and the "Alice in Wonderland" torrent with 6 pieces (32 KiB each)
 - **Speed** (`client::tests::loopback_speed`, ignored by default): Results vary a lot between runs, so compare medians of several
@@ -214,6 +215,7 @@ An order that follows something that changes, such as a playback position, also 
 ### Adding Tracker Features
 - Modify `discovery/request.rs` for new announce parameters, and send them in `discovery/http.rs`
 - Update `discovery/response.rs` for additional fields in the answer, and parse them in `discovery/http.rs`
+- For another protocol, add a variant to `TrackerUrl` in `discovery/tracker.rs`, and a file next to `discovery/udp.rs`
 - When to announce, and what to do with the answer, is in `discovery/tracker.rs`
 - Which trackers are used, and which of them at the same time, is in `discovery/tiers.rs`
 
@@ -249,7 +251,8 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `max_interval`: The longest wait a tracker can ask for (default: 3 h)
 - `request_timeout`: Time allowed for an announce (default: 15 s)
 - `stop_timeout`: Time allowed for the last announce, "stopped", which holds up shutdown (default: 5 s)
-- `max_answer_bytes`: The longest answer we read from a tracker (default: 1 MiB)
+- `first_resend`: The first wait for an answer over UDP, before the request is sent again. It doubles each time (default: 3 s; 0 is an error)
+- `max_answer_bytes`: The longest answer we read from a tracker over HTTP (default: 1 MiB)
 
 `DhtConfig` in `discovery/config.rs`, as `Config::dht`:
 - `interval`: The time from one search to the next, while a peer is connected (default: 15 min)

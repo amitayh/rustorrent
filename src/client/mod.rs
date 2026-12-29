@@ -75,6 +75,10 @@ impl Client {
             "the wait to retry announcing is 0"
         );
         ensure!(
+            !config.tracker.first_resend.is_zero(),
+            "the wait to send a request again is 0"
+        );
+        ensure!(
             !config.dht.first_retry.is_zero(),
             "the wait to retry the DHT search is 0"
         );

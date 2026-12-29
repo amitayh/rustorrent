@@ -9,7 +9,7 @@ use url::form_urlencoded::byte_serialize;
 
 use super::config::TrackerConfig;
 use super::request::{AnnounceEvent, AnnounceRequest};
-use super::response::{AnnounceResponse, compact_addresses};
+use super::response::{AnnounceResponse, compact_addresses, one_line};
 use crate::bencoding::Value;
 use crate::core::AsyncDecoder;
 
@@ -122,9 +122,6 @@ impl From<AnnounceEvent> for &str {
     }
 }
 
-/// The most characters of a failure reason that we keep.
-const MAX_REASON: usize = 200;
-
 /// Why the tracker turned the announce down, if it did.
 fn failure_reason(answer: &Value) -> Option<String> {
     let entries = match answer {
@@ -132,12 +129,7 @@ fn failure_reason(answer: &Value) -> Option<String> {
         Value::String(_) | Value::Integer(_) | Value::List(_) => return None,
     };
     entries.get("failure reason").map(|reason| match reason {
-        // The tracker's words go into our log: one line, and not a long one
-        Value::String(text) => String::from_utf8_lossy(text)
-            .chars()
-            .take(MAX_REASON)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect(),
+        Value::String(text) => one_line(text),
         Value::Integer(_) | Value::List(_) | Value::Dictionary(_) => "(not a text)".to_string(),
     })
 }

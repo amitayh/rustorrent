@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::future::{Ready, pending, ready};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::pin;
@@ -27,7 +27,7 @@ use crate::bencoding::Value;
 use crate::core::{Encoder, Sha1};
 use crate::discovery::dht::Announcement;
 use crate::fixtures::{
-    ALICE, LOOPBACK, Log, SlowDisk, TempDir, alice, test_metainfo, three_files,
+    ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, test_metainfo, three_files,
     with_one_blocking_thread,
 };
 use crate::metainfo::{FileEntry, Info, Visibility};
@@ -181,6 +181,8 @@ async fn retrying_without_a_pause_is_refused() {
     let folder = TempDir::new("client");
     let mut announcing = config(&folder, TICK);
     announcing.tracker.first_retry = Duration::ZERO;
+    let mut resending = config(&folder, TICK);
+    resending.tracker.first_resend = Duration::ZERO;
     let mut searching = config(&folder, TICK);
     searching.dht.first_retry = Duration::ZERO;
     let mut accepting = config(&folder, TICK);
@@ -190,6 +192,7 @@ async fn retrying_without_a_pause_is_refused() {
 
     for (config, reason) in [
         (announcing, "retry announcing"),
+        (resending, "send a request again"),
         (searching, "retry the DHT search"),
         (accepting, "retry accepting"),
         (dialing, "dial again"),
@@ -233,6 +236,35 @@ async fn downloads_from_a_peer_that_the_tracker_knows() {
     soon(seeder.stop()).await.unwrap();
 
     assert!(std::fs::read(folder.path().join(ALICE)).unwrap() == alice());
+}
+
+#[tokio::test]
+async fn downloads_from_a_peer_that_a_udp_tracker_knows() {
+    let tracker = UdpTracker::start(LOOPBACK).await;
+    let (seeder_folder, folder) = (TempDir::with_alice("client"), TempDir::new("client"));
+    let config = |folder| {
+        let mut config = config(folder, TICK);
+        // So that a slow machine sends nothing twice
+        config.tracker.first_resend = Duration::MAX;
+        config
+    };
+    let mut metainfo = test_metainfo();
+    metainfo.trackers = vec![vec![tracker.url()]];
+
+    let seeder = start(metainfo.clone(), config(&seeder_folder))
+        .await
+        .unwrap();
+    let announce = soon(tracker.serve(600, b"")).await;
+    let port = &announce[96..];
+    let peer = [&Ipv6Addr::LOCALHOST.octets(), port].concat();
+    let leecher = start(metainfo, config(&folder)).await.unwrap();
+    soon(tracker.serve(600, &peer)).await;
+
+    completes(&leecher).await;
+    for client in [leecher, seeder] {
+        let (stopped, _) = soon(async { tokio::join!(client.stop(), tracker.serve(0, b"")) }).await;
+        stopped.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 //! What the tests of several modules use: the Alice torrent, folders for its files, a
-//! disk that hangs, and the log.
+//! disk that hangs, a UDP tracker, and the log.
 
 use std::fs::Permissions;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,8 +11,10 @@ use std::sync::{LazyLock, Mutex, mpsc};
 
 use env_logger::{Env, Logger};
 use log::{Level, Metadata, Record};
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
+use url::Url;
 
 use crate::core::{Md5, Sha1};
 use crate::metainfo::{FileEntry, Info, Metainfo, Visibility};
@@ -157,6 +159,57 @@ impl SlowDisk {
             }
         });
         has_started
+    }
+}
+
+/// A UDP tracker on this machine. It does nothing by itself: the test receives what we
+/// send, and answers.
+pub struct UdpTracker(UdpSocket);
+
+/// What a [`UdpTracker`] received
+pub struct UdpRequest {
+    pub packet: Vec<u8>,
+    pub from: SocketAddr,
+}
+
+impl UdpTracker {
+    pub async fn start(ip: IpAddr) -> Self {
+        Self(UdpSocket::bind((ip, 0)).await.unwrap())
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.0.local_addr().unwrap()
+    }
+
+    pub fn url(&self) -> Url {
+        format!("udp://{}/announce", self.addr()).parse().unwrap()
+    }
+
+    pub async fn receive(&self) -> UdpRequest {
+        let mut packet = vec![0; 1024];
+        let (len, from) = self.0.recv_from(&mut packet).await.unwrap();
+        packet.truncate(len);
+        UdpRequest { packet, from }
+    }
+
+    pub async fn send(&self, packet: &[u8], to: SocketAddr) {
+        self.0.send_to(packet, to).await.unwrap();
+    }
+
+    /// Sends what an answer to `request` starts with, and then `body`.
+    pub async fn answer(&self, request: &UdpRequest, body: &[u8]) {
+        let packet = [&request.packet[8..16], body].concat();
+        self.send(&packet, request.from).await;
+    }
+
+    /// Answers one whole announce, and returns what it said.
+    pub async fn serve(&self, interval: u32, peers: &[u8]) -> Vec<u8> {
+        let connect = self.receive().await;
+        self.answer(&connect, &[7; 8]).await;
+        let announce = self.receive().await;
+        let body = [&interval.to_be_bytes()[..], &[0; 8], peers].concat();
+        self.answer(&announce, &body).await;
+        announce.packet
     }
 }
 

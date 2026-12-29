@@ -36,3 +36,15 @@ where
         })
         .collect()
 }
+
+/// The most characters of a tracker's message that we keep
+const MAX_MESSAGE: usize = 200;
+
+/// A tracker's message, for our log: one line, and not a long one.
+pub fn one_line(message: &[u8]) -> String {
+    String::from_utf8_lossy(message)
+        .chars()
+        .take(MAX_MESSAGE)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}

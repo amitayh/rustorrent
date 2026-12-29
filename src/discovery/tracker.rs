@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Error, Result, bail};
 use futures::future::join_all;
 use log::{error, info, warn};
 use tokio::sync::{mpsc, watch};
@@ -11,9 +11,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::config::TrackerConfig;
-use super::http;
 use super::request::{AnnounceEvent, AnnounceRequest};
 use super::response::AnnounceResponse;
+use super::{http, udp};
 use crate::core::{PeerId, Sha1};
 use crate::swarm::stats::Stats;
 
@@ -49,23 +49,80 @@ impl Announcement {
     }
 }
 
+/// A tracker that we know how to announce to
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub enum TrackerUrl {
+    /// Also HTTPS
+    Http(Url),
+    Udp {
+        host: String,
+        port: u16,
+    },
+}
+
+impl TryFrom<Url> for TrackerUrl {
+    type Error = Error;
+
+    /// The error leaves out the URL, which may hold a passkey.
+    fn try_from(url: Url) -> Result<Self> {
+        match (url.scheme(), url.host_str(), url.port()) {
+            ("http" | "https", _, _) => Ok(Self::Http(url)),
+            ("udp", Some(host), Some(port)) => Ok(Self::Udp {
+                host: host.to_string(),
+                port,
+            }),
+            ("udp", _, _) => bail!("udp needs a host and a port"),
+            (scheme, _, _) => bail!("we don't support {scheme}"),
+        }
+    }
+}
+
+impl TrackerUrl {
+    /// What the log calls the tracker. The rest of the URL may hold a passkey.
+    fn host(&self) -> &str {
+        match self {
+            Self::Http(url) => url.host_str().unwrap_or_default(),
+            Self::Udp { host, .. } => host,
+        }
+    }
+
+    async fn announce(
+        &self,
+        client: &reqwest::Client,
+        request: &AnnounceRequest,
+        config: &TrackerConfig,
+    ) -> Result<AnnounceResponse> {
+        match self {
+            Self::Http(url) => http::announce(client, url, request, config).await,
+            Self::Udp { host, port } => udp::announce(host, *port, request, config).await,
+        }
+    }
+
+    async fn announce_stopped(
+        &self,
+        client: &reqwest::Client,
+        request: &AnnounceRequest,
+        config: &TrackerConfig,
+    ) -> Result<()> {
+        match self {
+            Self::Http(url) => http::announce_stopped(client, url, request, config).await,
+            Self::Udp { host, port } => udp::announce(host, *port, request, config).await.map(drop),
+        }
+    }
+}
+
 struct Tracker {
-    url: Url,
+    url: TrackerUrl,
     /// `None` until the first answer
     registration: Option<Registration>,
 }
 
 impl Tracker {
-    fn new(url: Url) -> Self {
+    fn new(url: TrackerUrl) -> Self {
         Self {
             url,
             registration: None,
         }
-    }
-
-    /// What the log calls it. The rest of the URL may hold a passkey.
-    fn host(&self) -> &str {
-        self.url.host_str().unwrap_or_default()
     }
 }
 
@@ -79,7 +136,7 @@ struct Registration {
 /// for, and with growing delays while all of them fail. The peers it knows go into
 /// `found`. On the way out it tells every tracker that ever answered that we "stopped".
 pub async fn announce(
-    trackers: Vec<Url>,
+    trackers: Vec<TrackerUrl>,
     announcement: Announcement,
     client: reqwest::Client,
     stats: watch::Receiver<Stats>,
@@ -95,10 +152,10 @@ pub async fn announce(
 
     let config = &announcement.config;
     let tell = async |tracker: &Tracker| {
-        let host = tracker.host();
+        let host = tracker.url.host();
         info!("telling {host} we stopped");
         let request = announcement.request(tracker, &stats, Some(AnnounceEvent::Stopped));
-        let exchange = http::announce_stopped(&client, &tracker.url, &request, config);
+        let exchange = tracker.url.announce_stopped(&client, &request, config);
         if let Err(err) = within(config.stop_timeout, exchange).await {
             error!("failed to tell {host} we stopped: {err:#}");
         }
@@ -168,16 +225,20 @@ async fn first_answer(
         };
         let request = announcement.request(tracker, stats, event);
 
-        info!("announcing to {}...", tracker.host());
-        let exchange = http::announce(client, &tracker.url, &request, config);
+        info!("announcing to {}...", tracker.url.host());
+        let exchange = tracker.url.announce(client, &request, config);
         match within(config.request_timeout, exchange).await {
             Ok(response) => {
-                info!("got {} peers from {}", response.peers.len(), tracker.host());
+                info!(
+                    "got {} peers from {}",
+                    response.peers.len(),
+                    tracker.url.host()
+                );
                 if response.skipped_peers > 0 {
                     warn!(
                         "skipped {} unreadable peers from {}",
                         response.skipped_peers,
-                        tracker.host()
+                        tracker.url.host()
                     );
                 }
                 let registration = tracker.registration.get_or_insert_default();
@@ -187,7 +248,7 @@ async fn first_answer(
                 trackers[..=index].rotate_right(1);
                 return Some(response);
             }
-            Err(err) => error!("announce to {} failed: {err:#}", tracker.host()),
+            Err(err) => error!("announce to {} failed: {err:#}", tracker.url.host()),
         }
     }
     None
@@ -210,6 +271,7 @@ mod tests {
     use super::*;
     use crate::bencoding::Value;
     use crate::core::Encoder;
+    use crate::fixtures::{LOOPBACK, UdpTracker};
     use crate::swarm::stats::Traffic;
 
     const PEER: &str = "1.2.3.4:1234";
@@ -291,7 +353,7 @@ mod tests {
     }
 
     /// The trackers of one task, and what to tell them
-    type Group = (Vec<Url>, Announcement);
+    type Group = (Vec<TrackerUrl>, Announcement);
 
     fn group(trackers: Vec<Url>, config: TrackerConfig) -> Group {
         let announcement = Announcement {
@@ -300,7 +362,8 @@ mod tests {
             port: PORT,
             config,
         };
-        (trackers, announcement)
+        let trackers = trackers.into_iter().map(|url| url.try_into().unwrap());
+        (trackers.collect(), announcement)
     }
 
     /// A tracker at each path
@@ -836,5 +899,53 @@ mod tests {
             ]
         );
         announcing.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_udp_tracker_is_used_like_the_others() {
+        let tracker = UdpTracker::start(LOOPBACK).await;
+        let config = TrackerConfig {
+            // So that a slow machine sends nothing twice
+            first_resend: Duration::MAX,
+            ..config()
+        };
+        let peer = b"\x20\x01\x0D\xB8\0\0\0\0\0\0\0\0\0\0\0\x01\x04\xD2";
+
+        let mut announcing = Announcing::start(group(vec![tracker.url()], config), 100, 8);
+        let served = timeout(PATIENCE, async {
+            let first = tracker.serve(0, peer).await;
+            let second = tracker.serve(600, b"").await;
+            let found = announcing.next_peer().await;
+            assert_eq!(found, "[2001:db8::1]:1234".parse().unwrap());
+            let (last, ()) = tokio::join!(tracker.serve(600, b""), announcing.stop());
+            [first, second, last]
+        });
+
+        let events = served.await.expect("too few announces").map(|it| it[83]);
+        // Started, none and stopped
+        assert_eq!(events, [2, 0, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_silent_udp_tracker_takes_the_whole_request_timeout() {
+        let tracker = UdpTracker::start(LOOPBACK).await;
+        let config = TrackerConfig {
+            request_timeout: SHORT * 4,
+            first_resend: Duration::MAX,
+            ..config()
+        };
+        let started = Instant::now();
+
+        let announcing = Announcing::start(group(vec![tracker.url()], config), 100, 8);
+        timeout(PATIENCE, async {
+            tracker.receive().await;
+            // The next announce, after `first_retry`
+            tracker.receive().await;
+        })
+        .await
+        .expect("still waiting for the first answer");
+
+        assert!(started.elapsed() >= SHORT * 5, "{:?}", started.elapsed());
+        announcing.stop().await;
     }
 }

@@ -5,6 +5,7 @@ use rand::Rng;
 use rand::seq::SliceRandom;
 use url::Url;
 
+use super::tracker::TrackerUrl;
 use crate::metainfo::Visibility;
 
 /// Splits the trackers into groups, and leaves out those that we don't support. All
@@ -14,17 +15,18 @@ use crate::metainfo::Visibility;
 /// Every tier is a group. But a private torrent may use only one tracker at a time
 /// (BEP 27), so there all tiers together are one.
 pub fn groups(
-    mut tiers: Vec<Vec<Url>>,
+    tiers: Vec<Vec<Url>>,
     visibility: Visibility,
     rng: &mut impl Rng,
-) -> Vec<Vec<Url>> {
-    for tier in &mut tiers {
-        tier.retain(is_supported);
+) -> Vec<Vec<TrackerUrl>> {
+    let tiers = tiers.into_iter().map(|tier| {
+        let mut tier: Vec<_> = tier.into_iter().filter_map(supported).collect();
         tier.shuffle(rng);
-    }
-    let mut groups = match visibility {
-        Visibility::Public => tiers,
-        Visibility::Private => vec![tiers.concat()],
+        tier
+    });
+    let mut groups: Vec<_> = match visibility {
+        Visibility::Public => tiers.collect(),
+        Visibility::Private => vec![tiers.flatten().collect()],
     };
     groups.retain(|group| !group.is_empty());
     if groups.is_empty() && visibility == Visibility::Private {
@@ -33,15 +35,10 @@ pub fn groups(
     groups
 }
 
-fn is_supported(tracker: &Url) -> bool {
-    match tracker.scheme() {
-        "http" | "https" => true,
-        // Not the whole URL, which may hold a passkey
-        scheme => {
-            info!("left out a tracker, because we don't support {scheme}");
-            false
-        }
-    }
+fn supported(tracker: Url) -> Option<TrackerUrl> {
+    TrackerUrl::try_from(tracker)
+        .inspect_err(|err| info!("left out a tracker: {err}"))
+        .ok()
 }
 
 #[cfg(test)]
@@ -65,8 +62,12 @@ mod tests {
         hosts.map(tracker).to_vec()
     }
 
+    fn http<const N: usize>(hosts: [&str; N]) -> Vec<TrackerUrl> {
+        on(hosts).into_iter().map(TrackerUrl::Http).collect()
+    }
+
     /// The results of many tries with `a` and `b` in the first tier, and `c` in the second
-    fn all_groups(visibility: Visibility) -> HashSet<Vec<Vec<Url>>> {
+    fn all_groups(visibility: Visibility) -> HashSet<Vec<Vec<TrackerUrl>>> {
         let mut rng = rng();
         let tiers = vec![on(["a", "b"]), on(["c"])];
         (0..100)
@@ -79,8 +80,8 @@ mod tests {
         assert_eq!(
             all_groups(Visibility::Public),
             HashSet::from([
-                vec![on(["a", "b"]), on(["c"])],
-                vec![on(["b", "a"]), on(["c"])],
+                vec![http(["a", "b"]), http(["c"])],
+                vec![http(["b", "a"]), http(["c"])],
             ])
         );
     }
@@ -89,7 +90,7 @@ mod tests {
     fn a_private_torrent_has_one_group_with_the_tiers_in_order() {
         assert_eq!(
             all_groups(Visibility::Private),
-            HashSet::from([vec![on(["a", "b", "c"])], vec![on(["b", "a", "c"])]])
+            HashSet::from([vec![http(["a", "b", "c"])], vec![http(["b", "a", "c"])]])
         );
     }
 
@@ -98,17 +99,25 @@ mod tests {
         let log = Log::start();
         let http: Url = "http://a/announce".parse().unwrap();
         let https: Url = "https://b/announce".parse().unwrap();
-        let other: Url = "gopher://c/0cc175b9c0f1b6a8".parse().unwrap();
+        let udp: Url = "udp://[::1]:80/announce".parse().unwrap();
+        let no_port: Url = "udp://c/0cc175b9c0f1b6a8".parse().unwrap();
+        let other: Url = "gopher://c:70/0cc175b9c0f1b6a8".parse().unwrap();
         let tiers = vec![
             vec![http.clone(), other.clone()],
             vec![other],
             vec![https.clone()],
+            vec![no_port],
+            vec![udp],
         ];
 
         let groups = groups(tiers, Visibility::Public, &mut rng());
 
-        assert_eq!(groups, [[http], [https]]);
+        let (http, https) = (TrackerUrl::Http(http), TrackerUrl::Http(https));
+        let host = "[::1]".to_string();
+        let udp = TrackerUrl::Udp { host, port: 80 };
+        assert_eq!(groups, [[http], [https], [udp]]);
         assert_eq!(log.levels_of("gopher"), [Level::Info; 2]);
+        assert_eq!(log.levels_of("udp needs a host and a port"), [Level::Info]);
         assert!(log.levels_of("0cc175b9c0f1b6a8").is_empty());
     }
 
