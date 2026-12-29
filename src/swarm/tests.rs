@@ -1053,6 +1053,26 @@ fn copies_go_to_the_fastest_peer() {
 }
 
 #[test]
+fn copies_go_to_an_idle_peer_before_a_faster_one_that_is_busy() {
+    let mut client = Client::with_default_config((4, 1));
+    let [a, idle] = [client.connect(&[1]), client.connect(&[0])];
+    let fast = client.connect(&[0, 2]);
+    for id in [a, fast, idle] {
+        client.unchoke(id);
+    }
+    client.deliver(fast, (0, 0));
+    client.wait(1);
+
+    // Nobody has piece 3, so there is no end game yet
+    assert_eq!(client.have(idle, 1), []);
+    assert_eq!(client.have(fast, 1), []);
+    assert_eq!(
+        client.have(a, 3),
+        [client.request(a, (3, 0)), client.request(idle, (1, 0))]
+    );
+}
+
+#[test]
 fn stalled_peer_goes_last_even_if_it_was_the_fastest() {
     let config = SwarmConfig {
         stall_timeout: Duration::from_secs(3),

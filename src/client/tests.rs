@@ -214,7 +214,7 @@ async fn a_rate_limit_below_1_byte_per_second_is_refused() {
     let mut peer_download = config(&folder, TICK);
     peer_download.rates.per_peer.download = Some(TransferRate::EMPTY);
     let mut peer_upload = config(&folder, TICK);
-    peer_upload.rates.per_peer.upload = Some(TransferRate::EMPTY);
+    peer_upload.rates.per_peer.upload = Some(TransferRate::new(1, Duration::from_secs(2)));
 
     for (config, limit) in [
         (total_download, "total download"),
