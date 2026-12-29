@@ -2,11 +2,11 @@
 
 mod availability;
 mod choker;
+pub mod config;
 pub mod event;
 pub mod order;
 mod peer;
 mod piece_states;
-pub mod settings;
 #[cfg(test)]
 mod simulation;
 pub mod stats;
@@ -27,10 +27,10 @@ use tokio_util::bytes::Bytes;
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
 use availability::Availability;
 use choker::Choker;
+use config::SwarmConfig;
 use event::{Command, Event, FromPeer, SessionId, ToPeer};
 use peer::{InFlight, Interest, Pace, Peer, Service, Supply};
 use piece_states::{Delivery, PieceStates};
-use settings::SwarmSettings;
 use stats::{Phase, RateMeter, Stats, Traffic};
 
 /// Turns what happens into what to do about it.
@@ -39,7 +39,7 @@ use stats::{Phase, RateMeter, Stats, Traffic};
 /// caller reports each [`Event`] and carries out the [`Command`]s, in order.
 pub struct Swarm {
     geometry: Arc<Geometry>,
-    settings: SwarmSettings,
+    config: SwarmConfig,
     states: PieceStates,
     /// The sum of what all `peers` have
     availability: Availability,
@@ -79,30 +79,25 @@ impl Swarm {
     /// `have` are the pieces that are already on disk.
     pub fn new(
         geometry: Arc<Geometry>,
-        settings: SwarmSettings,
+        config: SwarmConfig,
         have: PieceSet,
         rng: StdRng,
         now: Instant,
     ) -> Self {
-        let max_storing = settings.max_storing(&geometry);
+        let max_storing = config.max_storing(&geometry);
         Self {
-            states: PieceStates::new(
-                Arc::clone(&geometry),
-                have,
-                settings.piece_order,
-                max_storing,
-            ),
+            states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
             availability: Availability::new(&geometry),
             peers: BTreeMap::new(),
             dialing: HashSet::new(),
-            choker: Choker::new(settings.upload_slots, settings.rounds_per_rotation),
+            choker: Choker::new(config.upload_slots, config.rounds_per_rotation),
             rng,
             last_round: now,
             last_tick: now,
             downloaded: 0,
             uploaded: 0,
             geometry,
-            settings,
+            config,
         }
     }
 
@@ -166,8 +161,8 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> Refill {
         self.dialing.remove(&addr);
-        self.peers
-            .insert(id, Peer::new(addr, self.geometry.no_pieces()));
+        let peer = Peer::new(addr, self.geometry.no_pieces(), self.config.rate_window);
+        self.peers.insert(id, peer);
         let have = self.states.have();
         if !have.is_empty() {
             commands.push(Command::Send(id, ToPeer::Bitfield(have.clone())));
@@ -319,7 +314,7 @@ impl Swarm {
             peer.upload.sample(elapsed);
         }
 
-        let interval = self.settings.choking_interval;
+        let interval = self.config.choking_interval;
         if now - self.last_round >= interval {
             // Counted from when this round was due, so that late ticks don't add
             // up. But rounds that were missed altogether are not made up for.
@@ -368,7 +363,7 @@ impl Swarm {
                 Supply::Serves { pace, in_flight } => (pace, in_flight),
             };
             let waiting = in_flight.waiting(now);
-            if waiting.is_none_or(|time| time < self.settings.stall_timeout) {
+            if waiting.is_none_or(|time| time < self.config.stall_timeout) {
                 continue;
             }
             warn!("{id:?} has stalled, taking back its requests");
@@ -419,7 +414,7 @@ impl Swarm {
             Supply::Serves { pace, in_flight } => (pace, in_flight),
         };
         let max_requests = match pace {
-            Pace::Full => self.settings.requests_per_peer.get(),
+            Pace::Full => self.config.requests_per_peer.get(),
             Pace::Probe { stalled: _ } => 1,
         };
         let free_slots = max_requests.saturating_sub(in_flight.count());
@@ -436,7 +431,7 @@ impl Swarm {
                 );
             }
             Wanted::Copies => {
-                let max_requesters = self.settings.end_game_requesters;
+                let max_requesters = self.config.end_game_requesters;
                 commands.extend(
                     self.states
                         .request_copies(id, &peer.has, max_requesters, free_slots)

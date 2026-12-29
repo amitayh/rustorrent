@@ -1,3 +1,4 @@
+pub mod config;
 mod piece_store;
 mod torrent_files;
 

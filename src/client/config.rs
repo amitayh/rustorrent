@@ -1,13 +1,11 @@
-//! The settings of a client.
-
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::thread::available_parallelism;
 use std::time::Duration;
 
 use crate::core::PeerId;
-use crate::session::settings::SessionSettings;
-use crate::swarm::settings::SwarmSettings;
+use crate::discovery::config::TrackerConfig;
+use crate::session::config::SessionConfig;
+use crate::storage::config::StorageConfig;
+use crate::swarm::config::SwarmConfig;
 
 /// How a client behaves. [`Self::new`] has defaults for everything but the folder.
 #[derive(Debug, Clone)]
@@ -26,13 +24,11 @@ pub struct Config {
     /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
     /// `Duration::MAX` means never, and then we don't serve any peer either.
     pub tick_interval: Duration,
-    /// The time to connect to a peer and shake hands, both together
-    pub connect_timeout: Duration,
-    /// The most pieces that are verified and written to disk at the same time.
-    /// `NonZeroUsize::MAX` means no limit.
-    pub max_concurrent_stores: NonZeroUsize,
-    pub swarm: SwarmSettings,
-    pub session: SessionSettings,
+    pub tracker: TrackerConfig,
+    pub connections: ConnectionConfig,
+    pub storage: StorageConfig,
+    pub swarm: SwarmConfig,
+    pub session: SessionConfig,
 }
 
 impl Config {
@@ -42,11 +38,31 @@ impl Config {
             port: 6881,
             peer_id: PeerId::random(),
             tick_interval: Duration::from_secs(1),
+            tracker: TrackerConfig::default(),
+            connections: ConnectionConfig::default(),
+            storage: StorageConfig::default(),
+            swarm: SwarmConfig::default(),
+            session: SessionConfig::default(),
+        }
+    }
+}
+
+/// How to get connected to peers, whoever dials. `Duration::MAX` means never.
+#[derive(Debug, Clone)]
+pub struct ConnectionConfig {
+    /// The time to connect to a peer and shake hands, both together
+    pub connect_timeout: Duration,
+    /// The wait after an error while accepting. With 0,
+    /// [`Client::start`](crate::Client::start) returns an error.
+    pub accept_retry: Duration,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
             connect_timeout: Duration::from_secs(10),
-            // Hashing keeps a core busy, so more at a time gains nothing
-            max_concurrent_stores: available_parallelism().unwrap_or(NonZeroUsize::MIN),
-            swarm: SwarmSettings::default(),
-            session: SessionSettings::default(),
+            // Most errors, such as too many open files, would only come back at once
+            accept_retry: Duration::from_secs(1),
         }
     }
 }

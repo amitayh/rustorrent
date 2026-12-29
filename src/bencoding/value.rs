@@ -5,8 +5,9 @@ use std::{
 };
 
 use anyhow::{Error, Result, anyhow};
+use sha1::Digest;
 
-use crate::core::Md5;
+use crate::core::{Encoder, Md5, Sha1};
 
 #[derive(PartialEq, Clone)]
 pub enum Value {
@@ -159,6 +160,16 @@ impl TryFrom<Value> for Md5 {
             }
             _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
         }
+    }
+}
+
+impl From<&Value> for Sha1 {
+    fn from(value: &Value) -> Self {
+        let mut encoded = Vec::new();
+        value
+            .encode(&mut encoded)
+            .expect("encoding to memory can't fail");
+        Sha1(sha1::Sha1::digest(&encoded).into())
     }
 }
 

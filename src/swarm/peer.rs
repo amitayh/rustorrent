@@ -44,7 +44,7 @@ pub enum Supply {
 /// full pace, and then the least recently stalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pace {
-    /// As many requests at a time as the settings allow
+    /// As many requests at a time as the config allows
     Full,
     /// One request at a time: it stalled, and has delivered nothing since
     Probe {
@@ -77,16 +77,16 @@ pub enum InFlight {
 
 impl Peer {
     /// A peer that just connected. `has` is empty: it tells us later.
-    pub fn new(addr: SocketAddr, has: PieceSet) -> Self {
+    pub fn new(addr: SocketAddr, has: PieceSet, rate_window: Duration) -> Self {
         Self {
             addr,
             has,
             our_interest: Interest::NotInterested,
             supply: Supply::ChokesUs,
-            download: RateMeter::new(),
+            download: RateMeter::new(rate_window),
             their_interest: Interest::NotInterested,
             service: Service::WeChoke,
-            upload: RateMeter::new(),
+            upload: RateMeter::new(rate_window),
         }
     }
 

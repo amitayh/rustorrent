@@ -1,5 +1,6 @@
 //! Runs a torrent, and finds peers for it.
 
+pub mod config;
 mod event_loop;
 #[cfg(test)]
 mod tests;
@@ -15,12 +16,12 @@ use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::config::Config;
 use crate::core::Sha1;
 use crate::discovery::{dht, tracker};
 use crate::metainfo::Metainfo;
 use crate::swarm::stats::Stats;
 use crate::transport::Tcp;
+use config::Config;
 use event_loop::{OpenTorrent, catch_panic};
 
 /// How many addresses can wait for the event loop. When there are more, the tracker
@@ -65,6 +66,14 @@ impl Client {
         Searching: Future<Output = ()> + Send + 'static,
     {
         ensure!(!config.tick_interval.is_zero(), "the tick interval is 0");
+        ensure!(
+            !config.tracker.first_retry.is_zero(),
+            "the wait to retry announcing is 0"
+        );
+        ensure!(
+            !config.connections.accept_retry.is_zero(),
+            "the wait to retry accepting is 0"
+        );
         // Before the files, so that nobody waits for the check to hear of a port
         // that is taken
         let transport = Tcp::bind(config.port)
@@ -79,8 +88,9 @@ impl Client {
             info_hash.clone(),
             config.peer_id.clone(),
             port,
+            config.tracker.clone(),
         );
-        let opening = spawn_blocking(move || OpenTorrent::open(&metainfo, config));
+        let opening = spawn_blocking(move || OpenTorrent::open(metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
 

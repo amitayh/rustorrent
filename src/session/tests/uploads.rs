@@ -287,13 +287,13 @@ async fn at_most_250_upload_requests_wait() {
 
 #[tokio::test(start_paused = true)]
 async fn without_a_limit_any_number_of_upload_requests_wait() {
-    let settings = SessionSettings {
+    let config = SessionConfig {
         max_upload_requests: NonZeroUsize::MAX,
-        ..SessionSettings::default()
+        ..SessionConfig::default()
     };
     let ranges = small_ranges(300);
     // With room for 64 bytes, the first block is stuck, and the others have to wait
-    let mut session = Session::with_settings(64, settings).await;
+    let mut session = Session::with_config(64, config).await;
     session.serve().await;
     session.peer_requests(&ranges).await;
     sleep(SECOND).await;
@@ -546,11 +546,11 @@ fn at_most_4_reads_go_on_even_if_they_are_cancelled() {
 #[test]
 fn without_a_limit_any_number_of_blocks_are_read_ahead() {
     with_one_blocking_thread(async {
-        let settings = SessionSettings {
+        let config = SessionConfig {
             reads_ahead: NonZeroUsize::MAX,
-            ..SessionSettings::default()
+            ..SessionConfig::default()
         };
-        let mut session = Session::with_settings(ROOMY, settings).await;
+        let mut session = Session::with_config(ROOMY, config).await;
         session.serve().await;
         let disk = SlowDisk::occupy().await;
         // Every read holds on to the store

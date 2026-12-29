@@ -5,10 +5,6 @@ use size::Size;
 use crate::core::{RollingRate, TransferRate};
 use crate::geometry::{Geometry, PieceSet};
 
-/// Rates are averages over this long, so that they follow a peer's speed but not
-/// every pause.
-const RATE_WINDOW: Duration = Duration::from_secs(10);
-
 /// How far along the torrent is, and how fast it goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stats {
@@ -30,7 +26,8 @@ pub struct Stats {
 pub struct Traffic {
     /// Since the client started, also with peers that have left
     pub bytes: u64,
-    /// An average over the last seconds, for the peers that are connected now
+    /// An average over [`rate_window`](crate::SwarmConfig::rate_window), for the peers
+    /// that are connected now
     pub rate: TransferRate,
 }
 
@@ -97,9 +94,10 @@ pub struct RateMeter {
 }
 
 impl RateMeter {
-    pub fn new() -> Self {
+    /// The rate is an average over `window`.
+    pub fn new(window: Duration) -> Self {
         Self {
-            rate: RollingRate::new(RATE_WINDOW),
+            rate: RollingRate::new(window),
             bytes: 0,
         }
     }

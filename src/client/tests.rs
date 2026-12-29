@@ -29,7 +29,7 @@ use crate::fixtures::{
     with_one_blocking_thread,
 };
 use crate::metainfo::{FileEntry, Info};
-use crate::swarm::settings::SwarmSettings;
+use crate::swarm::config::SwarmConfig;
 use crate::swarm::stats::Phase;
 use crate::transport::Tcp;
 
@@ -54,9 +54,9 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
     Config {
         port: 0,
         tick_interval,
-        swarm: SwarmSettings {
+        swarm: SwarmConfig {
             choking_interval: tick_interval,
-            ..SwarmSettings::default()
+            ..SwarmConfig::default()
         },
         ..Config::new(folder.path().into())
     }
@@ -174,6 +174,24 @@ async fn a_tick_interval_of_0_is_refused() {
     assert!(error.contains("tick interval"), "{error}");
 }
 
+#[tokio::test]
+async fn retrying_without_a_pause_is_refused() {
+    let folder = TempDir::new("client");
+    let mut announcing = config(&folder, TICK);
+    announcing.tracker.first_retry = Duration::ZERO;
+    let mut accepting = config(&folder, TICK);
+    accepting.connections.accept_retry = Duration::ZERO;
+
+    for (config, reason) in [
+        (announcing, "retry announcing"),
+        (accepting, "retry accepting"),
+    ] {
+        let error = refusal(test_metainfo(), config).await;
+        assert!(error.contains(reason), "{error}");
+    }
+    assert_untouched(&folder);
+}
+
 /// Before the files are checked, which can take long
 #[tokio::test]
 async fn a_port_that_is_taken_is_refused_before_anything_else() {
@@ -280,10 +298,8 @@ async fn a_client_that_fails_ends_by_itself_and_stop_says_why() {
     let leeching = spawn_blocking(|| {
         with_one_blocking_thread(async move {
             let folder = TempDir::with_read_only_part("client");
-            let config = Config {
-                max_concurrent_stores: NonZeroUsize::MIN,
-                ..config(&folder, TICK)
-            };
+            let mut config = config(&folder, TICK);
+            config.storage.max_concurrent_stores = NonZeroUsize::MIN;
             let leecher = start(metainfo, config).await.unwrap();
             let disk = SlowDisk::occupy().await;
             let mut stats = leecher.stats();

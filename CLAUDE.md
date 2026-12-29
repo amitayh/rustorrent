@@ -63,7 +63,7 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `SwarmSettings` and `SessionSettings`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase` and `TransferRate`.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `ConnectionConfig`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase` and `TransferRate`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
@@ -159,10 +159,10 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 1. **Decisions apart from I/O**: `Swarm` never waits, and gets the time as an argument, so tests need no network and no clock
 2. **Policy apart from bookkeeping**: `PieceOrder` and `Choker` only rank or choose. A bad one can slow the download down, but can't request a block twice or lose one
 3. **Checked once**: Numbers from a peer or a `.torrent` file are checked at the edge, and become types that can't be wrong
-4. **Dependencies point one way**: `geometry` ← `storage`, `swarm` ← `session` ← `client`
+4. **Dependencies point one way**: `core` ← `bencoding`, `message` ← `metainfo` ← `geometry` ← `storage`, `swarm` ← `session`, `discovery` ← `client`. A module uses only those to its left. Below `client`, a part gets its own config, like `SwarmConfig`, and never the whole `Config`
 5. **Bounded queues**: When the event loop falls behind, sessions wait for it, and then their peers do
 6. **Tasks have owners**: Dropping a `Client` ends all its tasks. A `CancellationToken` asks for a graceful stop
-7. **No `_` arm for events, commands, messages and settings**: A new variant makes the compiler list the places to update
+7. **No `_` arm for events, commands, messages and config enums**: A new variant makes the compiler list the places to update
 8. **A `bool` only answers a yes/no question**: a function may return one if its name asks the question, like `contains`, or if the standard library does the same, like `insert`. Arguments, fields and outcomes with names of their own are enums
 
 ## Testing Strategy
@@ -182,7 +182,7 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 ### Adding a Piece Order
 1. Add a variant to `PieceOrder` in `swarm/order.rs`, and its arm in `rank`: the lowest rank goes first
 2. Add its test to `swarm/simulation.rs`, next to `every_random_download_finishes_in_order`
-3. Select it with `SwarmSettings::piece_order`. The app uses the default settings, so `main.rs` has to set it in `Config::swarm`
+3. Select it with `SwarmConfig::piece_order`. The app uses the default config, so `main.rs` has to set it in `Config::swarm`
 
 An order that follows something that changes, such as a playback position, also needs an `Event` and a way to send it in through `Client`.
 
@@ -220,22 +220,44 @@ An order that follows something that changes, such as a playback position, also 
 
 ### Performance Profiling
 - Run `loopback_speed` before and after a change, several times each
-- Monitor upload/download rates in `Stats`. They count block data only, averaged over 10 seconds
-- Adjust the settings below
+- Monitor upload/download rates in `Stats`. They count block data only, averaged over `rate_window`
+- Adjust the config values below
 
 ## Configuration
 
-The app uses the defaults for everything but the folder. `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit. The exception is `requests_per_peer`: tens of thousands of requests at a time can end the session.
+The app uses the defaults for everything but the folder. Each part of the client has its own config in `Config`. A new value goes into one of those, unless several parts need it, like `port` and `peer_id`.
 
-`Config` in `config.rs`:
+`Duration::MAX` means never, and `NonZeroUsize::MAX` or `usize::MAX` means no limit. The exceptions:
+- `requests_per_peer`: Tens of thousands of requests at a time can end the session, unless `max_unsent_bytes` is higher too
+- `read_buffer_size`: Every session allocates this much when it starts
+- `rate_window`: Without a limit, it takes more and more memory
+- `check_threads`: Without a limit, there is a thread for each piece
+
+`Config` in `client/config.rs`:
 - `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<name>/...` for many files)
 - `port`: Server listening port (default: 6881; 0 picks a free one)
 - `peer_id`: What we call ourselves (default: random). Two clients of the same torrent need different ones, or they refuse each other. A cloned `Config` has the same one
 - `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s)
-- `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
-- `max_concurrent_stores`: The most pieces hashed and written to disk at once (default: one per core)
 
-`SwarmSettings` in `swarm/settings.rs`:
+`TrackerConfig` in `discovery/config.rs`, as `Config::tracker`:
+- `first_retry`: The wait after the first failed announce, and the shortest wait after any other (default: 15 s; 0 is an error)
+- `max_retry`: The delay between failed announces doubles up to this (default: 30 min)
+- `max_interval`: The longest wait the tracker can ask for (default: 3 h)
+- `request_timeout`: Time allowed for an announce (default: 15 s)
+- `stop_timeout`: Time allowed for the last announce, "stopped", which holds up shutdown (default: 5 s)
+- `max_answer_bytes`: The longest answer we read from the tracker (default: 1 MiB)
+
+`ConnectionConfig` in `client/config.rs`, as `Config::connections`:
+- `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
+- `accept_retry`: The wait after an error while accepting (default: 1 s; 0 is an error)
+
+`StorageConfig` in `storage/config.rs`, as `Config::storage`:
+- `max_concurrent_stores`: The most pieces hashed and written to disk at once (default: one per core)
+- `write_size`: The most bytes one write takes, but at least a block (default: 512 KiB)
+- `read_size`: How much of a piece is read at once to hash it at start (default: 256 KiB)
+- `check_threads`: How many threads hash the files at start (default: one per core)
+
+`SwarmConfig` in `swarm/config.rs`, as `Config::swarm`:
 - `requests_per_peer`: The most blocks one peer is asked for at a time (default: 64)
 - `end_game_requesters`: In end game, the most peers one block is requested from at once (default: 2)
 - `piece_order`: Which pieces to download first (default: `RarestFirst`)
@@ -244,9 +266,12 @@ The app uses the defaults for everything but the folder. `Duration::MAX` means n
 - `choking_interval`: How often to re-evaluate choking (default: 10 s)
 - `upload_slots`: How many of the fastest peers we serve, besides the random one (default: 3)
 - `rounds_per_rotation`: How many choking rounds the random peer keeps its slot (default: 3)
+- `rate_window`: Transfer rates are averages over this long (default: 10 s)
 
-`SessionSettings` in `session/settings.rs`:
+`SessionConfig` in `session/config.rs`, as `Config::session`:
 - `idle_timeout`: Disconnect a peer that sends nothing, or takes nothing of what we send, for this long (default: 4 min)
 - `keep_alive_interval`: Send a keep-alive after this long without sending anything (default: 2 min)
 - `max_upload_requests`: The most upload requests of one peer that wait; more are ignored (default: 250)
 - `reads_ahead`: The most blocks read from disk ahead of their turn to be sent (default: 4)
+- `read_buffer_size`: The most bytes one read takes from the connection, unless a message is longer (default: 256 KiB)
+- `max_unsent_bytes`: The session ends when more than this waits to be sent, besides a `Have` for every piece (default: 1 MiB)

@@ -1,7 +1,3 @@
-use sha1::Digest;
-
-use crate::{bencoding::Value, core::Encoder};
-
 #[derive(PartialEq, Clone)]
 pub struct Md5(pub [u8; 16]);
 
@@ -43,15 +39,5 @@ impl std::fmt::Debug for Sha1 {
             write!(f, "{:02x}", byte)?;
         }
         write!(f, ")")
-    }
-}
-
-impl From<&Value> for Sha1 {
-    fn from(value: &Value) -> Self {
-        let mut encoded = Vec::new();
-        value
-            .encode(&mut encoded)
-            .expect("encoding to memory can't fail");
-        Sha1(sha1::Sha1::digest(&encoded).into())
     }
 }

@@ -16,6 +16,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 
 use super::*;
+use crate::client::config::ConnectionConfig;
 use crate::core::{AsyncEncoder, PeerId, Sha1};
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, test_metainfo as one_file, three_files,
@@ -23,7 +24,7 @@ use crate::fixtures::{
 };
 use crate::message::{Message, MessageCodec, WireRange};
 use crate::metainfo::FileEntry;
-use crate::swarm::settings::SwarmSettings;
+use crate::swarm::config::SwarmConfig;
 use crate::transport::Tcp;
 
 /// For what should happen: long, so that a slow machine passes too
@@ -56,9 +57,9 @@ fn folder_with_alice() -> TempDir {
 fn config(folder: &TempDir) -> Config {
     Config {
         tick_interval: TICK,
-        swarm: SwarmSettings {
+        swarm: SwarmConfig {
             choking_interval: TICK,
-            ..SwarmSettings::default()
+            ..SwarmConfig::default()
         },
         ..Config::new(folder.path().into())
     }
@@ -67,7 +68,7 @@ fn config(folder: &TempDir) -> Config {
 /// Every loop here runs one of these, so this starts the log too.
 fn open(metainfo: &Metainfo, config: Config) -> OpenTorrent {
     Log::start();
-    OpenTorrent::open(metainfo, config).unwrap()
+    OpenTorrent::open(metainfo.clone(), config).unwrap()
 }
 
 fn assert_same_md5(path: &Path, expected: &[u8]) {
@@ -456,10 +457,8 @@ async fn seeding_is_published_without_a_tick() {
 #[tokio::test]
 async fn any_number_of_pieces_may_be_stored_at_the_same_time() {
     let folder = folder();
-    let config = Config {
-        max_concurrent_stores: NonZeroUsize::MAX,
-        ..config(&folder)
-    };
+    let mut config = config(&folder);
+    config.storage.max_concurrent_stores = NonZeroUsize::MAX;
     downloads_from_a_peer(config).await;
 }
 
@@ -516,7 +515,7 @@ async fn a_peer_that_dials_us_has_to_shake_hands_in_time() {
     let node = network.join(1);
     let addr = node.addr;
     let config = config(&folder);
-    let limit = config.connect_timeout;
+    let limit = config.connections.connect_timeout;
     let client = RunningLoop::start(open(&one_file(), config), node);
 
     let mut silent = network.join(2).dial(addr).await.unwrap();
@@ -696,7 +695,9 @@ async fn accepts_after(fail: fn() -> io::Error) {
         failures_left: AtomicUsize::new(3),
         calls: Arc::clone(&calls),
     };
-    let client = RunningLoop::start(open(&one_file(), config(&folder)), transport);
+    let mut config = config(&folder);
+    config.connections.accept_retry = 2 * SECOND;
+    let client = RunningLoop::start(open(&one_file(), config), transport);
 
     let mut peer = Peer::dial(&network.join(2), addr).await;
 
@@ -705,7 +706,7 @@ async fn accepts_after(fail: fn() -> io::Error) {
     let waits: Vec<_> = calls.windows(2).map(|calls| calls[1] - calls[0]).collect();
     assert!(waits.len() >= 3);
     assert!(
-        waits[..3].iter().all(|wait| *wait >= SECOND),
+        waits[..3].iter().all(|wait| *wait >= 2 * SECOND),
         "waited {waits:?}"
     );
     client.stop().await;
@@ -763,7 +764,7 @@ impl Greeter {
         let node = network.join(1);
         let addr = node.addr;
         let mut config = config(folder);
-        config.connect_timeout = connect_timeout;
+        config.connections.connect_timeout = connect_timeout;
         let client = RunningLoop::start(open(&one_file(), config), Greeted(node));
         Self {
             network,
@@ -822,7 +823,8 @@ async fn ends_only_its_connection(byte: u8) {
     let mut stream = greeter.dial().await;
     stream.write_u8(byte).await.unwrap();
 
-    greeter.serves_others_within(ACCEPT_RETRY).await;
+    let accept_retry = ConnectionConfig::default().accept_retry;
+    greeter.serves_others_within(accept_retry).await;
 
     let mut received = Vec::new();
     soon(stream.read_to_end(&mut received)).await.unwrap();
@@ -973,10 +975,8 @@ fn stopping_waits_for_the_complete_pieces() {
     with_one_blocking_thread(async {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
-        let config = Config {
-            max_concurrent_stores: NonZeroUsize::MIN,
-            ..config(&folder)
-        };
+        let mut config = config(&folder);
+        config.storage.max_concurrent_stores = NonZeroUsize::MIN;
         let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
 
         client.stop.cancel();
@@ -996,10 +996,8 @@ fn only_so_many_pieces_are_stored_at_the_same_time() {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
         let two = NonZeroUsize::new(2).unwrap();
-        let config = Config {
-            max_concurrent_stores: two,
-            ..config(&folder)
-        };
+        let mut config = config(&folder);
+        config.storage.max_concurrent_stores = two;
         let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
 
         // Such as the read of an upload. It waits for no more than two pieces.
@@ -1032,10 +1030,8 @@ fn a_piece_that_cant_be_written_ends_the_client() {
         let log = Log::start();
         let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
-        let config = Config {
-            max_concurrent_stores: NonZeroUsize::MIN,
-            ..config(&folder)
-        };
+        let mut config = config(&folder);
+        config.storage.max_concurrent_stores = NonZeroUsize::MIN;
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
         // The disk gets to one piece, and then it hangs
@@ -1062,10 +1058,8 @@ fn a_write_that_fails_after_the_stop_is_returned() {
         let log = Log::start();
         let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
-        let config = Config {
-            max_concurrent_stores: NonZeroUsize::MIN,
-            ..config(&folder)
-        };
+        let mut config = config(&folder);
+        config.storage.max_concurrent_stores = NonZeroUsize::MIN;
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
         client.stop.cancel();
@@ -1092,10 +1086,8 @@ fn dropping_it_leaves_no_piece_for_later() {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
         let two = NonZeroUsize::new(2).unwrap();
-        let config = Config {
-            max_concurrent_stores: two,
-            ..config(&folder)
-        };
+        let mut config = config(&folder);
+        config.storage.max_concurrent_stores = two;
         let (mut client, mut peer) = disk.holds_up(&one_file(), config).await;
 
         client.running.abort();
@@ -1210,7 +1202,7 @@ async fn busy_client(folder: &TempDir) -> (RunningLoop<Node>, Peer, [DuplexStrea
     let node = network.join(1);
     let addr = node.addr;
     let mut config = config(folder);
-    config.connect_timeout = NEVER;
+    config.connections.connect_timeout = NEVER;
     let mut client = RunningLoop::start(open(&one_file(), config), node);
 
     let (other, silent) = (network.join(2), network.join(3));

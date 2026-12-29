@@ -6,7 +6,6 @@
 
 mod bencoding;
 mod client;
-mod config;
 mod core;
 mod discovery;
 #[cfg(test)]
@@ -21,10 +20,12 @@ mod swarm;
 mod transport;
 
 pub use client::Client;
-pub use config::Config;
+pub use client::config::{Config, ConnectionConfig};
 pub use core::{PeerId, TransferRate};
+pub use discovery::config::TrackerConfig;
 pub use metainfo::Metainfo;
-pub use session::settings::SessionSettings;
+pub use session::config::SessionConfig;
+pub use storage::config::StorageConfig;
+pub use swarm::config::SwarmConfig;
 pub use swarm::order::PieceOrder;
-pub use swarm::settings::SwarmSettings;
 pub use swarm::stats::{Phase, Stats, Traffic};

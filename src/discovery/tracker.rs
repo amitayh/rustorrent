@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -10,14 +11,12 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use super::config::TrackerConfig;
 use super::request::{AnnounceEvent, AnnounceRequest};
 use super::response::{AnnounceResponse, failure_reason};
 use crate::bencoding::Value;
 use crate::core::{AsyncDecoder, PeerId, Sha1};
 use crate::swarm::stats::Stats;
-
-/// The longest answer we read from a tracker.
-const MAX_ANSWER: usize = 1024 * 1024;
 
 /// A torrent's tracker, and what we tell it about ourselves.
 #[derive(Debug, Clone)]
@@ -27,29 +26,23 @@ pub struct Tracker {
     peer_id: PeerId,
     /// Where we listen for peers
     port: u16,
-    /// The wait after the first failed announce
-    first_retry: Duration,
-    /// The delay between failed announces doubles up to this
-    max_retry: Duration,
-    /// The longest wait the tracker can ask for
-    max_interval: Duration,
-    request_timeout: Duration,
-    /// The time allowed for "stopped", which holds up shutdown
-    stop_timeout: Duration,
+    config: TrackerConfig,
 }
 
 impl Tracker {
-    pub fn new(url: Url, info_hash: Sha1, peer_id: PeerId, port: u16) -> Self {
+    pub fn new(
+        url: Url,
+        info_hash: Sha1,
+        peer_id: PeerId,
+        port: u16,
+        config: TrackerConfig,
+    ) -> Self {
         Self {
             url,
             info_hash,
             peer_id,
             port,
-            first_retry: Duration::from_secs(15),
-            max_retry: Duration::from_secs(30 * 60),
-            max_interval: Duration::from_secs(3 * 60 * 60),
-            request_timeout: Duration::from_secs(15),
-            stop_timeout: Duration::from_secs(5),
+            config,
         }
     }
 
@@ -99,7 +92,7 @@ pub async fn announce(
     if let Some(Registration { tracker_id }) = registration {
         info!("telling the tracker we stopped");
         let request = tracker.request(&stats, Some(AnnounceEvent::Stopped), tracker_id);
-        if let Err(err) = send_stopped(&client, request, tracker.stop_timeout).await {
+        if let Err(err) = send_stopped(&client, request, &tracker.config).await {
             error!("failed to tell the tracker we stopped: {err:#}");
         }
     }
@@ -113,7 +106,8 @@ async fn keep_announcing(
     found: &mpsc::Sender<SocketAddr>,
     registration: &mut Option<Registration>,
 ) {
-    let mut retry = tracker.first_retry;
+    let config = &tracker.config;
+    let mut retry = config.first_retry;
     loop {
         // "started" until the tracker has heard it
         let event = match registration {
@@ -126,7 +120,8 @@ async fn keep_announcing(
         let request = tracker.request(stats, event, tracker_id.clone());
 
         info!("announcing to the tracker...");
-        let answer = send(client, request, tracker.request_timeout)
+        let limit = config.max_answer_bytes;
+        let answer = send(client, request, config.request_timeout, limit)
             .await
             .and_then(|answer| AnnounceResponse::try_from(answer?));
         let wait = match answer {
@@ -141,7 +136,7 @@ async fn keep_announcing(
                 *registration = Some(Registration {
                     tracker_id: response.tracker_id.or(tracker_id),
                 });
-                retry = tracker.first_retry;
+                retry = config.first_retry;
                 for peer in response.peers {
                     // Nobody wants peers any more, but the tracker still wants
                     // to hear from us
@@ -153,13 +148,16 @@ async fn keep_announcing(
                 // would silence us for good
                 response
                     .interval
-                    .min(tracker.max_interval)
-                    .max(tracker.first_retry)
+                    .min(config.max_interval)
+                    .max(config.first_retry)
             }
             Err(err) => {
                 error!("announce failed, retrying in {retry:?}: {err:#}");
                 let wait = retry;
-                retry = retry.saturating_mul(2).min(tracker.max_retry);
+                retry = retry
+                    .saturating_mul(2)
+                    .min(config.max_retry)
+                    .max(config.first_retry);
                 wait
             }
         };
@@ -172,9 +170,10 @@ async fn keep_announcing(
 async fn send_stopped(
     client: &reqwest::Client,
     request: AnnounceRequest,
-    timeout: Duration,
+    config: &TrackerConfig,
 ) -> Result<()> {
-    let _ = send(client, request, timeout).await?;
+    let limit = config.max_answer_bytes;
+    let _ = send(client, request, config.stop_timeout, limit).await?;
     Ok(())
 }
 
@@ -185,6 +184,7 @@ async fn send(
     client: &reqwest::Client,
     request: AnnounceRequest,
     timeout: Duration,
+    max_answer_bytes: NonZeroUsize,
 ) -> Result<io::Result<Value>> {
     let exchange = async {
         let mut response = client
@@ -199,8 +199,8 @@ async fn send(
             .await
             .map_err(reqwest::Error::without_url)?
         {
-            if body.len() + chunk.len() > MAX_ANSWER {
-                bail!("the tracker's answer is over {MAX_ANSWER} bytes");
+            if body.len() + chunk.len() > max_answer_bytes.get() {
+                bail!("the tracker's answer is over {max_answer_bytes} bytes");
             }
             body.extend_from_slice(&chunk);
         }
@@ -232,6 +232,7 @@ mod tests {
 
     const PEER: &str = "1.2.3.4:1234";
     const OTHER_PEER: &str = "5.6.7.8:5678";
+    const PORT: u16 = 6881;
     const SHORT: Duration = Duration::from_millis(50);
     /// For what should happen: long, so that a starved machine passes too
     const PATIENCE: Duration = Duration::from_secs(10);
@@ -281,12 +282,30 @@ mod tests {
             .await;
     }
 
-    fn tracker(server: &MockServer, path: &str) -> Tracker {
-        let url = Url::parse(&format!("{}{path}", server.uri())).unwrap();
-        Tracker {
+    /// Retries soon
+    fn config() -> TrackerConfig {
+        TrackerConfig {
             first_retry: SHORT,
-            ..Tracker::new(url, Sha1([1; 20]), PeerId([b'p'; 20]), 6881)
+            ..TrackerConfig::default()
         }
+    }
+
+    fn tracker_at(url: &str, config: TrackerConfig) -> Tracker {
+        Tracker::new(
+            url.parse().unwrap(),
+            Sha1([1; 20]),
+            PeerId([b'p'; 20]),
+            PORT,
+            config,
+        )
+    }
+
+    fn tracker(server: &MockServer, path: &str) -> Tracker {
+        tracker_at(&format!("{}{path}", server.uri()), config())
+    }
+
+    fn tracker_with(server: &MockServer, config: TrackerConfig) -> Tracker {
+        tracker_at(&format!("{}/announce", server.uri()), config)
     }
 
     struct Announcing {
@@ -373,10 +392,11 @@ mod tests {
         let server = MockServer::start().await;
         answer_once(&server, peers(600).set_delay(Duration::from_secs(10))).await;
         answer(&server, peers(600)).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             request_timeout: Duration::from_millis(200),
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let mut announcing = Announcing::start(tracker, 100, 8);
 
@@ -410,10 +430,11 @@ mod tests {
     async fn an_interval_of_zero_waits_for_the_first_retry_delay() {
         let server = MockServer::start().await;
         answer(&server, peers(0)).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             first_retry: Duration::from_millis(500),
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let announcing = Announcing::start(tracker, 100, 8);
         wait_for_requests(&server, 1).await;
@@ -427,10 +448,11 @@ mod tests {
     async fn the_retry_delay_doubles() {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             first_retry: Duration::from_millis(100),
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let announcing = Announcing::start(tracker, 100, 8);
         // Announces at 0, 100 and 300 ms, and next at 700 ms
@@ -466,10 +488,11 @@ mod tests {
         let server = MockServer::start().await;
         answer_once(&server, peers(600)).await;
         answer(&server, peers(600).set_delay(Duration::from_secs(10))).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             stop_timeout: Duration::from_millis(100),
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let mut announcing = Announcing::start(tracker, 100, 8);
         announcing.next_peer().await;
@@ -494,10 +517,11 @@ mod tests {
     async fn stopping_interrupts_a_retry_delay() {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             first_retry: Duration::from_secs(60),
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let announcing = Announcing::start(tracker, 100, 8);
         wait_for_requests(&server, 1).await;
@@ -563,17 +587,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_config_says_how_long_an_answer_may_be() {
+        let body = b"d8:intervali600e5:peers6:\x01\x02\x03\x04\x04\xD2e";
+        let with_limit = |max_answer_bytes| TrackerConfig {
+            max_answer_bytes,
+            ..config()
+        };
+        for limit in [body.len(), usize::MAX] {
+            let server = MockServer::start().await;
+            answer(&server, raw(body)).await;
+            let config = with_limit(NonZeroUsize::new(limit).unwrap());
+            let mut announcing = Announcing::start(tracker_with(&server, config), 100, 8);
+
+            assert_eq!(announcing.next_peer().await, PEER.parse().unwrap());
+            assert_eq!(queries(&server).await.len(), 1);
+            announcing.stop().await;
+        }
+
+        let server = MockServer::start().await;
+        answer(&server, raw(body)).await;
+        let config = with_limit(NonZeroUsize::new(body.len() - 1).unwrap());
+        let mut announcing = Announcing::start(tracker_with(&server, config), 100, 8);
+
+        wait_for_requests(&server, 2).await;
+        assert!(announcing.found.try_recv().is_err(), "it read the answer");
+        announcing.stop().await;
+    }
+
+    #[tokio::test]
     async fn gives_up_on_an_endless_answer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/announce", listener.local_addr().unwrap());
-        let url = url.parse().unwrap();
-        let tracker = Tracker {
-            first_retry: SHORT,
+        let config = TrackerConfig {
             // Longer than we wait for the next announce
             request_timeout: Duration::from_secs(60),
-            ..Tracker::new(url, Sha1([1; 20]), PeerId([b'p'; 20]), 6881)
+            ..config()
         };
-        let announcing = Announcing::start(tracker, 100, 8);
+        let announcing = Announcing::start(tracker_at(&url, config), 100, 8);
 
         let (mut connection, _) = listener.accept().await.unwrap();
         let endless = tokio::spawn(async move {
@@ -621,10 +671,14 @@ mod tests {
     async fn say_stopped(response: ResponseTemplate) -> Result<()> {
         let server = MockServer::start().await;
         answer(&server, response).await;
-        let request =
-            tracker(&server, "/announce").request(&stats(0).1, Some(AnnounceEvent::Stopped), None);
+        let config = TrackerConfig {
+            stop_timeout: PATIENCE,
+            ..config()
+        };
+        let tracker = tracker_with(&server, config);
+        let request = tracker.request(&stats(0).1, Some(AnnounceEvent::Stopped), None);
 
-        send_stopped(&reqwest::Client::new(), request, PATIENCE).await
+        send_stopped(&reqwest::Client::new(), request, &tracker.config).await
     }
 
     #[tokio::test]
@@ -704,16 +758,35 @@ mod tests {
     async fn the_retry_delay_stops_growing() {
         let server = MockServer::start().await;
         answer(&server, ResponseTemplate::new(500)).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             max_retry: SHORT * 2,
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let announcing = Announcing::start(tracker, 100, 8);
         // Capped, the tenth comes after 850 ms. Still doubling, after 25 s
         timeout(Duration::from_secs(5), wait_for_requests(&server, 10))
             .await
             .expect("the delay kept growing");
+        announcing.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_retry_delay_never_gets_shorter_than_the_first() {
+        let server = MockServer::start().await;
+        answer(&server, ResponseTemplate::new(500)).await;
+        let config = TrackerConfig {
+            first_retry: Duration::from_millis(500),
+            max_retry: Duration::ZERO,
+            ..config()
+        };
+
+        let announcing = Announcing::start(tracker_with(&server, config), 100, 8);
+        wait_for_requests(&server, 2).await;
+        sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(queries(&server).await.len(), 2);
         announcing.stop().await;
     }
 
@@ -734,10 +807,11 @@ mod tests {
     async fn the_interval_has_a_limit() {
         let server = MockServer::start().await;
         answer(&server, peers(i64::MAX)).await;
-        let tracker = Tracker {
+        let config = TrackerConfig {
             max_interval: SHORT * 2,
-            ..tracker(&server, "/announce")
+            ..config()
         };
+        let tracker = tracker_with(&server, config);
 
         let announcing = Announcing::start(tracker, 100, 8);
 
@@ -765,7 +839,14 @@ mod tests {
         let url = Url::parse(&format!("{}/announce", server.uri())).unwrap();
         let mut info_hash = [b' '; 20];
         info_hash[0] = b'+';
-        let tracker = Tracker::new(url, Sha1(info_hash), PeerId([b' '; 20]), 6881);
+        let peer_id = PeerId([b' '; 20]);
+        let tracker = Tracker::new(
+            url,
+            Sha1(info_hash),
+            peer_id,
+            PORT,
+            TrackerConfig::default(),
+        );
 
         let announcing = Announcing::start(tracker, 100, 8);
         let queries = wait_for_requests(&server, 1).await;

@@ -1,9 +1,7 @@
 use std::io;
-use std::num::NonZero;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread::available_parallelism;
 
 use anyhow::Result;
 use sha1::Digest;
@@ -13,14 +11,8 @@ use crate::core::Sha1;
 use crate::geometry::{ByteRange, Geometry, PieceIndex, PieceSet};
 use crate::metainfo::Info;
 use crate::piece_data::PieceData;
+use crate::storage::config::StorageConfig;
 use crate::storage::{Contents, TorrentFiles};
-
-/// The most bytes one write takes. One write per block is several times slower
-/// when many threads write at once, and one per piece copies the whole piece.
-const WRITE_SIZE: usize = 512 * 1024;
-
-/// How much of a piece is read at once to hash it.
-const READ_SIZE: usize = 256 * 1024;
 
 /// The torrent's pieces on disk.
 ///
@@ -31,6 +23,7 @@ pub struct PieceStore {
     geometry: Arc<Geometry>,
     /// The hash of each piece, from the metainfo
     piece_hashes: Vec<Sha1>,
+    config: StorageConfig,
 }
 
 /// What [`PieceStore::store`] did with a piece.
@@ -47,12 +40,18 @@ impl PieceStore {
     /// already there by hashing them. Files that are missing are created.
     ///
     /// `geometry` must be made from the same `info`.
-    pub fn open(info: &Info, geometry: Arc<Geometry>, folder: &Path) -> Result<(Self, PieceSet)> {
-        let (files, contents) = TorrentFiles::open_or_create(info, folder)?;
+    pub fn open(
+        info: Info,
+        geometry: Arc<Geometry>,
+        folder: &Path,
+        config: StorageConfig,
+    ) -> Result<(Self, PieceSet)> {
+        let (files, contents) = TorrentFiles::open_or_create(&info, folder)?;
         let store = Self {
             files,
             geometry,
-            piece_hashes: info.piece_hashes.clone(),
+            piece_hashes: info.piece_hashes,
+            config,
         };
         let have = match contents {
             Contents::New => store.geometry.no_pieces(),
@@ -72,9 +71,10 @@ impl PieceStore {
         }
 
         let mut position = self.geometry.piece_position(piece);
-        let mut buffer = Vec::with_capacity(WRITE_SIZE.min(self.geometry.piece_size(piece)));
+        let write_size = self.config.write_size;
+        let mut buffer = Vec::with_capacity(write_size.min(self.geometry.piece_size(piece)));
         for data in data.blocks() {
-            if buffer.len() + data.len() > WRITE_SIZE {
+            if buffer.len() + data.len() > write_size {
                 self.files.write_at(&buffer, position)?;
                 position += buffer.len() as u64;
                 buffer.clear();
@@ -93,12 +93,10 @@ impl PieceStore {
         Ok(data.into())
     }
 
-    /// Hashes every piece on disk, on all cores.
+    /// Hashes every piece on disk, on several threads.
     fn find_valid_pieces(&self) -> io::Result<PieceSet> {
         let total_pieces = self.geometry.total_pieces();
-        let threads = available_parallelism()
-            .map_or(1, NonZero::get)
-            .min(total_pieces);
+        let threads = self.config.check_threads.get().min(total_pieces);
         // A thread takes the next piece whenever it is done with one, so a slow
         // thread holds up only the piece it has
         let next = AtomicUsize::new(0);
@@ -122,7 +120,10 @@ impl PieceStore {
     /// Takes pieces from `next` until there are none left. Returns the ones
     /// that match their hash.
     fn check_pieces(&self, next: &AtomicUsize) -> io::Result<Vec<PieceIndex>> {
-        let mut buffer = vec![0; READ_SIZE];
+        let first = self.geometry.piece(0).expect("a torrent has a piece");
+        // No piece is longer than the first
+        let longest = self.geometry.piece_size(first);
+        let mut buffer = vec![0; self.config.read_size.get().min(longest)];
         let mut valid = Vec::new();
         while let Some(piece) = self.geometry.piece(next.fetch_add(1, Ordering::Relaxed)) {
             let hash = self.hash_on_disk(piece, &mut buffer).inspect_err(|_| {
@@ -156,6 +157,7 @@ impl PieceStore {
 #[cfg(test)]
 mod tests {
     use std::fs::{File, Permissions};
+    use std::num::NonZeroUsize;
     use std::os::unix::fs::{FileExt, PermissionsExt};
     use std::path::PathBuf;
 
@@ -193,8 +195,13 @@ mod tests {
     }
 
     fn open(info: &Info, folder: &Path) -> Opened {
+        open_with(info, folder, StorageConfig::default())
+    }
+
+    fn open_with(info: &Info, folder: &Path, config: StorageConfig) -> Opened {
         let geometry = Arc::new(Geometry::new(info).unwrap());
-        let (store, have) = PieceStore::open(info, Arc::clone(&geometry), folder).unwrap();
+        let (store, have) =
+            PieceStore::open(info.clone(), Arc::clone(&geometry), folder, config).unwrap();
         Opened {
             store,
             geometry,
@@ -302,7 +309,8 @@ mod tests {
         let (folder, path) = folder_with("store-larger", &contents);
         let info = test_metainfo().info;
         let geometry = Arc::new(Geometry::new(&info).unwrap());
-        assert!(PieceStore::open(&info, geometry, folder.path()).is_err());
+        let config = StorageConfig::default();
+        assert!(PieceStore::open(info, geometry, folder.path(), config).is_err());
         assert!(
             std::fs::read(&path).unwrap() == contents,
             "file has changed"
@@ -368,11 +376,11 @@ mod tests {
     #[test]
     fn stores_and_finds_long_pieces() {
         // Not a multiple of the size of a block, a write or a read
-        const PIECE_LENGTH: usize = 2 * WRITE_SIZE + 5000;
-        let source: Vec<u8> = (0..2 * PIECE_LENGTH + 100_000)
+        let piece_length = 2 * StorageConfig::default().write_size + 5000;
+        let source: Vec<u8> = (0..2 * piece_length + 100_000)
             .map(|index| (index * index / 1000) as u8)
             .collect();
-        let info = one_file(&source, PIECE_LENGTH);
+        let info = one_file(&source, piece_length);
         let folder = TempDir::new("store-long");
         let pieces = open(&info, folder.path());
         for index in [2, 0, 1] {
@@ -380,6 +388,31 @@ mod tests {
         }
         assert!(std::fs::read(folder.path().join(ALICE)).unwrap() == source);
         assert_eq!(open(&info, folder.path()).have, [0, 1, 2]);
+    }
+
+    #[test]
+    fn stores_and_finds_the_pieces_whatever_the_config() {
+        let info = three_files().info;
+        for (write_size, read_size, check_threads) in [
+            (0, 1, 1),
+            (20_000, 20_000, 2),
+            (usize::MAX, usize::MAX, usize::MAX),
+        ] {
+            let non_zero = |size| NonZeroUsize::new(size).unwrap();
+            let config = StorageConfig {
+                write_size,
+                read_size: non_zero(read_size),
+                check_threads: non_zero(check_threads),
+                ..StorageConfig::default()
+            };
+            let folder = TempDir::new("store-config");
+            let pieces = open_with(&info, folder.path(), config.clone());
+            for index in [5, 0, 1, 3] {
+                assert_eq!(pieces.store(index, &alice()).unwrap(), Verdict::Stored);
+            }
+            let have = open_with(&info, folder.path(), config.clone()).have;
+            assert_eq!(have, [0, 1, 3, 5], "with {config:?}");
+        }
     }
 
     #[test]

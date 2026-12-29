@@ -12,10 +12,6 @@ use crate::session::uploads::UploadRequest;
 use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{Event, FromPeer, SessionId};
 
-/// Room for several blocks, so that one read takes many at once, rather than a
-/// block in several reads
-const READ_BUFFER_SIZE: usize = 256 * 1024;
-
 /// Passes on what the peer sends, until it stops making sense or there is no more.
 ///
 /// Waits while `events` is full, and then the peer has to wait too. Never waits for
@@ -32,11 +28,12 @@ where
 {
     let geometry = &context.geometry;
     let codec = MessageCodec::new(geometry.max_message_size());
-    let mut messages = FramedRead::with_capacity(stream, codec, READ_BUFFER_SIZE);
+    let buffer_size = context.config.read_buffer_size;
+    let mut messages = FramedRead::with_capacity(stream, codec, buffer_size);
     loop {
         // The time starts when we are ready for the next message, so waiting for
         // `events` doesn't count
-        let message = match timeout(context.settings.idle_timeout, messages.next()).await {
+        let message = match timeout(context.config.idle_timeout, messages.next()).await {
             Ok(Some(Ok(message))) => message,
             Ok(Some(Err(err))) => return SessionEnd::Io(err),
             Ok(None) => return SessionEnd::PeerClosed,

@@ -18,11 +18,6 @@ use crate::session::uploads::{UploadRequest, Uploads};
 use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{SessionId, ToPeer};
 
-/// The most bytes from the swarm that may wait to be sent to a peer, besides a `Have`
-/// for every piece. A peer that reads never gets near this, unless `requests_per_peer`
-/// is in the tens of thousands.
-const MAX_WAITING_BYTES: usize = 1024 * 1024;
-
 /// The bytes that a `Have` takes on the wire
 const HAVE_SIZE: usize = 9;
 
@@ -59,7 +54,7 @@ where
         Ok(end) => end,
         Err(err) => {
             debug!("{id:?} failed to write: {err}");
-            leave_to_reader(err, to_peer, context.settings.idle_timeout).await
+            leave_to_reader(err, to_peer, context.config.idle_timeout).await
         }
     }
 }
@@ -79,20 +74,21 @@ where
     let SessionContext {
         geometry,
         store,
-        settings,
+        config,
     } = context;
-    let max_waiting_bytes = MAX_WAITING_BYTES + HAVE_SIZE * geometry.total_pieces();
+    let haves = HAVE_SIZE * geometry.total_pieces();
+    let max_waiting_bytes = config.max_unsent_bytes.saturating_add(haves);
     let mut messages = Vec::new();
     let mut uploads = Uploads::WeChoke;
     // The peer knows that we have these pieces
     let mut announced = geometry.no_pieces();
-    let max_reads = settings.reads_ahead.get().min(Semaphore::MAX_PERMITS);
+    let max_reads = config.reads_ahead.get().min(Semaphore::MAX_PERMITS);
     let reads = Arc::new(Semaphore::new(max_reads));
     let mut failed_read_level = Level::Warn;
     loop {
         let deadline = match outbox.progress {
-            Progress::Quiet { since } => since.checked_add(settings.keep_alive_interval),
-            Progress::Sending { since } => since.checked_add(settings.idle_timeout),
+            Progress::Quiet { since } => since.checked_add(config.keep_alive_interval),
+            Progress::Sending { since } => since.checked_add(config.idle_timeout),
         };
         tokio::select! {
             // Sending comes first, so that the swarm's last messages still go out
@@ -145,7 +141,7 @@ where
             Some(request) = upload_requests.recv() => match request {
                 UploadRequest::Add(range) => {
                     if announced.contains(range.piece()) && outbox.block() != Some(range) {
-                        uploads.add(range, settings.max_upload_requests);
+                        uploads.add(range, config.max_upload_requests);
                     }
                 }
                 UploadRequest::Cancel(range) => uploads.cancel(range),

@@ -19,10 +19,10 @@ use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
 use super::Swarm;
+use super::config::SwarmConfig;
 use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::order::PieceOrder;
 use super::peer::Interest;
-use super::settings::SwarmSettings;
 use super::stats::Phase;
 use crate::geometry::tests::geometry;
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
@@ -118,13 +118,13 @@ impl Simulation {
             storing: rng.random_range(1..=3),
         };
         let first_piece = geometry.piece(0).unwrap();
-        let settings = SwarmSettings {
+        let config = SwarmConfig {
             requests_per_peer: NonZeroUsize::new(limits.requests_per_peer).unwrap(),
             end_game_requesters: NonZeroUsize::new(limits.end_game_requesters).unwrap(),
             piece_order: order,
             max_storing_bytes: limits.storing * geometry.piece_size(first_piece),
             stall_timeout: STALL_TIMEOUT,
-            ..SwarmSettings::default()
+            ..SwarmConfig::default()
         };
         let now = Instant::now();
         Self {
@@ -132,7 +132,7 @@ impl Simulation {
             order,
             swarm: Swarm::new(
                 Arc::clone(&geometry),
-                settings,
+                config,
                 geometry.no_pieces(),
                 StdRng::seed_from_u64(seed),
                 now,
@@ -588,7 +588,7 @@ struct Rules {
     cases: Vec<Case>,
 }
 
-/// As in the settings, but `storing` is in pieces.
+/// As in the config, but `storing` is in pieces.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     requests_per_peer: usize,
@@ -613,7 +613,7 @@ enum Pipeline {
     Closed,
     /// One: it stalled, and has neither delivered nor unchoked us since
     Probe,
-    /// As many as the settings allow
+    /// As many as the config allows
     Full,
 }
 

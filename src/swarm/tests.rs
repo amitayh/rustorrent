@@ -8,9 +8,9 @@ use rand::rngs::StdRng;
 use tokio::time::Instant;
 
 use super::Swarm;
+use super::config::SwarmConfig;
 use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::piece_states::tests::{At, data};
-use super::settings::SwarmSettings;
 use super::stats::{Phase, Stats, Traffic};
 use crate::core::TransferRate;
 use crate::geometry::tests::{geometry, pieces_at};
@@ -32,19 +32,19 @@ struct Client {
 
 impl Client {
     /// For a torrent of `pieces` pieces with `blocks` blocks each
-    fn new((pieces, blocks): (usize, usize), have: &[usize], settings: SwarmSettings) -> Self {
+    fn new((pieces, blocks): (usize, usize), have: &[usize], config: SwarmConfig) -> Self {
         let piece_length = blocks * BLOCK_SIZE as usize;
         let geometry = geometry(piece_length, pieces, &[pieces * piece_length]);
-        Self::with_geometry(geometry, have, settings)
+        Self::with_geometry(geometry, have, config)
     }
 
-    fn with_geometry(geometry: Geometry, have: &[usize], settings: SwarmSettings) -> Self {
+    fn with_geometry(geometry: Geometry, have: &[usize], config: SwarmConfig) -> Self {
         let geometry = Arc::new(geometry);
         let now = Instant::now();
         Self {
             swarm: Swarm::new(
                 Arc::clone(&geometry),
-                settings,
+                config,
                 pieces_at(&geometry, have),
                 StdRng::seed_from_u64(0),
                 now,
@@ -56,17 +56,17 @@ impl Client {
     }
 
     /// Has no pieces yet, and asks a peer for as many blocks as it can
-    fn with_default_settings(torrent: (usize, usize)) -> Self {
-        Self::new(torrent, &[], SwarmSettings::default())
+    fn with_default_config(torrent: (usize, usize)) -> Self {
+        Self::new(torrent, &[], SwarmConfig::default())
     }
 
     /// Has no pieces yet, and asks a peer for at most `requests` blocks at a time
     fn with_requests_per_peer(requests: usize, torrent: (usize, usize)) -> Self {
-        let settings = SwarmSettings {
+        let config = SwarmConfig {
             requests_per_peer: non_zero(requests),
-            ..SwarmSettings::default()
+            ..SwarmConfig::default()
         };
-        Self::new(torrent, &[], settings)
+        Self::new(torrent, &[], config)
     }
 
     fn handle(&mut self, event: Event) -> Vec<Command> {
@@ -204,7 +204,7 @@ fn non_zero(value: usize) -> NonZeroUsize {
 
 #[test]
 fn address_is_dialed_once_while_dialing_or_connected() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let a = client.ids.next_id();
     let dial = [Command::Dial(ADDR)];
     assert_eq!(client.handle(Event::PeerFound(ADDR)), dial);
@@ -223,7 +223,7 @@ fn address_is_dialed_once_while_dialing_or_connected() {
 
 #[test]
 fn address_is_dialed_again_when_found_after_it_failed() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     client.handle(Event::PeerFound(ADDR));
 
     assert_eq!(client.handle(Event::DialFailed(ADDR)), []);
@@ -232,7 +232,7 @@ fn address_is_dialed_again_when_found_after_it_failed() {
 
 #[test]
 fn address_of_a_peer_that_dialed_us_is_not_dialed_while_any_session_has_it() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let [a, b] = [client.connect(&[]), client.connect(&[])];
     assert_eq!(client.handle(Event::PeerFound(ADDR)), []);
 
@@ -245,7 +245,7 @@ fn address_of_a_peer_that_dialed_us_is_not_dialed_while_any_session_has_it() {
 
 #[test]
 fn our_bitfield_is_the_first_message() {
-    let mut client = Client::new((3, 1), &[0, 2], SwarmSettings::default());
+    let mut client = Client::new((3, 1), &[0, 2], SwarmConfig::default());
     let a = client.ids.next_id();
     assert_eq!(
         client.handle(Event::Connected(a, ADDR)),
@@ -255,7 +255,7 @@ fn our_bitfield_is_the_first_message() {
 
 #[test]
 fn no_bitfield_is_sent_when_we_have_nothing() {
-    let mut client = Client::with_default_settings((3, 1));
+    let mut client = Client::with_default_config((3, 1));
     let a = client.ids.next_id();
     assert_eq!(client.handle(Event::Connected(a, ADDR)), []);
 }
@@ -264,7 +264,7 @@ fn no_bitfield_is_sent_when_we_have_nothing() {
 
 #[test]
 fn interest_is_sent_once() {
-    let mut client = Client::with_default_settings((3, 1));
+    let mut client = Client::with_default_config((3, 1));
     let [a, b] = [client.connect(&[]), client.connect(&[])];
     assert_eq!(client.have(a, 1), [interested(a)]);
     assert_eq!(client.have(a, 0), []);
@@ -276,7 +276,7 @@ fn interest_is_sent_once() {
 
 #[test]
 fn we_are_not_interested_in_pieces_we_have() {
-    let mut client = Client::new((3, 1), &[0, 1], SwarmSettings::default());
+    let mut client = Client::new((3, 1), &[0, 1], SwarmConfig::default());
     let a = client.connect(&[]);
     assert_eq!(client.have(a, 0), []);
     assert_eq!(client.bitfield(a, &[0, 1]), []);
@@ -285,7 +285,7 @@ fn we_are_not_interested_in_pieces_we_have() {
 
 #[test]
 fn interest_is_withdrawn_when_a_peer_has_nothing_left_for_us() {
-    let mut client = Client::with_default_settings((3, 1));
+    let mut client = Client::with_default_config((3, 1));
     let [a, b] = [client.connect(&[0]), client.connect(&[0, 1])];
     client.unchoke(a);
     // We still need the piece until it is verified
@@ -310,7 +310,7 @@ fn interest_is_withdrawn_when_a_peer_has_nothing_left_for_us() {
 
 #[test]
 fn unchoke_fills_the_pipeline_and_a_delivery_frees_one_slot() {
-    let mut client = Client::with_default_settings((1, 100));
+    let mut client = Client::with_default_config((1, 100));
     let a = client.connect(&[0]);
 
     let first_64: Vec<_> = (0..64).map(|index| client.request(a, (0, index))).collect();
@@ -410,7 +410,7 @@ fn pieces_of_a_peer_that_left_do_not_count() {
 
 #[test]
 fn complete_piece_is_stored_and_then_announced_to_everyone() {
-    let mut client = Client::with_default_settings((2, 2));
+    let mut client = Client::with_default_config((2, 2));
     let [a, b, c] = [
         client.connect(&[0]),
         client.connect(&[]),
@@ -461,11 +461,11 @@ fn pieces_waiting_for_the_disk_hold_back_new_ones() {
     let piece_length = 2 * BLOCK_SIZE as usize;
     // Room for less than one piece still lets one wait
     for (max_storing_bytes, max_storing) in [(1, 1), (piece_length, 1), (3 * piece_length - 1, 2)] {
-        let settings = SwarmSettings {
+        let config = SwarmConfig {
             max_storing_bytes,
-            ..SwarmSettings::default()
+            ..SwarmConfig::default()
         };
-        let mut client = Client::new((4, 2), &[], settings);
+        let mut client = Client::new((4, 2), &[], config);
         // A peer for each of the first pieces, and nobody has the last
         let peers = [0, 1, 2].map(|piece| client.connect(&[piece]));
         for (piece, peer) in peers.into_iter().enumerate().take(max_storing) {
@@ -501,7 +501,7 @@ fn idle_peer_gets_the_blocks_of_a_peer_that_stops_serving_us() {
     ];
     for ending in endings {
         // Nobody has piece 1, so there is no end game
-        let mut client = Client::with_default_settings((2, 3));
+        let mut client = Client::with_default_config((2, 3));
         let [a, b] = [client.connect(&[0]), client.connect(&[0])];
         client.unchoke(a);
         assert_eq!(client.unchoke(b), []);
@@ -523,7 +523,7 @@ fn idle_peer_gets_the_blocks_of_a_peer_that_stops_serving_us() {
 
 #[test]
 fn copies_start_once_the_last_block_is_requested() {
-    let mut client = Client::with_default_settings((2, 2));
+    let mut client = Client::with_default_config((2, 2));
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     assert_eq!(
         client.unchoke(a),
@@ -548,7 +548,7 @@ fn copies_start_once_the_last_block_is_requested() {
 
 #[test]
 fn no_copies_while_some_piece_has_no_peer() {
-    let mut client = Client::with_default_settings((2, 2));
+    let mut client = Client::with_default_config((2, 2));
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.unchoke(a);
     assert_eq!(client.unchoke(b), []);
@@ -597,7 +597,7 @@ fn losing_copy_is_cancelled_and_its_slot_is_used_again() {
 
 #[test]
 fn peer_that_leaves_in_end_game_makes_room_for_another_copy() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
     assert_eq!(client.unchoke(a), [client.request(a, (0, 0))]);
     assert_eq!(client.unchoke(b), [client.request(b, (0, 0))]);
@@ -610,7 +610,7 @@ fn peer_that_leaves_in_end_game_makes_room_for_another_copy() {
 
 #[test]
 fn piece_that_is_corrupt_after_its_peers_left_goes_on_with_a_new_one() {
-    let mut client = Client::with_default_settings((1, 2));
+    let mut client = Client::with_default_config((1, 2));
     let a = client.connect(&[0]);
     // All of it, so this is end game
     let both = |id, client: &Client| [client.request(id, (0, 0)), client.request(id, (0, 1))];
@@ -646,7 +646,7 @@ fn slow_peer_that_keeps_delivering_is_asked_for_each_block_once() {
 #[test]
 fn blocks_of_a_stalled_peer_go_to_another() {
     // Nobody has piece 1, so there is no end game
-    let mut client = Client::with_default_settings((2, 2));
+    let mut client = Client::with_default_config((2, 2));
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.unchoke(a);
     assert_eq!(client.unchoke(b), []);
@@ -670,7 +670,7 @@ fn blocks_of_a_stalled_peer_go_to_another() {
 #[test]
 fn stalled_peer_that_leaves_takes_no_block_from_another() {
     // Nobody has piece 1, so there is no end game
-    let mut client = Client::with_default_settings((2, 1));
+    let mut client = Client::with_default_config((2, 1));
     let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
     client.unchoke(a);
     client.unchoke(b);
@@ -735,7 +735,7 @@ fn stalled_peer_that_chokes_us_starts_over() {
 
 #[test]
 fn time_with_nothing_in_flight_does_not_count_towards_a_stall() {
-    let mut client = Client::with_default_settings((3, 1));
+    let mut client = Client::with_default_config((3, 1));
     let a = client.connect(&[]);
     client.unchoke(a);
     assert_eq!(client.wait(100), []);
@@ -758,7 +758,7 @@ fn time_with_nothing_in_flight_does_not_count_towards_a_stall() {
 
 #[test]
 fn another_request_does_not_restart_the_clock() {
-    let mut client = Client::with_default_settings((3, 1));
+    let mut client = Client::with_default_config((3, 1));
     let a = client.connect(&[0]);
     client.unchoke(a);
     assert_eq!(client.wait(20), []);
@@ -777,7 +777,7 @@ fn another_request_does_not_restart_the_clock() {
 
 #[test]
 fn cancelled_copy_does_not_restart_the_clock() {
-    let mut client = Client::with_default_settings((1, 2));
+    let mut client = Client::with_default_config((1, 2));
     let a = client.connect(&[0]);
     client.unchoke(a);
     client.wait(20);
@@ -802,7 +802,7 @@ fn cancelled_copy_does_not_restart_the_clock() {
 
 #[test]
 fn copies_go_to_the_fastest_peer() {
-    let mut client = Client::with_default_settings((4, 1));
+    let mut client = Client::with_default_config((4, 1));
     let slow = [client.connect(&[1]), client.connect(&[2])];
     let fast = client.connect(&[0]);
     for id in [slow[0], slow[1], fast] {
@@ -829,12 +829,12 @@ fn copies_go_to_the_fastest_peer() {
 
 #[test]
 fn stalled_peer_goes_last_even_if_it_was_the_fastest() {
-    let settings = SwarmSettings {
+    let config = SwarmConfig {
         stall_timeout: Duration::from_secs(3),
-        ..SwarmSettings::default()
+        ..SwarmConfig::default()
     };
     // Nobody has piece 1, so there is no end game
-    let mut client = Client::new((2, 3), &[], settings);
+    let mut client = Client::new((2, 3), &[], config);
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.unchoke(a);
     client.unchoke(b);
@@ -856,7 +856,7 @@ fn stalled_peer_goes_last_even_if_it_was_the_fastest() {
 fn recovered_peer_is_asked_again_however_many_dead_ones_there_are() {
     for total_dead in [1, 4] {
         // Nobody has piece 1, so there is no end game
-        let mut client = Client::with_default_settings((2, 1));
+        let mut client = Client::with_default_config((2, 1));
         let peers: Vec<_> = (0..=total_dead).map(|_| client.connect(&[0])).collect();
         for id in &peers {
             client.unchoke(*id);
@@ -886,7 +886,7 @@ fn recovered_peer_is_asked_again_however_many_dead_ones_there_are() {
 
 #[test]
 fn recovered_peer_is_asked_again_in_end_game() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let [d1, d2, alive] = [(); 3].map(|()| client.connect(&[0]));
     assert_eq!(client.unchoke(d1), [client.request(d1, (0, 0))]);
     assert_eq!(client.unchoke(alive), [client.request(alive, (0, 0))]);
@@ -923,7 +923,7 @@ fn recovered_peer_is_asked_again_in_end_game() {
 
 #[test]
 fn round_only_tells_the_peers_for_whom_it_changes_something() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let [a, b, c] = [(); 3].map(|()| client.connect(&[]));
     assert_eq!(client.interested(b), []);
     assert_eq!(client.interested(c), []);
@@ -939,7 +939,7 @@ fn round_only_tells_the_peers_for_whom_it_changes_something() {
 
 #[test]
 fn peer_keeps_its_slot_until_the_round_after_it_lost_interest() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let a = client.connect(&[]);
     client.interested(a);
     assert_eq!(client.wait(10), [unchoke(a)]);
@@ -957,7 +957,7 @@ fn peer_keeps_its_slot_until_the_round_after_it_lost_interest() {
 
 #[test]
 fn rounds_go_by_the_time_and_not_by_the_number_of_ticks() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let a = client.connect(&[]);
     client.interested(a);
     for _ in 0..100 {
@@ -980,7 +980,7 @@ fn rounds_go_by_the_time_and_not_by_the_number_of_ticks() {
 
 #[test]
 fn three_peers_are_served_and_from_the_third_round_one_more() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let [a, b, c, d] = [(); 4].map(|()| client.connect(&[]));
     for id in [a, b, c, d] {
         client.interested(id);
@@ -992,13 +992,13 @@ fn three_peers_are_served_and_from_the_third_round_one_more() {
 
 #[test]
 fn slots_go_by_download_rate_and_while_seeding_by_upload_rate() {
-    let settings = SwarmSettings {
+    let config = SwarmConfig {
         upload_slots: non_zero(1),
         // No optimistic slot in this test
         rounds_per_rotation: NonZeroU32::MAX,
-        ..SwarmSettings::default()
+        ..SwarmConfig::default()
     };
-    let mut client = Client::new((1, 2), &[], settings);
+    let mut client = Client::new((1, 2), &[], config);
     let [a, b] = [client.connect(&[]), client.connect(&[0])];
     client.interested(a);
     client.interested(b);
@@ -1015,12 +1015,12 @@ fn slots_go_by_download_rate_and_while_seeding_by_upload_rate() {
 
 #[test]
 fn optimistic_peer_that_loses_interest_is_choked() {
-    let settings = SwarmSettings {
+    let config = SwarmConfig {
         upload_slots: non_zero(1),
         rounds_per_rotation: NonZeroU32::new(2).unwrap(),
-        ..SwarmSettings::default()
+        ..SwarmConfig::default()
     };
-    let mut client = Client::new((1, 1), &[], settings);
+    let mut client = Client::new((1, 1), &[], config);
     // Neither sends us anything, so the older session counts as the fastest
     let [fast, slow] = [client.connect(&[]), client.connect(&[])];
     client.interested(fast);
@@ -1039,7 +1039,7 @@ fn optimistic_peer_that_loses_interest_is_choked() {
 fn stats_start_with_the_pieces_we_had() {
     // The last piece has 10 bytes
     let geometry = geometry(100, 4, &[310]);
-    let client = Client::with_geometry(geometry, &[0], SwarmSettings::default());
+    let client = Client::with_geometry(geometry, &[0], SwarmConfig::default());
     let stats = client.swarm.stats();
     assert_eq!(
         stats,
@@ -1059,7 +1059,7 @@ fn stats_start_with_the_pieces_we_had() {
 #[test]
 fn nothing_is_left_once_the_last_piece_is_stored() {
     let geometry = geometry(100, 4, &[310]);
-    let mut client = Client::with_geometry(geometry, &[0, 1, 2], SwarmSettings::default());
+    let mut client = Client::with_geometry(geometry, &[0, 1, 2], SwarmConfig::default());
     let a = client.connect(&[3]);
     client.unchoke(a);
     client.deliver(a, (3, 0));
@@ -1076,7 +1076,7 @@ fn nothing_is_left_once_the_last_piece_is_stored() {
 
 #[test]
 fn only_sessions_count_as_connected() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let connected = |client: &Client| client.swarm.stats().connected_peers;
     client.handle(Event::PeerFound(ADDR));
     client.handle(Event::PeerFound(OTHER_ADDR));
@@ -1090,7 +1090,7 @@ fn only_sessions_count_as_connected() {
 
 #[test]
 fn only_blocks_we_asked_for_count_as_downloaded() {
-    let mut client = Client::with_default_settings((1, 2));
+    let mut client = Client::with_default_config((1, 2));
     let downloaded = |client: &Client| client.swarm.stats().download.bytes;
     let block_size = data((0, 0)).len() as u64;
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
@@ -1115,7 +1115,7 @@ fn only_blocks_we_asked_for_count_as_downloaded() {
 
 #[test]
 fn rates_are_summed_over_the_peers_we_have() {
-    let mut client = Client::with_default_settings((1, 3));
+    let mut client = Client::with_default_config((1, 3));
     let rates = |client: &Client| {
         let stats = client.swarm.stats();
         (stats.download.rate, stats.upload.rate)
@@ -1142,6 +1142,35 @@ fn rates_are_summed_over_the_peers_we_have() {
     assert_eq!(rates(&client), (bps(0.1 * block_size), bps(30.0)));
     client.wait(1);
     assert_eq!(rates(&client), (TransferRate::EMPTY, TransferRate::EMPTY));
+}
+
+#[test]
+fn the_config_says_how_long_a_transfer_counts() {
+    let seconds = Duration::from_secs;
+    let bps = TransferRate::from_bps;
+    let block_size = data((0, 0)).len() as f64;
+    for (rate_window, after_3_seconds, after_4_seconds) in [
+        (seconds(3), 1.0 / 3.0, 0.0),
+        // The average since the peer connected
+        (Duration::MAX, 1.0 / 3.0, 1.0 / 4.0),
+        (Duration::ZERO, 0.0, 0.0),
+    ] {
+        let config = SwarmConfig {
+            rate_window,
+            ..SwarmConfig::default()
+        };
+        let mut client = Client::new((1, 2), &[], config);
+        let a = client.connect(&[0]);
+        client.unchoke(a);
+        client.deliver(a, (0, 0));
+        client.uploaded(a, 1200);
+        for (wait, expected) in [(3, after_3_seconds), (1, after_4_seconds)] {
+            client.wait(wait);
+            let stats = client.swarm.stats();
+            assert_eq!(stats.download.rate, bps(block_size * expected));
+            assert_eq!(stats.upload.rate, bps(1200.0 * expected));
+        }
+    }
 }
 
 // Late events
@@ -1178,7 +1207,7 @@ fn late_events_of_an_ended_session_return_no_commands() {
 
 #[test]
 fn late_interest_of_an_ended_session_gets_no_upload_slot() {
-    let mut client = Client::with_default_settings((1, 1));
+    let mut client = Client::with_default_config((1, 1));
     let a = client.connect(&[]);
     client.disconnect(a);
     assert_eq!(client.interested(a), []);

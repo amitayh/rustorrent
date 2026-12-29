@@ -1,8 +1,8 @@
 //! One connection to a peer: translates between the wire and the swarm.
 
+pub mod config;
 pub mod handshake;
 mod reader;
-pub mod settings;
 #[cfg(test)]
 mod tests;
 mod uploads;
@@ -19,15 +19,15 @@ use crate::geometry::Geometry;
 use crate::message::Message;
 use crate::storage::PieceStore;
 use crate::swarm::event::{Event, SessionId, ToPeer};
+use config::SessionConfig;
 use handshake::Handshaken;
-use settings::SessionSettings;
 
 /// What every session of a torrent needs.
 #[derive(Clone)]
 pub struct SessionContext {
     pub geometry: Arc<Geometry>,
     pub store: Arc<PieceStore>,
-    pub settings: SessionSettings,
+    pub config: SessionConfig,
 }
 
 /// Why a session ended.
@@ -35,10 +35,10 @@ pub struct SessionContext {
 pub enum SessionEnd {
     /// The peer closed the connection, maybe halfway through a message
     PeerClosed,
-    /// The peer sent nothing for [`SessionSettings::idle_timeout`]
+    /// The peer sent nothing for [`SessionConfig::idle_timeout`]
     Idle,
     /// The peer doesn't read what we send. Too much of it is waiting, or the peer
-    /// took none of it for [`SessionSettings::idle_timeout`].
+    /// took none of it for [`SessionConfig::idle_timeout`].
     NotReading,
     /// The peer sent a message that can't be about our torrent
     Invalid(Message),
@@ -89,7 +89,7 @@ where
 {
     let (reading, writing) = tokio::io::split(peer.into_stream());
     // A channel can't have more room than this
-    let max_requests = context.settings.max_upload_requests.get();
+    let max_requests = context.config.max_upload_requests.get();
     let (upload_requests, to_writer) = mpsc::channel(max_requests.min(Semaphore::MAX_PERMITS));
     // Bytes of block data that were sent, and that the swarm has not heard of yet
     let unreported = watch::Sender::new(0);

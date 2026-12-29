@@ -23,6 +23,7 @@ use crate::fixtures::{ALICE, SlowDisk, TempDir, alice, test_metainfo, with_one_b
 use crate::geometry::tests::pieces_at;
 use crate::geometry::{BlockId, PieceIndex};
 use crate::message::{Handshake, MessageCodec, WireRange};
+use crate::storage::config::StorageConfig;
 use crate::swarm::event::{FromPeer, SessionIds};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -63,24 +64,24 @@ impl Session {
         Self::over(ours, theirs, events).await
     }
 
-    /// Like [`Self::start`], but not with the default settings
-    async fn with_settings(buffer: usize, settings: SessionSettings) -> Self {
+    /// Like [`Self::start`], but not with the default config
+    async fn with_config(buffer: usize, config: SessionConfig) -> Self {
         let (ours, theirs) = duplex(buffer);
-        Self::over_with_settings(ours, theirs, 100, settings).await
+        Self::over_with_config(ours, theirs, 100, config).await
     }
 
     async fn over<S>(ours: S, theirs: DuplexStream, events: usize) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::over_with_settings(ours, theirs, events, SessionSettings::default()).await
+        Self::over_with_config(ours, theirs, events, SessionConfig::default()).await
     }
 
-    async fn over_with_settings<S>(
+    async fn over_with_config<S>(
         ours: S,
         theirs: DuplexStream,
         events: usize,
-        settings: SessionSettings,
+        config: SessionConfig,
     ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -88,12 +89,18 @@ impl Session {
         let folder = TempDir::with_alice("session");
         let info = test_metainfo().info;
         let geometry = Arc::new(Geometry::new(&info).unwrap());
-        let (store, _) = PieceStore::open(&info, Arc::clone(&geometry), folder.path()).unwrap();
+        let (store, _) = PieceStore::open(
+            info.clone(),
+            Arc::clone(&geometry),
+            folder.path(),
+            StorageConfig::default(),
+        )
+        .unwrap();
         let store = Arc::new(store);
         let context = SessionContext {
             geometry: Arc::clone(&geometry),
             store: Arc::clone(&store),
-            settings,
+            config,
         };
 
         let handshake = || Handshake::new(info.info_hash.clone(), PeerId::random());
@@ -393,11 +400,11 @@ async fn waiting_for_the_client_is_not_the_peers_silence() {
 
 #[tokio::test(start_paused = true)]
 async fn without_an_idle_timeout_a_peer_may_do_nothing_for_ever() {
-    let settings = SessionSettings {
+    let config = SessionConfig {
         idle_timeout: Duration::MAX,
-        ..SessionSettings::default()
+        ..SessionConfig::default()
     };
-    let mut session = Session::with_settings(64, settings).await;
+    let mut session = Session::with_config(64, config).await;
     // It doesn't read either, so the write is stuck
     for _ in 0..100 {
         session.send(ToPeer::Request(session.block(0, 0)));
@@ -427,11 +434,11 @@ async fn a_keep_alive_goes_out_after_two_quiet_minutes() {
 
 #[tokio::test(start_paused = true)]
 async fn without_a_keep_alive_interval_none_goes_out() {
-    let settings = SessionSettings {
+    let config = SessionConfig {
         keep_alive_interval: Duration::MAX,
-        ..SessionSettings::default()
+        ..SessionConfig::default()
     };
-    let mut session = Session::with_settings(ROOMY, settings).await;
+    let mut session = Session::with_config(ROOMY, config).await;
     for _ in 0..10 {
         sleep(3 * MINUTE).await;
         session.peer_sends(Message::KeepAlive).await;
@@ -460,20 +467,18 @@ async fn a_stuck_write_ends_the_session() {
     assert_time(time, 5 * MINUTE);
 }
 
-/// Such as one that chokes and unchokes us all the time, which makes the swarm send
-/// it the same requests over and over
-#[tokio::test(start_paused = true)]
-async fn too_much_waiting_for_the_peer_ends_the_session() {
+/// The session ends when more than `max_unsent_bytes` wait, and 9 bytes for each of the
+/// 6 pieces.
+async fn only_so_much_waits_for_the_peer(config: SessionConfig, max_unsent_bytes: usize) {
     // The first 5 requests of 17 bytes fill the connection
-    let mut session = Session::start(5 * 17).await;
+    let mut session = Session::with_config(5 * 17, config).await;
     let request = || ToPeer::Request(session.block(0, 0));
     for _ in 0..5 {
         session.send(request());
     }
     sleep(SECOND).await;
 
-    // As much as may wait: 1 MiB, and 9 bytes for each of the 6 pieces
-    let limit = 1024 * 1024 + 6 * 9;
+    let limit = max_unsent_bytes + 6 * 9;
     let requests = (limit - 4 * 9) / 17;
     assert_eq!(requests * 17 + 4 * 9, limit);
     for _ in 0..requests {
@@ -490,6 +495,39 @@ async fn too_much_waiting_for_the_peer_ends_the_session() {
     let (end, time) = session.end().await;
     assert!(matches!(end, SessionEnd::NotReading), "{end:?}");
     assert_time(time, 2 * SECOND);
+}
+
+/// Such as one that chokes and unchokes us all the time, which makes the swarm send
+/// it the same requests over and over
+#[tokio::test(start_paused = true)]
+async fn too_much_waiting_for_the_peer_ends_the_session() {
+    only_so_much_waits_for_the_peer(SessionConfig::default(), 1024 * 1024).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_config_says_how_much_may_wait_for_the_peer() {
+    let config = SessionConfig {
+        max_unsent_bytes: 1019,
+        ..SessionConfig::default()
+    };
+    only_so_much_waits_for_the_peer(config, 1019).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_limit_any_number_of_bytes_may_wait_for_the_peer() {
+    let config = SessionConfig {
+        max_unsent_bytes: usize::MAX,
+        ..SessionConfig::default()
+    };
+    let mut session = Session::with_config(64, config).await;
+    // 17 bytes each, so over the default limit
+    for _ in 0..100_000 {
+        session.send(ToPeer::Request(session.block(0, 0)));
+    }
+    sleep(SECOND).await;
+
+    session.peer_sends(Message::Have(0)).await;
+    assert_eq!(session.received().await, FromPeer::Have(session.piece(0)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -653,9 +691,10 @@ async fn the_session_ends_when_nobody_listens() {
     assert!(matches!(end, SessionEnd::ClientGone), "{end:?}");
 }
 
-/// Notes how many bytes each write carries, and can break for writing only
+/// Notes how many bytes each read and write carries, and can break for writing only
 struct Recorder {
     stream: DuplexStream,
+    reads: Arc<Mutex<Vec<usize>>>,
     writes: Arc<Mutex<Vec<usize>>>,
     /// After this many writes, all others fail
     max_writes: usize,
@@ -665,6 +704,7 @@ impl Recorder {
     fn new(stream: DuplexStream, max_writes: usize) -> Self {
         Self {
             stream,
+            reads: Arc::default(),
             writes: Arc::default(),
             max_writes,
         }
@@ -677,7 +717,10 @@ impl AsyncRead for Recorder {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.reads.lock().unwrap().push(buf.filled().len() - before);
+        polled
     }
 }
 
@@ -719,6 +762,46 @@ async fn messages_that_are_ready_together_go_out_in_one_write() {
     }
     // The handshake, and the requests of 17 bytes each
     assert_eq!(*writes.lock().unwrap(), [68, 64 * 17]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_config_says_how_much_one_read_takes() {
+    for read_buffer_size in [1000, 300_000] {
+        let (ours, theirs) = duplex(ROOMY);
+        let recorder = Recorder::new(ours, usize::MAX);
+        let reads = Arc::clone(&recorder.reads);
+        let config = SessionConfig {
+            read_buffer_size,
+            ..SessionConfig::default()
+        };
+        let mut session = Session::over_with_config(recorder, theirs, 1, config).await;
+
+        let keep_alives = vec![0; 100_000 * 4];
+        let peer = session.peer.get_mut();
+        peer.write_all(&keep_alives).await.unwrap();
+        session.peer_sends(Message::Have(0)).await;
+        assert_eq!(session.received().await, FromPeer::Have(session.piece(0)));
+
+        assert_eq!(reads.lock().unwrap().iter().max(), Some(&read_buffer_size));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_may_be_longer_than_the_read_buffer() {
+    let config = SessionConfig {
+        read_buffer_size: 0,
+        ..SessionConfig::default()
+    };
+    let mut session = Session::with_config(ROOMY, config).await;
+    for offset in [0, 16_384] {
+        session.peer_sends(block_message(0, offset, 16_384)).await;
+    }
+
+    for index in 0..2 {
+        let block = session.block(0, index);
+        let data = vec![0; 16_384].into();
+        assert_eq!(session.received().await, FromPeer::Block { block, data });
+    }
 }
 
 /// A session that can write only its handshake, and has just failed to write more

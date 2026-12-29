@@ -24,7 +24,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::config::Config;
+use crate::client::config::Config;
 use crate::geometry::{Geometry, PieceIndex, PieceSet};
 use crate::message::Handshake;
 use crate::metainfo::Metainfo;
@@ -40,10 +40,6 @@ use crate::transport::Transport;
 /// How many events of the sessions can wait for the loop. When there are more, the
 /// sessions wait, and then the peers.
 const EVENTS_BUFFER: usize = 128;
-
-/// The wait after an error while accepting. Most of them, such as too many open
-/// files, would only come back at once.
-const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
 /// 30 years, which is as good as never. The time of a tick has to fit in an [`Instant`].
 const MAX_TICK_INTERVAL: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
@@ -62,15 +58,21 @@ pub struct OpenTorrent {
 impl OpenTorrent {
     /// Opens or creates the torrent's files, and finds the pieces that are there.
     /// Blocks the thread until that is done.
-    pub fn open(metainfo: &Metainfo, config: Config) -> Result<Self> {
-        let info = &metainfo.info;
-        let geometry = Arc::new(Geometry::new(info)?);
-        let (store, have) = PieceStore::open(info, Arc::clone(&geometry), &config.folder)?;
+    pub fn open(metainfo: Metainfo, config: Config) -> Result<Self> {
+        let info = metainfo.info;
+        let geometry = Arc::new(Geometry::new(&info)?);
+        let handshake = Handshake::new(info.info_hash.clone(), config.peer_id.clone());
+        let (store, have) = PieceStore::open(
+            info,
+            Arc::clone(&geometry),
+            &config.folder,
+            config.storage.clone(),
+        )?;
         Ok(Self {
             geometry,
             store: Arc::new(store),
             have,
-            handshake: Handshake::new(info.info_hash.clone(), config.peer_id.clone()),
+            handshake,
             config,
         })
     }
@@ -166,9 +168,13 @@ impl<T: Transport> EventLoop<T> {
         } = torrent;
         let (accepted_tx, accepted) = mpsc::channel(1);
         let mut accepting = JoinSet::new();
-        accepting.spawn(accept(Arc::clone(&transport), accepted_tx));
+        accepting.spawn(accept(
+            Arc::clone(&transport),
+            accepted_tx,
+            config.connections.accept_retry,
+        ));
         let (events_tx, events) = mpsc::channel(EVENTS_BUFFER);
-        let max_stores = config.max_concurrent_stores.get();
+        let max_stores = config.storage.max_concurrent_stores.get();
         Self {
             swarm: Swarm::new(
                 Arc::clone(&geometry),
@@ -180,7 +186,7 @@ impl<T: Transport> EventLoop<T> {
             stats,
             transport,
             handshake,
-            connect_timeout: config.connect_timeout,
+            connect_timeout: config.connections.connect_timeout,
             tick_interval: config.tick_interval,
             accepting,
             accepted,
@@ -189,7 +195,7 @@ impl<T: Transport> EventLoop<T> {
             session_context: SessionContext {
                 geometry,
                 store,
-                settings: config.session,
+                config: config.session,
             },
             sessions: JoinSet::new(),
             to_peers: HashMap::new(),
@@ -401,10 +407,12 @@ impl<T: Transport> EventLoop<T> {
     }
 }
 
-/// Sends every peer that dials us to `accepted`, until nobody wants them.
+/// Sends every peer that dials us to `accepted`, until nobody wants them. Waits for
+/// `retry` after an error.
 async fn accept<T: Transport>(
     transport: Arc<T>,
     accepted: mpsc::Sender<(T::Incoming, SocketAddr)>,
+    retry: Duration,
 ) {
     loop {
         // The outer error is a panic
@@ -417,7 +425,7 @@ async fn accept<T: Transport>(
             }
             Err(err) => {
                 warn!("failed to accept a connection: {err}");
-                sleep(ACCEPT_RETRY).await;
+                sleep(retry).await;
             }
         }
     }
