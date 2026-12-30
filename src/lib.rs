@@ -20,8 +20,8 @@ mod swarm;
 mod transport;
 
 pub use client::Client;
-pub use client::config::{Config, ConnectionConfig, RateConfig, Rates};
-pub use core::{MaxRate, PeerId, TransferRate};
+pub use client::config::{Config, ConnectionConfig, RateConfig};
+pub use core::{MaxRate, PeerId, Rates, TransferRate};
 pub use discovery::config::{DhtConfig, TrackerConfig};
 pub use metainfo::Metainfo;
 pub use session::config::SessionConfig;

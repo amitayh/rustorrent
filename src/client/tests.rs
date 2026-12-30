@@ -24,8 +24,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::bencoding::Value;
-use crate::client::config::{RateConfig, Rates};
-use crate::core::{Encoder, MaxRate, Sha1, TransferRate};
+use crate::client::config::RateConfig;
+use crate::core::{Encoder, MaxRate, Rates, Sha1, TransferRate};
 use crate::discovery::dht::Announcement;
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, test_metainfo, three_files,
@@ -208,13 +208,13 @@ async fn retrying_without_a_pause_is_refused() {
 async fn a_rate_limit_below_1_byte_per_second_is_refused() {
     let folder = TempDir::new("client");
     let mut total_download = config(&folder, TICK);
-    total_download.rates.total.download = MaxRate::AtMost(TransferRate::EMPTY);
+    total_download.rates.download.total = MaxRate::AtMost(TransferRate::EMPTY);
     let mut total_upload = config(&folder, TICK);
-    total_upload.rates.total.upload = MaxRate::AtMost(TransferRate::EMPTY);
+    total_upload.rates.upload.total = MaxRate::AtMost(TransferRate::EMPTY);
     let mut peer_download = config(&folder, TICK);
-    peer_download.rates.per_peer.download = MaxRate::AtMost(TransferRate::EMPTY);
+    peer_download.rates.download.per_peer = MaxRate::AtMost(TransferRate::EMPTY);
     let mut peer_upload = config(&folder, TICK);
-    peer_upload.rates.per_peer.upload =
+    peer_upload.rates.upload.per_peer =
         MaxRate::AtMost(TransferRate::new(1, Duration::from_secs(2)));
 
     for (config, limit) in [
@@ -287,20 +287,26 @@ async fn download_time(seeder_rates: RateConfig, leecher_rates: RateConfig) -> D
     elapsed
 }
 
-/// Asserts that a download takes a second or longer with these limits for all peers
-/// together, and also with the same ones for each peer.
-async fn assert_takes_a_second(seeder: Rates, leecher: Rates) {
-    let total = |rates: &Rates| RateConfig {
-        total: rates.clone(),
-        ..RateConfig::default()
-    };
-    let per_peer = |rates: &Rates| RateConfig {
-        per_peer: rates.clone(),
-        ..RateConfig::default()
+/// Asserts that a download takes a second or longer with a limit for all peers together,
+/// and also with the same one for each peer. `configs` says whom it is for: the seeder,
+/// which comes first, or the leecher.
+async fn assert_takes_a_second(configs: impl Fn(Rates) -> (RateConfig, RateConfig)) {
+    // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
+    // most. The other 84,213 take 1.2 seconds.
+    let limit = MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
+    let time = |rates| {
+        let (seeder, leecher) = configs(rates);
+        download_time(seeder, leecher)
     };
     let (total, per_peer) = tokio::join!(
-        download_time(total(&seeder), total(&leecher)),
-        download_time(per_peer(&seeder), per_peer(&leecher)),
+        time(Rates {
+            total: limit,
+            ..Rates::default()
+        }),
+        time(Rates {
+            per_peer: limit,
+            ..Rates::default()
+        }),
     );
     assert!(total >= Duration::from_secs(1), "total: {total:?}");
     assert!(per_peer >= Duration::from_secs(1), "per peer: {per_peer:?}");
@@ -308,24 +314,26 @@ async fn assert_takes_a_second(seeder: Rates, leecher: Rates) {
 
 #[tokio::test]
 async fn a_seeder_keeps_to_its_upload_limits() {
-    // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
-    // most. The other 84,213 take 1.2 seconds.
-    let limited = Rates {
-        upload: MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000)),
-        ..Rates::default()
-    };
-    assert_takes_a_second(limited, Rates::default()).await;
+    assert_takes_a_second(|upload| {
+        let limited = RateConfig {
+            upload,
+            ..RateConfig::default()
+        };
+        (limited, RateConfig::default())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_leecher_keeps_to_its_download_limits() {
-    // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
-    // most. The other 84,213 take 1.2 seconds.
-    let limited = Rates {
-        download: MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000)),
-        ..Rates::default()
-    };
-    assert_takes_a_second(Rates::default(), limited).await;
+    assert_takes_a_second(|download| {
+        let limited = RateConfig {
+            download,
+            ..RateConfig::default()
+        };
+        (RateConfig::default(), limited)
+    })
+    .await;
 }
 
 #[tokio::test]

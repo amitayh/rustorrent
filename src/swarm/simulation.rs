@@ -26,7 +26,7 @@ use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::order::PieceOrder;
 use super::peer::Interest;
 use super::stats::Phase;
-use crate::core::{MaxRate, RateLimit, TransferRate};
+use crate::core::{MaxRate, Rates, TransferRate};
 use crate::geometry::tests::geometry;
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
 use crate::piece_data::PieceData;
@@ -153,8 +153,10 @@ impl Simulation {
             requests_per_peer: rng.random_range(1..=6),
             end_game_requesters: rng.random_range(1..=3),
             storing: rng.random_range(1..=3),
-            total_rate: random_rate(&mut rng),
-            rate_per_peer: random_rate(&mut rng),
+            download_rates: Rates {
+                total: random_rate(&mut rng),
+                per_peer: random_rate(&mut rng),
+            },
         };
         let first_piece = geometry.piece(0).unwrap();
         let config = SwarmConfig {
@@ -177,8 +179,7 @@ impl Simulation {
                 Arc::clone(&geometry),
                 config,
                 geometry.no_pieces(),
-                RateLimit::new(limits.total_rate),
-                limits.rate_per_peer,
+                limits.download_rates,
                 StdRng::seed_from_u64(seed),
                 now,
             ),
@@ -202,8 +203,8 @@ impl Simulation {
                 self.step();
             }
         }
-        let limits = self.rules.limits;
-        let time_limit = match (limits.total_rate, limits.rate_per_peer) {
+        let rates = self.rules.limits.download_rates;
+        let time_limit = match (rates.total, rates.per_peer) {
             (MaxRate::Unlimited, MaxRate::Unlimited) => TIME_LIMIT,
             (MaxRate::AtMost(_), _) | (_, MaxRate::AtMost(_)) => SLOW_TIME_LIMIT,
         };
@@ -733,8 +734,7 @@ struct Limits {
     requests_per_peer: usize,
     end_game_requesters: usize,
     storing: usize,
-    total_rate: MaxRate,
-    rate_per_peer: MaxRate,
+    download_rates: Rates,
 }
 
 /// One session, as the swarm has to see it.
@@ -782,7 +782,7 @@ impl Rules {
             storing: BTreeSet::new(),
             received: BTreeMap::new(),
             overdue: BTreeSet::new(),
-            budget: Budget::new(limits.total_rate),
+            budget: Budget::new(limits.download_rates.total),
             held_back: BTreeSet::new(),
             cases: Vec::new(),
             geometry,
@@ -815,7 +815,7 @@ impl Rules {
                     pipeline: Pipeline::Closed,
                     requested: BTreeSet::new(),
                     waiting_since: now,
-                    budget: Budget::new(self.limits.rate_per_peer),
+                    budget: Budget::new(self.limits.download_rates.per_peer),
                 };
                 self.suppliers.insert(*id, supplier);
             }

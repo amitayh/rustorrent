@@ -93,10 +93,10 @@ impl Client {
         );
         let rates = &config.rates;
         for (limit, rate) in [
-            ("total download", rates.total.download),
-            ("total upload", rates.total.upload),
-            ("download per peer", rates.per_peer.download),
-            ("upload per peer", rates.per_peer.upload),
+            ("total download", rates.download.total),
+            ("total upload", rates.upload.total),
+            ("download per peer", rates.download.per_peer),
+            ("upload per peer", rates.upload.per_peer),
         ] {
             match rate {
                 MaxRate::Unlimited => (),

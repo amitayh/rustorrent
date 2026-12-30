@@ -269,12 +269,12 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `accept_retry`: The wait after an error while accepting (default: 1 s; 0 is an error)
 
 `RateConfig` in `client/config.rs`, as `Config::rates`. Only block data counts, and the limits hold on average: after a pause, a second's worth goes at once, and up to a block more
-- `total`: The `Rates` of all peers together
-- `per_peer`: The `Rates` of each peer by itself
+- `download`: The `Rates` at which peers send us blocks. We ask for no more than that, and with a `tick_interval` of more than a second it can be less
+- `upload`: The `Rates` at which we send blocks. With a total of less than about 10 KB/s, peers may stop waiting for them
 
-`Rates` in `client/config.rs`. Less than 1 byte per second is an error:
-- `download`: How fast peers send us blocks. We ask for no more than that, and with a `tick_interval` of more than a second it can be less (default: no limit)
-- `upload`: How fast we send blocks. With less than about 10 KB/s for all peers together, peers may stop waiting for them (default: no limit)
+`Rates` in `core/rate_limit.rs`. Less than 1 byte per second is an error:
+- `total`: The limit for all peers together (default: no limit)
+- `per_peer`: The limit for each peer by itself (default: no limit)
 
 `StorageConfig` in `storage/config.rs`, as `Config::storage`:
 - `max_concurrent_stores`: The most pieces hashed and written to disk at once (default: one per core)

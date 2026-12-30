@@ -25,7 +25,7 @@ use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
-use crate::core::{MaxRate, RateLimit};
+use crate::core::{MaxRate, RateLimit, Rates};
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
 use addresses::Addresses;
 use availability::Availability;
@@ -91,16 +91,15 @@ impl Swarm {
         geometry: Arc<Geometry>,
         config: SwarmConfig,
         have: PieceSet,
-        download_limit: RateLimit,
-        download_rate_per_peer: MaxRate,
+        download_rates: Rates,
         rng: StdRng,
         now: Instant,
     ) -> Self {
         let max_storing = config.max_storing(&geometry);
         Self {
             states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
-            download_limit,
-            download_rate_per_peer,
+            download_limit: RateLimit::new(download_rates.total),
+            download_rate_per_peer: download_rates.per_peer,
             availability: Availability::new(&geometry),
             peers: BTreeMap::new(),
             addresses: Addresses::new(

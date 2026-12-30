@@ -16,6 +16,15 @@ pub enum MaxRate {
     AtMost(TransferRate),
 }
 
+/// The highest rates in one direction: down or up.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rates {
+    /// For all peers together
+    pub total: MaxRate,
+    /// For each peer by itself
+    pub per_peer: MaxRate,
+}
+
 /// Lets bytes go at some rate, on average. At the start and after a pause, a second's
 /// worth can go at once, and up to a block more.
 ///
