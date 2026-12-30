@@ -85,7 +85,7 @@ impl Session {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let no_limit = RateLimit::new(&[]);
+        let no_limit = RateLimit::new(Vec::new());
         Self::over_with_limit(ours, theirs, events, config, no_limit).await
     }
 

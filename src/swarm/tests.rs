@@ -54,7 +54,7 @@ impl Client {
                 Arc::clone(&geometry),
                 config,
                 pieces_at(&geometry, have),
-                RateLimit::new(&rates),
+                RateLimit::new(rates.to_vec()),
                 StdRng::seed_from_u64(0),
                 now,
             ),

@@ -16,7 +16,7 @@ impl Session {
 
     /// A session that sends at most `rate` bytes of blocks per second
     async fn serving_at(rate: u64) -> Self {
-        Self::serving_within(&RateLimit::new(&[None, bytes_per_second(rate)])).await
+        Self::serving_within(&RateLimit::new(vec![None, bytes_per_second(rate)])).await
     }
 
     /// The swarm announces all pieces and unchokes the peer, which knows it
@@ -628,7 +628,7 @@ async fn blocks_go_out_no_faster_than_the_limit_of_the_peer() {
 async fn sessions_share_the_total_limit() {
     let ranges = small_ranges(8);
     // A block per second
-    let total = RateLimit::new(&[bytes_per_second(100)]);
+    let total = RateLimit::new(vec![bytes_per_second(100)]);
     let mut one = Session::serving_within(&total).await;
     let mut other = Session::serving_within(&total).await;
     one.peer_requests(&ranges).await;
@@ -647,7 +647,7 @@ async fn a_peer_at_its_own_limit_takes_nothing_from_the_others() {
     let ranges = small_ranges(8);
     // A block per second. Each session makes a child, and only that of `slow` has a limit
     // of its own.
-    let total = RateLimit::new(&[bytes_per_second(100), None, bytes_per_second(1)]);
+    let total = RateLimit::new(vec![bytes_per_second(100), None, bytes_per_second(1)]);
     let mut slow = Session::serving_within(&total.child()).await;
     let mut fast = Session::serving_within(&total).await;
     slow.peer_requests(&ranges).await;

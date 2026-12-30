@@ -29,10 +29,10 @@ pub struct RateLimit {
 impl RateLimit {
     /// The limit of the widest level. The `rates` go from there to the narrowest level,
     /// and `None` means no limit at that level.
-    pub fn new(rates: &[Option<TransferRate>]) -> Self {
+    pub fn new(rates: Vec<Option<TransferRate>>) -> Self {
         let no_limit = Self {
             levels: Vec::new(),
-            narrower: rates.to_vec(),
+            narrower: rates,
         };
         no_limit.child()
     }
@@ -215,7 +215,7 @@ mod tests {
             // Far off if the rate is rounded to tens
             (rate(19), 190, &[0.0, 9.0, 19.0, 29.0]),
         ] {
-            assert_times(|| RateLimit::new(&[rate]), bytes, expected).await;
+            assert_times(|| RateLimit::new(vec![rate]), bytes, expected).await;
         }
     }
 
@@ -224,7 +224,7 @@ mod tests {
         let before = Instant::now();
         sleep(HOUR).await;
         let limit = || {
-            let limit = RateLimit::new(&[rate(1000)]);
+            let limit = RateLimit::new(vec![rate(1000)]);
             limit.take(before, 5000);
             limit
         };
@@ -234,7 +234,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn what_is_given_back_can_go_again_at_once() {
         let limit = || {
-            let limit = RateLimit::new(&[rate(100), rate(100)]).child();
+            let limit = RateLimit::new(vec![rate(100), rate(100)]).child();
             limit.take(Instant::now(), 1000);
             limit.give_back(950);
             limit
@@ -247,7 +247,7 @@ mod tests {
         let before = Instant::now();
         sleep(HOUR).await;
         let limit = || {
-            let limit = RateLimit::new(&[rate(1000)]);
+            let limit = RateLimit::new(vec![rate(1000)]);
             limit.take(before, 5000);
             limit.give_back(5000);
             limit
@@ -266,7 +266,7 @@ mod tests {
             [None, slow, None],
             [None, None, slow],
         ] {
-            let limit = || RateLimit::new(&rates).child().child();
+            let limit = || RateLimit::new(rates.to_vec()).child().child();
             assert_times(limit, 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
         }
     }
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn children_share_only_the_wider_level() {
         let now = Instant::now();
-        let total = RateLimit::new(&[rate(200), rate(100)]);
+        let total = RateLimit::new(vec![rate(200), rate(100)]);
         let (one, other) = (total.child(), total.child());
         one.take(now, 100);
         assert!(!one.has_room(now));
@@ -287,7 +287,7 @@ mod tests {
     fn a_clone_shares_every_level() {
         let now = Instant::now();
         for rates in [[rate(100), None], [None, rate(100)]] {
-            let limit = RateLimit::new(&rates).child();
+            let limit = RateLimit::new(rates.to_vec()).child();
             limit.clone().take(now, 100);
             assert!(!limit.has_room(now), "at {rates:?}");
         }
@@ -295,18 +295,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_child_below_the_last_rate_has_only_the_wider_limits() {
-        let limit = || RateLimit::new(&[rate(100)]).child().child();
+        let limit = || RateLimit::new(vec![rate(100)]).child().child();
         assert_times(limit, 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
 
         let now = Instant::now();
-        let total = RateLimit::new(&[rate(100)]);
+        let total = RateLimit::new(vec![rate(100)]);
         total.child().take(now, 100);
         assert!(!total.has_room(now), "it doesn't count for the wider level");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_wait_that_is_dropped_takes_nothing() {
-        let total = RateLimit::new(&[rate(100), rate(100)]);
+        let total = RateLimit::new(vec![rate(100), rate(100)]);
         let peer = total.child();
         // With only the total used up, the wait is already past the peer's own level
         for used_up in [&total, &peer] {
@@ -320,7 +320,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_wait_for_its_own_level_holds_up_nobody_else() {
-        let total = RateLimit::new(&[rate(100), None, rate(1)]);
+        let total = RateLimit::new(vec![rate(100), None, rate(1)]);
         let fast = total.child();
         let slow = total.child().child();
         slow.take(Instant::now(), 100);
@@ -333,7 +333,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn children_take_turns_in_the_order_in_which_they_came() {
-        let total = RateLimit::new(&[rate(100), rate(1000)]);
+        let total = RateLimit::new(vec![rate(100), rate(1000)]);
         total.take(Instant::now(), 100);
         let mut waiting = JoinSet::new();
         for name in ["first", "second", "third"] {
@@ -360,7 +360,7 @@ mod tests {
             Some(TransferRate::new(u64::MAX, Duration::from_nanos(1))),
             None,
         ] {
-            let limit = || RateLimit::new(&[rate, rate]).child();
+            let limit = || RateLimit::new(vec![rate, rate]).child();
             assert_times(limit, 1 << 40, &[0.0; 5]).await;
         }
     }

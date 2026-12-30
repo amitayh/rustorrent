@@ -177,7 +177,7 @@ impl Simulation {
                 Arc::clone(&geometry),
                 config,
                 geometry.no_pieces(),
-                RateLimit::new(&[limits.total_rate, limits.rate_per_peer]),
+                RateLimit::new(vec![limits.total_rate, limits.rate_per_peer]),
                 StdRng::seed_from_u64(seed),
                 now,
             ),

@@ -185,7 +185,10 @@ impl<T: Transport> EventLoop<T> {
                 Arc::clone(&geometry),
                 config.swarm,
                 have,
-                RateLimit::new(&[config.rates.total.download, config.rates.per_peer.download]),
+                RateLimit::new(vec![
+                    config.rates.total.download,
+                    config.rates.per_peer.download,
+                ]),
                 StdRng::from_os_rng(),
                 Instant::now(),
             ),
@@ -205,7 +208,7 @@ impl<T: Transport> EventLoop<T> {
                 geometry,
                 store,
                 config: config.session,
-                upload_limit: RateLimit::new(&[
+                upload_limit: RateLimit::new(vec![
                     config.rates.total.upload,
                     config.rates.per_peer.upload,
                 ]),
