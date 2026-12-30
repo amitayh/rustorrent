@@ -25,7 +25,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use super::*;
 use crate::bencoding::Value;
 use crate::client::config::{RateConfig, Rates};
-use crate::core::{Encoder, Sha1, TransferRate};
+use crate::core::{Encoder, MaxRate, Sha1, TransferRate};
 use crate::discovery::dht::Announcement;
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, test_metainfo, three_files,
@@ -208,13 +208,14 @@ async fn retrying_without_a_pause_is_refused() {
 async fn a_rate_limit_below_1_byte_per_second_is_refused() {
     let folder = TempDir::new("client");
     let mut total_download = config(&folder, TICK);
-    total_download.rates.total.download = Some(TransferRate::EMPTY);
+    total_download.rates.total.download = MaxRate::AtMost(TransferRate::EMPTY);
     let mut total_upload = config(&folder, TICK);
-    total_upload.rates.total.upload = Some(TransferRate::EMPTY);
+    total_upload.rates.total.upload = MaxRate::AtMost(TransferRate::EMPTY);
     let mut peer_download = config(&folder, TICK);
-    peer_download.rates.per_peer.download = Some(TransferRate::EMPTY);
+    peer_download.rates.per_peer.download = MaxRate::AtMost(TransferRate::EMPTY);
     let mut peer_upload = config(&folder, TICK);
-    peer_upload.rates.per_peer.upload = Some(TransferRate::new(1, Duration::from_secs(2)));
+    peer_upload.rates.per_peer.upload =
+        MaxRate::AtMost(TransferRate::new(1, Duration::from_secs(2)));
 
     for (config, limit) in [
         (total_download, "total download"),
@@ -310,7 +311,7 @@ async fn a_seeder_keeps_to_its_upload_limits() {
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
     let limited = Rates {
-        upload: Some(TransferRate::from_bytes_per_second(70_000)),
+        upload: MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000)),
         ..Rates::default()
     };
     assert_takes_a_second(limited, Rates::default()).await;
@@ -321,7 +322,7 @@ async fn a_leecher_keeps_to_its_download_limits() {
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
     let limited = Rates {
-        download: Some(TransferRate::from_bytes_per_second(70_000)),
+        download: MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000)),
         ..Rates::default()
     };
     assert_takes_a_second(Rates::default(), limited).await;

@@ -17,7 +17,7 @@ use tokio_util::codec::Framed;
 
 use super::*;
 use crate::client::config::ConnectionConfig;
-use crate::core::{AsyncEncoder, PeerId, Sha1, TransferRate};
+use crate::core::{AsyncEncoder, MaxRate, PeerId, Sha1, TransferRate};
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, test_metainfo as one_file, three_files,
     with_one_blocking_thread,
@@ -417,7 +417,7 @@ async fn two_seeders_together_keep_to_the_total_download_limit() {
     let mut config = config(&folder);
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
-    config.rates.total.download = Some(TransferRate::from_bytes_per_second(70_000));
+    config.rates.total.download = MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
     let time = time_with_two_others(config, [folder_with_alice(), folder_with_alice()]).await;
     assert!(time >= SECOND, "{time:?}");
 }
@@ -428,7 +428,7 @@ async fn two_leechers_together_keep_to_the_total_upload_limit() {
     let mut config = config(&seeder_folder);
     // They take the text twice. The first 150,000 bytes are free, and so is the last
     // block, which has 16,384 at most. The other 174,810 take 1.2 seconds.
-    config.rates.total.upload = Some(TransferRate::from_bytes_per_second(150_000));
+    config.rates.total.upload = MaxRate::AtMost(TransferRate::from_bytes_per_second(150_000));
     let time = time_with_two_others(config, [folder(), folder()]).await;
     assert!(time >= SECOND, "{time:?}");
 }

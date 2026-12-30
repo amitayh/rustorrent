@@ -85,16 +85,17 @@ impl Session {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let no_limit = RateLimit::new(Vec::new());
-        Self::over_with_limit(ours, theirs, events, config, no_limit).await
+        let no_limit = RateLimit::new(MaxRate::Unlimited);
+        Self::over_with_limits(ours, theirs, events, config, no_limit, MaxRate::Unlimited).await
     }
 
-    async fn over_with_limit<S>(
+    async fn over_with_limits<S>(
         ours: S,
         theirs: DuplexStream,
         events: usize,
         config: SessionConfig,
         upload_limit: RateLimit,
+        upload_rate_per_peer: MaxRate,
     ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -115,6 +116,7 @@ impl Session {
             store: Arc::clone(&store),
             config,
             upload_limit,
+            upload_rate_per_peer,
         };
 
         let handshake = || Handshake::new(info.info_hash.clone(), PeerId::random());

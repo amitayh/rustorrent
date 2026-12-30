@@ -76,6 +76,7 @@ where
         store,
         config,
         upload_limit,
+        upload_rate_per_peer,
     } = context;
     let haves = HAVE_SIZE * geometry.total_pieces();
     let max_waiting_bytes = config.max_unsent_bytes.saturating_add(haves);
@@ -85,7 +86,7 @@ where
     let mut announced = geometry.no_pieces();
     let max_reads = config.reads_ahead.get().min(Semaphore::MAX_PERMITS);
     let reads = Arc::new(Semaphore::new(max_reads));
-    let upload_limit = upload_limit.child();
+    let upload_limit = upload_limit.sublimit(*upload_rate_per_peer);
     let mut failed_read_level = Level::Warn;
     loop {
         let deadline = match outbox.progress {

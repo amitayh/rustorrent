@@ -13,7 +13,7 @@ use super::config::SwarmConfig;
 use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::piece_states::tests::{At, data};
 use super::stats::{Phase, Stats, Traffic};
-use crate::core::{RateLimit, TransferRate};
+use crate::core::{MaxRate, RateLimit, TransferRate};
 use crate::geometry::tests::{geometry, pieces_at};
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
 use crate::piece_data::PieceData;
@@ -21,6 +21,13 @@ use crate::piece_data::PieceData;
 /// The address of every peer, in tests where it doesn't matter
 const ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 6881);
 const OTHER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 6881);
+
+#[derive(Default)]
+struct DownloadRates {
+    /// For all peers together
+    total: MaxRate,
+    per_peer: MaxRate,
+}
 
 /// Plays the rest of the client to a [`Swarm`]: tells it what happens, and
 /// returns every command it answers with.
@@ -38,14 +45,14 @@ impl Client {
     }
 
     fn with_geometry(geometry: Geometry, have: &[usize], config: SwarmConfig) -> Self {
-        Self::with_limits(geometry, have, config, [None, None])
+        Self::with_limits(geometry, have, config, DownloadRates::default())
     }
 
     fn with_limits(
         geometry: Geometry,
         have: &[usize],
         config: SwarmConfig,
-        rates: [Option<TransferRate>; 2],
+        rates: DownloadRates,
     ) -> Self {
         let geometry = Arc::new(geometry);
         let now = Instant::now();
@@ -54,7 +61,8 @@ impl Client {
                 Arc::clone(&geometry),
                 config,
                 pieces_at(&geometry, have),
-                RateLimit::new(rates.to_vec()),
+                RateLimit::new(rates.total),
+                rates.per_peer,
                 StdRng::seed_from_u64(0),
                 now,
             ),
@@ -78,9 +86,8 @@ impl Client {
         Self::new(torrent, &[], config)
     }
 
-    /// Has no pieces yet, and downloads no faster than `rates`: the one for all peers
-    /// together, and the one for each peer
-    fn with_rates(rates: [Option<TransferRate>; 2], torrent: (usize, usize)) -> Self {
+    /// Has no pieces yet, and downloads no faster than `rates`
+    fn with_rates(rates: DownloadRates, torrent: (usize, usize)) -> Self {
         Self::with_limits(full_blocks(torrent), &[], SwarmConfig::default(), rates)
     }
 
@@ -1168,13 +1175,18 @@ fn recovered_peer_is_asked_again_in_end_game() {
 
 // Limits
 
-/// For all peers together
-fn total(rate: TransferRate) -> [Option<TransferRate>; 2] {
-    [Some(rate), None]
+fn total(rate: TransferRate) -> DownloadRates {
+    DownloadRates {
+        total: MaxRate::AtMost(rate),
+        per_peer: MaxRate::Unlimited,
+    }
 }
 
-fn per_peer(rate: TransferRate) -> [Option<TransferRate>; 2] {
-    [None, Some(rate)]
+fn per_peer(rate: TransferRate) -> DownloadRates {
+    DownloadRates {
+        total: MaxRate::Unlimited,
+        per_peer: MaxRate::AtMost(rate),
+    }
 }
 
 fn blocks_per_second(blocks: u32) -> TransferRate {
@@ -1243,7 +1255,10 @@ fn peer_at_its_own_limit_leaves_blocks_to_the_others() {
 
 #[test]
 fn both_limits_hold_together() {
-    let rates = [Some(blocks_per_second(4)), Some(blocks_per_second(2))];
+    let rates = DownloadRates {
+        total: MaxRate::AtMost(blocks_per_second(4)),
+        per_peer: MaxRate::AtMost(blocks_per_second(2)),
+    };
     let mut client = Client::with_rates(rates, (1, 20));
     let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
     assert_eq!(client.unchoke(a), client.requests(a, 0..2));

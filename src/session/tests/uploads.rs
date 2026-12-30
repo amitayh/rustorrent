@@ -4,11 +4,12 @@ use super::*;
 use crate::core::TransferRate;
 
 impl Session {
-    /// A session that serves the peer, with the upload limit of all sessions
-    async fn serving_within(limit: &RateLimit) -> Self {
+    /// A session that serves the peer, with the upload limit of all sessions and the
+    /// rate of this one
+    async fn serving_within(total: &RateLimit, rate: MaxRate) -> Self {
         let (ours, theirs) = duplex(ROOMY);
         let config = SessionConfig::default();
-        let session = Self::over_with_limit(ours, theirs, 100, config, limit.clone());
+        let session = Self::over_with_limits(ours, theirs, 100, config, total.clone(), rate);
         let mut session = session.await;
         session.serve().await;
         session
@@ -16,7 +17,8 @@ impl Session {
 
     /// A session that sends at most `rate` bytes of blocks per second
     async fn serving_at(rate: u64) -> Self {
-        Self::serving_within(&RateLimit::new(vec![None, bytes_per_second(rate)])).await
+        let no_limit = RateLimit::new(MaxRate::Unlimited);
+        Self::serving_within(&no_limit, bytes_per_second(rate)).await
     }
 
     /// The swarm announces all pieces and unchokes the peer, which knows it
@@ -92,8 +94,8 @@ impl Session {
     }
 }
 
-fn bytes_per_second(bytes: u64) -> Option<TransferRate> {
-    Some(TransferRate::from_bytes_per_second(bytes))
+fn bytes_per_second(bytes: u64) -> MaxRate {
+    MaxRate::AtMost(TransferRate::from_bytes_per_second(bytes))
 }
 
 /// The answer to a request for `range`
@@ -628,9 +630,9 @@ async fn blocks_go_out_no_faster_than_the_limit_of_the_peer() {
 async fn sessions_share_the_total_limit() {
     let ranges = small_ranges(8);
     // A block per second
-    let total = RateLimit::new(vec![bytes_per_second(100)]);
-    let mut one = Session::serving_within(&total).await;
-    let mut other = Session::serving_within(&total).await;
+    let total = RateLimit::new(bytes_per_second(100));
+    let mut one = Session::serving_within(&total, MaxRate::Unlimited).await;
+    let mut other = Session::serving_within(&total, MaxRate::Unlimited).await;
     one.peer_requests(&ranges).await;
     other.peer_requests(&ranges).await;
     let (one, other) = tokio::join!(one.arrivals(&ranges), other.arrivals(&ranges));
@@ -645,11 +647,10 @@ async fn sessions_share_the_total_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_at_its_own_limit_takes_nothing_from_the_others() {
     let ranges = small_ranges(8);
-    // A block per second. Each session makes a child, and only that of `slow` has a limit
-    // of its own.
-    let total = RateLimit::new(vec![bytes_per_second(100), None, bytes_per_second(1)]);
-    let mut slow = Session::serving_within(&total.child()).await;
-    let mut fast = Session::serving_within(&total).await;
+    // A block per second
+    let total = RateLimit::new(bytes_per_second(100));
+    let mut slow = Session::serving_within(&total, bytes_per_second(1)).await;
+    let mut fast = Session::serving_within(&total, MaxRate::Unlimited).await;
     slow.peer_requests(&ranges).await;
     fast.peer_requests(&ranges).await;
     // The first block of the slow one goes too, but no other

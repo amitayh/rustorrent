@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::core::{PeerId, TransferRate};
+use crate::core::{MaxRate, PeerId};
 use crate::discovery::config::{DhtConfig, TrackerConfig};
 use crate::session::config::SessionConfig;
 use crate::storage::config::StorageConfig;
@@ -91,8 +91,8 @@ pub struct RateConfig {
     pub per_peer: Rates,
 }
 
-/// The limits for each direction. `None` means no limit. With a rate below 1 byte per
-/// second, [`Client::start`](crate::Client::start) returns an error.
+/// The limits for each direction. With a rate below 1 byte per second,
+/// [`Client::start`](crate::Client::start) returns an error.
 ///
 /// They hold on average. After a pause, a second's worth goes at once, and up to a block
 /// more.
@@ -102,10 +102,10 @@ pub struct Rates {
     ///
     /// With a [`tick_interval`](crate::Config::tick_interval) of more than a second,
     /// downloads can be slower than this.
-    pub download: Option<TransferRate>,
+    pub download: MaxRate,
     /// How fast we send blocks.
     ///
     /// With less than about 10 KB/s for all peers together, a block can take so long that
     /// peers stop waiting for it.
-    pub upload: Option<TransferRate>,
+    pub upload: MaxRate,
 }

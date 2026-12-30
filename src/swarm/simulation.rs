@@ -26,7 +26,7 @@ use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
 use super::order::PieceOrder;
 use super::peer::Interest;
 use super::stats::Phase;
-use crate::core::{RateLimit, TransferRate};
+use crate::core::{MaxRate, RateLimit, TransferRate};
 use crate::geometry::tests::geometry;
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
 use crate::piece_data::PieceData;
@@ -177,7 +177,8 @@ impl Simulation {
                 Arc::clone(&geometry),
                 config,
                 geometry.no_pieces(),
-                RateLimit::new(vec![limits.total_rate, limits.rate_per_peer]),
+                RateLimit::new(limits.total_rate),
+                limits.rate_per_peer,
                 StdRng::seed_from_u64(seed),
                 now,
             ),
@@ -202,9 +203,9 @@ impl Simulation {
             }
         }
         let limits = self.rules.limits;
-        let time_limit = match limits.total_rate.or(limits.rate_per_peer) {
-            None => TIME_LIMIT,
-            Some(_) => SLOW_TIME_LIMIT,
+        let time_limit = match (limits.total_rate, limits.rate_per_peer) {
+            (MaxRate::Unlimited, MaxRate::Unlimited) => TIME_LIMIT,
+            (MaxRate::AtMost(_), _) | (_, MaxRate::AtMost(_)) => SLOW_TIME_LIMIT,
         };
         while self.swarm.stats().phase() == Phase::Leeching {
             assert!(self.elapsed() < time_limit, "the download never finishes");
@@ -351,13 +352,13 @@ fn random_geometry(rng: &mut StdRng) -> Geometry {
 
 /// Often no limit, and otherwise something between a block in 8 seconds, which is longer
 /// than a stall, and 4 blocks per second.
-fn random_rate(rng: &mut StdRng) -> Option<TransferRate> {
+fn random_rate(rng: &mut StdRng) -> MaxRate {
     if rng.random() {
-        return None;
+        return MaxRate::Unlimited;
     }
     let blocks_per_second = 2f64.powf(rng.random_range(-3.0..2.0));
     let bytes_per_second = blocks_per_second * f64::from(BLOCK_SIZE);
-    Some(TransferRate::from_bytes_per_second(bytes_per_second as u64))
+    MaxRate::AtMost(TransferRate::from_bytes_per_second(bytes_per_second as u64))
 }
 
 /// Every block has other data, so that none can be taken for another.
@@ -732,8 +733,8 @@ struct Limits {
     requests_per_peer: usize,
     end_game_requesters: usize,
     storing: usize,
-    total_rate: Option<TransferRate>,
-    rate_per_peer: Option<TransferRate>,
+    total_rate: MaxRate,
+    rate_per_peer: MaxRate,
 }
 
 /// One session, as the swarm has to see it.
@@ -1150,9 +1151,12 @@ impl Rules {
 }
 
 impl Budget {
-    fn new(rate: Option<TransferRate>) -> Self {
-        // Without a limit, more than any download takes
-        let rate = rate.map_or(1e12, |rate| rate.bytes_per_second());
+    fn new(rate: MaxRate) -> Self {
+        let rate = match rate {
+            // More than any download takes
+            MaxRate::Unlimited => 1e12,
+            MaxRate::AtMost(rate) => rate.bytes_per_second(),
+        };
         Self { rate, bytes: rate }
     }
 

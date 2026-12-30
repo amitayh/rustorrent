@@ -25,7 +25,7 @@ use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
-use crate::core::RateLimit;
+use crate::core::{MaxRate, RateLimit};
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
 use addresses::Addresses;
 use availability::Availability;
@@ -47,9 +47,10 @@ pub struct Swarm {
     /// The limit on what we ask all peers for together. A download has no other brake:
     /// whatever we ask for, the peers send as fast as they can.
     ///
-    /// Each peer has a child of it, which has to agree with `states`: a request takes its
+    /// Each peer has a sublimit of it, which has to agree with `states`: a request takes its
     /// size from there, and gives it back if we stop waiting for the block.
     download_limit: RateLimit,
+    download_rate_per_peer: MaxRate,
     /// The sum of what all `peers` have
     availability: Availability,
     /// The sessions that have not ended
@@ -91,6 +92,7 @@ impl Swarm {
         config: SwarmConfig,
         have: PieceSet,
         download_limit: RateLimit,
+        download_rate_per_peer: MaxRate,
         rng: StdRng,
         now: Instant,
     ) -> Self {
@@ -98,6 +100,7 @@ impl Swarm {
         Self {
             states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
             download_limit,
+            download_rate_per_peer,
             availability: Availability::new(&geometry),
             peers: BTreeMap::new(),
             addresses: Addresses::new(
@@ -184,7 +187,7 @@ impl Swarm {
             addr,
             self.geometry.no_pieces(),
             self.config.rate_window,
-            self.download_limit.child(),
+            self.download_limit.sublimit(self.download_rate_per_peer),
         );
         self.peers.insert(id, peer);
         let have = self.states.have();

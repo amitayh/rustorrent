@@ -16,6 +16,7 @@ use tokio::task::{JoinError, JoinSet, spawn_blocking};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::core::MaxRate;
 use crate::discovery::{dht, tiers, tracker};
 use crate::metainfo::{Metainfo, Visibility};
 use crate::swarm::stats::Stats;
@@ -97,10 +98,13 @@ impl Client {
             ("download per peer", rates.per_peer.download),
             ("upload per peer", rates.per_peer.upload),
         ] {
-            ensure!(
-                rate.is_none_or(|rate| rate.bytes_per_second() >= 1.0),
-                "the limit on the {limit} is below 1 byte per second"
-            );
+            match rate {
+                MaxRate::Unlimited => (),
+                MaxRate::AtMost(rate) => ensure!(
+                    rate.bytes_per_second() >= 1.0,
+                    "the limit on the {limit} is below 1 byte per second"
+                ),
+            }
         }
         // Before the files, so that nobody waits for the check to hear of a port
         // that is taken

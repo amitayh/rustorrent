@@ -63,7 +63,7 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `DhtConfig`, `ConnectionConfig`, `RateConfig` with its `Rates`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase` and `TransferRate`.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `DhtConfig`, `ConnectionConfig`, `RateConfig` with its `Rates`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase`, `TransferRate` and `MaxRate`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
@@ -91,7 +91,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Availability** (`swarm/availability.rs`): How many connected peers have each piece
 - **Choker** (`swarm/choker.rs`): Chooses whom to serve: the fastest interested peers, plus a random one that changes every few rounds. Peers are ranked by what they give us while leeching, and by what they take while seeding
 - **Stats** (`swarm/stats.rs`): Torrent-wide progress and rates, and the `Phase`: `Leeching` or `Seeding`
-- **Download limit**: A request takes its size from the peer's `RateLimit`, a child of the one for all peers, and gives it back when we stop waiting for the block. What arrives unasked takes from it too
+- **Download limit**: A request takes its size from the peer's `RateLimit`, a sublimit of the one for all peers, and gives it back when we stop waiting for the block. What arrives unasked takes from it too
 - **Stalls**: A peer that delivers nothing for `stall_timeout` loses its requests to others, and gets one at a time until it delivers again
 - **Seeders**: Once we have every piece, the swarm hangs up on every peer that has them too, and forgets its address until it is found again. Neither side needs the other, and the peer would take the place of one that needs us
 - **End game**: Once every missing block is requested, peers with free slots are asked for copies of blocks in flight at others. The first to arrive wins, and the others are cancelled
@@ -102,7 +102,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Reader** (`session/reader.rs`): Checks every message against the torrent. A `Have`, bitfield or block that can't belong to it ends the session
 - **Writer** (`session/writer.rs`): Sends what the swarm and the peer ask for, and keep-alives
 - **Uploads** (`session/uploads.rs`): The session serves upload requests by itself, straight from disk. The swarm only chokes or unchokes the peer, and hears how much was sent
-  - Each block has a task that waits for the session's upload limit, a child of the one that all sessions share, and then reads the block. Everything else goes out meanwhile
+  - Each block has a task that waits for the session's upload limit, a sublimit of the one that all sessions share, and then reads the block. Everything else goes out meanwhile
 
 #### 4. **Discovery** (`src/discovery/`)
 - Each source of peers is a task that sends addresses into one channel
@@ -135,7 +135,7 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 
 #### 10. **Core Utilities** (`src/core/`)
 - Traits for encoding and decoding, the `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
-- **RateLimit** (`core/rate_limit.rs`): Lets so many bytes per second go, at several levels: all peers together, and each peer by itself. The limit of a peer is a `child` of the total. A block goes when every level has something left, even if it is larger, and counts for all of them. Uploads wait for that, and the swarm only asks. Don't `take` while somebody waits for the same level: they may not notice. Blocks that wait for the same level go in the order in which they came, and take nothing until then
+- **RateLimit** (`core/rate_limit.rs`): Lets so many bytes per second go, at several levels: all peers together, and each peer by itself. The limit of a peer is a `sublimit` of the total. Both `new` and `sublimit` take the `MaxRate` of their own level: `Unlimited`, or `AtMost` some `TransferRate`. A block goes when every level has something left, even if it is larger, and counts for all of them. Uploads wait for that, and the swarm only asks. Don't `take` while somebody waits for the same level: they may not notice. Blocks that wait for the same level go in the order in which they came, and take nothing until then
 
 #### 11. **Terminal UI** (`src/ui/`, binary only)
 - **UiState** (`ui/mod.rs`): the torrent's name and size, its latest `Stats` once the files are checked, and whether the client is shutting down
@@ -238,7 +238,7 @@ An order that follows something that changes, such as a playback position, also 
 
 The app uses the defaults for everything but the folder. Each part of the client has its own config in `Config`. A new value goes into one of those, unless several parts need it, like `port` and `peer_id`.
 
-`Duration::MAX` means never, and `NonZeroUsize::MAX` or `usize::MAX` means no limit, as `None` does for a rate. The exceptions:
+`Duration::MAX` means never, and `NonZeroUsize::MAX` or `usize::MAX` means no limit, as `MaxRate::Unlimited` does for a rate. The exceptions:
 - `requests_per_peer`: Tens of thousands of requests at a time can end the session, unless `max_unsent_bytes` is higher too
 - `read_buffer_size`: Every session allocates this much when it starts
 - `rate_window`: Without a limit, it takes more and more memory
