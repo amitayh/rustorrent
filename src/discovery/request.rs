@@ -1,4 +1,5 @@
 use crate::core::{PeerId, Sha1};
+use crate::swarm::event::AnnounceEvent;
 
 #[derive(Debug)]
 pub struct AnnounceRequest {
@@ -15,12 +16,4 @@ pub struct AnnounceRequest {
     pub left: u64,
     pub event: Option<AnnounceEvent>,
     pub tracker_id: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum AnnounceEvent {
-    /// The first request to the tracker must include the event key with this value.
-    Started,
-    /// Must be sent to the tracker if the client is shutting down gracefully.
-    Stopped,
 }

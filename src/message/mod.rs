@@ -117,7 +117,7 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use tokio_util::codec::Framed;
 
-    use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1};
+    use crate::core::{PeerId, Sha1};
 
     use super::*;
 

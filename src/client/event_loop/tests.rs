@@ -8,27 +8,27 @@ use std::task::{Context, Poll};
 
 use bit_set::BitSet;
 use futures::SinkExt;
-use futures::future::BoxFuture;
 use log::Level;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex, join, sink};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, Join, ReadBuf, Sink, duplex, join, sink,
+};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 
 use super::*;
 use crate::client::config::ConnectionConfig;
-use crate::core::{AsyncEncoder, MaxRate, PeerId, Sha1, TransferRate};
+use crate::core::{MaxRate, PeerId, Sha1, TransferRate};
 use crate::fixtures::{
-    ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, test_metainfo as one_file, three_files,
-    with_one_blocking_thread,
+    ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, soon, test_metainfo as one_file,
+    three_files, with_one_blocking_thread,
 };
 use crate::message::{Message, MessageCodec, WireRange};
-use crate::metainfo::FileEntry;
+use crate::metainfo::{FileEntry, Visibility};
 use crate::swarm::config::SwarmConfig;
+use crate::swarm::event::TrackerIds;
 use crate::transport::Tcp;
-
-/// For what should happen: long, so that a slow machine passes too
-const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Short, so that no test waits long for a tick
 const TICK: Duration = Duration::from_millis(20);
@@ -93,8 +93,107 @@ fn pieces_on_disk(folder: &TempDir) -> Vec<usize> {
         .collect()
 }
 
-async fn soon<R>(what: impl Future<Output = R>) -> R {
-    timeout(PATIENCE, what).await.expect("it takes too long")
+/// Trackers and a DHT that the test plays: it gets every announce and every search, and
+/// answers them.
+struct FakeDiscovery {
+    announces: UnboundedSender<Announce>,
+    searches: UnboundedSender<Search>,
+}
+
+/// An announce in progress. Dropping `reply` makes it panic. No other test may drop one,
+/// or a [`Search`], while its event loop still runs: all tests share the log, and one test
+/// for each of the two counts the lines of its panic.
+struct Announce {
+    tracker: TrackerId,
+    event: Option<AnnounceEvent>,
+    progress: Progress,
+    reply: oneshot::Sender<Result<Duration>>,
+}
+
+/// Ends a search. Dropping it makes the search panic.
+type Search = oneshot::Sender<Result<()>>;
+
+/// What a [`FakeDiscovery`] was asked for
+struct Asked {
+    announces: UnboundedReceiver<Announce>,
+    searches: UnboundedReceiver<Search>,
+}
+
+impl FakeDiscovery {
+    fn new() -> (Self, Asked) {
+        let (announces, announces_rx) = mpsc::unbounded_channel();
+        let (searches, searches_rx) = mpsc::unbounded_channel();
+        let asked = Asked {
+            announces: announces_rx,
+            searches: searches_rx,
+        };
+        (
+            Self {
+                announces,
+                searches,
+            },
+            asked,
+        )
+    }
+}
+
+impl Discovery for FakeDiscovery {
+    async fn announce(
+        &self,
+        tracker: TrackerId,
+        event: Option<AnnounceEvent>,
+        progress: Progress,
+    ) -> Result<Duration> {
+        let (reply, answer) = oneshot::channel();
+        let announce = Announce {
+            tracker,
+            event,
+            progress,
+            reply,
+        };
+        let _ = self.announces.send(announce);
+        answer.await.expect("the test dropped the announce")
+    }
+
+    async fn search_dht(&self) -> Result<()> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.searches.send(reply);
+        answer.await.expect("the test dropped the search")
+    }
+}
+
+fn trackers<const N: usize>() -> [TrackerId; N] {
+    let mut ids = TrackerIds::default();
+    std::array::from_fn(|_| ids.next_id())
+}
+
+fn no_sources() -> PeerSources {
+    PeerSources {
+        tracker_groups: Vec::new(),
+        visibility: Visibility::Private,
+    }
+}
+
+/// [`run`] with peers only from `found`
+async fn run_without_sources(
+    torrent: OpenTorrent,
+    transport: Arc<Node>,
+    found: mpsc::Receiver<SocketAddr>,
+    stats: watch::Sender<Stats>,
+    stop: CancellationToken,
+) -> Result<()> {
+    let (discovery, _) = FakeDiscovery::new();
+    let discovery = Arc::new(discovery);
+    run(
+        torrent,
+        transport,
+        discovery,
+        no_sources(),
+        found,
+        stats,
+        stop,
+    )
+    .await
 }
 
 /// The event loop of a client, in a task
@@ -108,27 +207,68 @@ struct RunningLoop<T> {
 
 impl<T: Transport> RunningLoop<T> {
     fn start(torrent: OpenTorrent, transport: T) -> Self {
+        let (client, _) = Self::with_sources(torrent, transport, no_sources());
+        client
+    }
+
+    fn with_trackers(
+        torrent: OpenTorrent,
+        transport: T,
+        tracker_groups: Vec<Vec<TrackerId>>,
+    ) -> (Self, UnboundedReceiver<Announce>) {
+        let sources = PeerSources {
+            tracker_groups,
+            ..no_sources()
+        };
+        let (client, asked) = Self::with_sources(torrent, transport, sources);
+        (client, asked.announces)
+    }
+
+    fn with_dht(torrent: OpenTorrent, transport: T) -> (Self, UnboundedReceiver<Search>) {
+        let sources = PeerSources {
+            visibility: Visibility::Public,
+            ..no_sources()
+        };
+        let (client, asked) = Self::with_sources(torrent, transport, sources);
+        (client, asked.searches)
+    }
+
+    fn with_sources(torrent: OpenTorrent, transport: T, sources: PeerSources) -> (Self, Asked) {
         let transport = Arc::new(transport);
+        let (discovery, asked) = FakeDiscovery::new();
         let (found, found_rx) = mpsc::channel(8);
         let (stats_tx, stats) = watch::channel(torrent.stats());
         let stop = CancellationToken::new();
         let running = tokio::spawn({
             let (transport, stop) = (Arc::clone(&transport), stop.clone());
             async move {
-                let result = run(torrent, Arc::clone(&transport), found_rx, stats_tx, stop).await;
-                // The tasks that dial and accept have one too. This is the moment to
-                // look: any later, and those that were only told to end have ended.
+                let discovery = Arc::new(discovery);
+                let result = run(
+                    torrent,
+                    Arc::clone(&transport),
+                    Arc::clone(&discovery),
+                    sources,
+                    found_rx,
+                    stats_tx,
+                    stop,
+                )
+                .await;
+                // The tasks that dial, accept, announce and search have one too. This is
+                // the moment to look: any later, and those that were only told to end
+                // have ended.
                 assert_eq!(Arc::strong_count(&transport), 2, "a task goes on");
+                assert_eq!(Arc::strong_count(&discovery), 1, "discovery goes on");
                 result
             }
         });
-        Self {
+        let client = Self {
             transport,
             found,
             stats,
             stop,
             running,
-        }
+        };
+        (client, asked)
     }
 
     async fn find(&self, addr: SocketAddr) {
@@ -719,49 +859,88 @@ async fn a_dial_waits_for_room() {
     client.stop().await;
 }
 
-/// A transport on which nobody dials us, and that connects us to whatever the test
-/// likes, whenever it likes
-struct Dialer<F> {
-    connect: F,
+/// What a peer says, and then how reading goes on
+struct Script {
+    words: Cursor<Vec<u8>>,
+    rest: Rest,
+}
+
+enum Rest {
+    Silence,
+    Panic,
+}
+
+impl AsyncRead for Script {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.words.position() < self.words.get_ref().len() as u64 {
+            return Pin::new(&mut self.words).poll_read(context, buf);
+        }
+        match self.rest {
+            // Nothing wakes it. The time limits of the client end the wait.
+            Rest::Silence => Poll::Pending,
+            Rest::Panic => panic!("this is part of the test"),
+        }
+    }
+}
+
+/// How each dial goes
+enum Dial {
+    /// It takes this long. Then the peer says nothing.
+    SilentAfter(Duration),
+    Panics,
+    /// The peer shakes hands, and then the session panics
+    PanicsInSession,
+}
+
+/// A transport on which nobody dials us, and where what we send is lost
+struct Dialer {
+    dial: Dial,
     dialed: UnboundedSender<SocketAddr>,
 }
 
-impl<S, F, Connecting> Transport for Dialer<F>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn() -> Connecting + Send + Sync + 'static,
-    Connecting: Future<Output = S> + Send,
-{
-    type Incoming = S;
-    type Stream = S;
+impl Transport for Dialer {
+    type Incoming = Join<Script, Sink>;
+    type Stream = Join<Script, Sink>;
 
-    async fn dial(&self, addr: SocketAddr) -> io::Result<S> {
+    async fn dial(&self, addr: SocketAddr) -> io::Result<Self::Stream> {
         self.dialed.send(addr).unwrap();
-        Ok((self.connect)().await)
+        let mut words = Vec::new();
+        let rest = match self.dial {
+            Dial::SilentAfter(time) => {
+                sleep(time).await;
+                Rest::Silence
+            }
+            Dial::Panics => panic!("this is part of the test"),
+            Dial::PanicsInSession => {
+                Peer::handshake().encode(&mut words).await.unwrap();
+                Rest::Panic
+            }
+        };
+        let words = Cursor::new(words);
+        Ok(join(Script { words, rest }, sink()))
     }
 
-    async fn accept(&self) -> io::Result<(S, SocketAddr)> {
+    async fn accept(&self) -> io::Result<(Self::Incoming, SocketAddr)> {
         std::future::pending().await
     }
 
-    async fn complete(&self, incoming: S) -> io::Result<S> {
+    async fn complete(&self, incoming: Self::Incoming) -> io::Result<Self::Stream> {
         Ok(incoming)
     }
 }
 
-/// The client dials an address again by itself, after a connection that `connect` makes
-/// has failed in less than `time`.
-async fn is_dialed_again<S, F, Connecting>(connect: F, time: Duration)
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn() -> Connecting + Send + Sync + 'static,
-    Connecting: Future<Output = S> + Send + 'static,
-{
+/// The client dials an address again by itself, after a connection that goes like
+/// `dial` has failed in less than `time`.
+async fn is_dialed_again(dial: Dial, time: Duration) {
     let folder = folder();
     let (dialed, mut dials) = mpsc::unbounded_channel();
     let config = config(&folder);
     let first_redial = config.swarm.first_redial;
-    let client = RunningLoop::start(open(&one_file(), config), Dialer { connect, dialed });
+    let client = RunningLoop::start(open(&one_file(), config), Dialer { dial, dialed });
     let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
 
     client.find(addr).await;
@@ -780,70 +959,39 @@ const TOO_LONG: Duration = Duration::from_secs(11);
 
 #[tokio::test(start_paused = true)]
 async fn an_address_is_dialed_again_when_a_dial_never_ends() {
-    let never = std::future::pending::<DuplexStream>;
-    is_dialed_again(never, TOO_LONG).await;
-}
-
-/// Connects after `time`, to a peer that says nothing
-fn silent_after(time: Duration) -> impl Fn() -> BoxFuture<'static, DuplexStream> {
-    let peers = Mutex::new(Vec::new());
-    move || {
-        let (ours, theirs) = duplex(1024);
-        peers.lock().unwrap().push(theirs);
-        Box::pin(async move {
-            sleep(time).await;
-            ours
-        })
-    }
+    is_dialed_again(Dial::SilentAfter(NEVER), TOO_LONG).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_address_that_never_answers_is_dialed_again() {
-    is_dialed_again(silent_after(Duration::ZERO), TOO_LONG).await;
+    is_dialed_again(Dial::SilentAfter(Duration::ZERO), TOO_LONG).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_dial_and_the_handshake_share_one_time_limit() {
-    is_dialed_again(silent_after(6 * SECOND), TOO_LONG).await;
+    is_dialed_again(Dial::SilentAfter(6 * SECOND), TOO_LONG).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_address_is_dialed_again_after_a_panic_in_dial() {
-    async fn panics() -> DuplexStream {
-        panic!("this is part of the test")
-    }
-    is_dialed_again(panics, SECOND).await;
-}
-
-/// A connection that fails in the worst way
-struct PanicsOnRead;
-
-impl AsyncRead for PanicsOnRead {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        _: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        panic!("this is part of the test")
-    }
+    is_dialed_again(Dial::Panics, SECOND).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_address_is_dialed_again_after_a_panic_in_the_session() {
-    let mut handshake = Vec::new();
-    Peer::handshake().encode(&mut handshake).await.unwrap();
-    let connect = move || {
-        let reader = Cursor::new(handshake.clone()).chain(PanicsOnRead);
-        std::future::ready(join(reader, sink()))
-    };
-    is_dialed_again(connect, SECOND).await;
+    is_dialed_again(Dial::PanicsInSession, SECOND).await;
+}
+
+/// How accepting fails
+enum Failure {
+    Error,
+    Panic,
 }
 
 /// A node that can't accept at first
 struct Flaky {
     node: Node,
-    /// Makes the error, or panics
-    fail: fn() -> io::Error,
+    fail: Failure,
     failures_left: AtomicUsize,
     /// When `accept` was called
     calls: Arc<Mutex<Vec<Instant>>>,
@@ -862,7 +1010,10 @@ impl Transport for Flaky {
         let one_less = |left: usize| left.checked_sub(1);
         let order = Ordering::Relaxed;
         match self.failures_left.try_update(order, order, one_less) {
-            Ok(_) => Err((self.fail)()),
+            Ok(_) => match self.fail {
+                Failure::Error => Err(io::Error::other("this is part of the test")),
+                Failure::Panic => panic!("this is part of the test"),
+            },
             Err(_) => self.node.accept().await,
         }
     }
@@ -873,7 +1024,7 @@ impl Transport for Flaky {
 }
 
 /// Accepting goes on when it failed with `fail`, but not at once.
-async fn accepts_after(fail: fn() -> io::Error) {
+async fn accepts_after(fail: Failure) {
     let folder = folder_with_alice();
     let network = Network::default();
     let node = network.join(1);
@@ -904,12 +1055,12 @@ async fn accepts_after(fail: fn() -> io::Error) {
 
 #[tokio::test(start_paused = true)]
 async fn accepting_goes_on_after_an_error() {
-    accepts_after(|| io::Error::other("this is part of the test")).await;
+    accepts_after(Failure::Error).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn accepting_goes_on_after_a_panic() {
-    accepts_after(|| panic!("this is part of the test")).await;
+    accepts_after(Failure::Panic).await;
 }
 
 /// A node that waits for a byte from everyone who dials it. The byte says how that
@@ -1056,7 +1207,7 @@ async fn blocks_that_wait_when_a_tick_is_late_came_in_time() {
     let (stats, _) = watch::channel(torrent.stats());
     let (found, found_rx) = mpsc::channel(1);
     let transport = Arc::new(network.join(2));
-    let mut running = pin!(run(
+    let mut running = pin!(run_without_sources(
         torrent,
         transport,
         found_rx,
@@ -1092,7 +1243,7 @@ async fn missed_ticks_are_not_made_up_for() {
     let (_, found) = mpsc::channel(1);
     let transport = Arc::new(Network::default().join(1));
     let stop = CancellationToken::new();
-    let mut running = pin!(run(torrent, transport, found, stats, stop));
+    let mut running = pin!(run_without_sources(torrent, transport, found, stats, stop));
 
     let changed = meanwhile(running.as_mut(), published.changed());
     changed.await.unwrap();
@@ -1306,7 +1457,13 @@ async fn blocks_that_wait_when_it_stops_are_stored() {
     let (found, found_rx) = mpsc::channel(1);
     let transport = Arc::new(network.join(2));
     let stop = CancellationToken::new();
-    let mut running = pin!(run(torrent, transport, found_rx, stats, stop.clone()));
+    let mut running = pin!(run_without_sources(
+        torrent,
+        transport,
+        found_rx,
+        stats,
+        stop.clone()
+    ));
 
     found.send(node.addr).await.unwrap();
     let (mut peer, requests) = meanwhile(running.as_mut(), async {
@@ -1348,7 +1505,13 @@ async fn stopping_doesnt_wait_for_busy_peers() {
     let (stats, published) = watch::channel(torrent.stats());
     let (_found, found) = mpsc::channel(1);
     let stop = CancellationToken::new();
-    let mut running = pin!(run(torrent, Arc::new(node), found, stats, stop.clone()));
+    let mut running = pin!(run_without_sources(
+        torrent,
+        Arc::new(node),
+        found,
+        stats,
+        stop.clone()
+    ));
 
     let mut peers = Vec::new();
     for number in 2..5 {
@@ -1454,4 +1617,138 @@ async fn dropping_it_ends_everything() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn dropping_it_ends_the_search() {
+    let folder = folder();
+    let torrent = open(&one_file(), config(&folder));
+    let (client, mut searches) = RunningLoop::with_dht(torrent, Network::default().join(1));
+    let search = soon(searches.recv()).await.unwrap();
+
+    client.running.abort();
+    soon(async {
+        while !search.is_closed() {
+            sleep(TICK).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn announces_at_the_start_and_after_the_interval() {
+    let folder = folder();
+    let [tracker] = trackers();
+    let mut config = config(&folder);
+    config.tick_interval = SECOND;
+    config.swarm.announcing.first_retry = SECOND;
+    let node = Network::default().join(1);
+    let torrent = open(&one_file(), config);
+    let started = Instant::now();
+    let (client, mut announces) = RunningLoop::with_trackers(torrent, node, vec![vec![tracker]]);
+
+    let first = soon(announces.recv()).await.unwrap();
+    assert!(started.elapsed() < SECOND, "it waited for a tick");
+    assert_eq!(first.tracker, tracker);
+    assert_eq!(first.event, Some(AnnounceEvent::Started));
+    assert_eq!(first.progress.left, ALICE_SIZE as u64);
+    let answered = Instant::now();
+    first.reply.send(Ok(5 * SECOND)).unwrap();
+
+    let second = soon(announces.recv()).await.unwrap();
+    assert!(answered.elapsed() >= 5 * SECOND, "it came early");
+    assert_eq!((second.tracker, second.event), (tracker, None));
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_announce_and_one_that_panics_move_on_to_the_next_tracker() {
+    let log = Log::start();
+    let folder = folder();
+    let [a, b, c] = trackers();
+    let node = Network::default().join(1);
+    let torrent = open(&one_file(), config(&folder));
+    let (client, mut announces) = RunningLoop::with_trackers(torrent, node, vec![vec![a, b, c]]);
+
+    let (failure, panic) = ("this failure of a tracker", "the test dropped the announce");
+    let first = soon(announces.recv()).await.unwrap();
+    assert_eq!(first.tracker, a);
+    first.reply.send(Err(anyhow!(failure))).unwrap();
+    let second = soon(announces.recv()).await.unwrap();
+    assert_eq!(second.tracker, b);
+    drop(second.reply);
+    let third = soon(announces.recv()).await.unwrap();
+    assert_eq!(third.tracker, c);
+
+    assert_eq!(log.levels_of(failure), [Level::Warn]);
+    assert_eq!(log.levels_of(panic), [Level::Error]);
+    client.stop().await;
+}
+
+/// `client` gets a piece that it can't write to `folder`, and ends.
+async fn fail(client: RunningLoop<Node>, folder: &TempDir, network: &Network) {
+    let node = network.join(3);
+    client.find(node.addr).await;
+    let mut peer = Peer::accept(&node).await;
+    let mut requests = peer.offer_all().await;
+    requests.retain(|range| range.piece == 0);
+    peer.deliver(&requests).await;
+    let (result, _) = client.ends().await;
+    assert_failed(result, folder);
+}
+
+#[tokio::test]
+async fn nothing_goes_on_after_the_end() {
+    let network = Network::default();
+    let [tracker] = trackers();
+    let start = async |torrent, node| {
+        let sources = PeerSources {
+            tracker_groups: vec![vec![tracker]],
+            visibility: Visibility::Public,
+        };
+        let (client, mut asked) = RunningLoop::with_sources(torrent, node, sources);
+        let announce = soon(asked.announces.recv()).await.unwrap();
+        let search = soon(asked.searches.recv()).await.unwrap();
+        assert!(!announce.reply.is_closed());
+        assert!(!search.is_closed());
+        (client, announce, search)
+    };
+
+    let folder = folder();
+    let torrent = open(&one_file(), config(&folder));
+    let (client, announce, search) = start(torrent, network.join(1)).await;
+    client.stop().await;
+    assert!(announce.reply.is_closed());
+    assert!(search.is_closed());
+
+    let folder = TempDir::with_read_only_part("event-loop");
+    let torrent = open(&three_files(), config(&folder));
+    let (client, announce, search) = start(torrent, network.join(2)).await;
+    fail(client, &folder, &network).await;
+    assert!(announce.reply.is_closed());
+    assert!(search.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_search_that_fails_and_one_that_panics_are_tried_again() {
+    let log = Log::start();
+    let folder = folder();
+    let mut config = config(&folder);
+    config.swarm.searching.first_retry = SECOND;
+    let node = Network::default().join(1);
+    let torrent = open(&one_file(), config);
+    let (client, mut searches) = RunningLoop::with_dht(torrent, node);
+
+    let (failure, panic) = ("this failure of a search", "the test dropped the search");
+    let first = soon(searches.recv()).await.unwrap();
+    first.send(Err(anyhow!(failure))).unwrap();
+    let second = soon(searches.recv()).await.unwrap();
+    drop(second);
+    let third = soon(searches.recv()).await.unwrap();
+    assert!(!third.is_closed());
+
+    for words in [failure, panic] {
+        assert_eq!(log.levels_of(words), [Level::Error], "{words}");
+    }
+    client.stop().await;
 }

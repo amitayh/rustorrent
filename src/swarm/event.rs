@@ -1,9 +1,11 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use tokio_util::bytes::Bytes;
 
 use crate::geometry::{BlockId, PieceIndex, PieceSet};
 use crate::piece_data::PieceData;
+use crate::swarm::stats::Stats;
 
 /// One connection to a peer. An id is never reused, so a late event of a closed
 /// connection can't be taken for one of the next.
@@ -24,9 +26,64 @@ impl SessionIds {
     }
 }
 
+/// One of the torrent's trackers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TrackerId(u32);
+
+/// Makes every [`TrackerId`], each one once.
+#[derive(Debug, Default)]
+pub struct TrackerIds {
+    next: u32,
+}
+
+impl TrackerIds {
+    pub fn next_id(&mut self) -> TrackerId {
+        let id = TrackerId(self.next);
+        self.next += 1;
+        id
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnounceEvent {
+    /// The first request to the tracker must include the event key with this value.
+    Started,
+    /// Must be sent to the tracker if the client is shutting down gracefully.
+    Stopped,
+}
+
+/// What we tell trackers about how far we are, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub left: u64,
+}
+
+impl From<&Stats> for Progress {
+    fn from(stats: &Stats) -> Self {
+        Self {
+            uploaded: stats.upload.bytes,
+            downloaded: stats.download.bytes,
+            left: stats.left,
+        }
+    }
+}
+
 /// What happened.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The client is ready, and looks for peers from now on
+    Started,
+    /// A tracker answered a [`Command::Announce`], and asks us to wait for `interval`
+    Announced {
+        tracker: TrackerId,
+        interval: Duration,
+    },
+    /// A [`Command::Announce`] got no answer that makes sense
+    AnnounceFailed(TrackerId),
+    /// A [`Command::SearchDht`] is done, whether it found anything or failed
+    SearchEnded,
     /// A peer may be reachable at this address
     PeerFound(SocketAddr),
     /// A [`Command::Dial`] did not lead to a session
@@ -46,16 +103,27 @@ pub enum Event {
     /// A piece from [`Command::Store`] did not match its hash
     PieceCorrupt(PieceIndex),
     /// Some time passed. Whatever depends on the time waits for the next one of
-    /// these: stalls, choking rounds, rates, dialing again, and requests to a peer
-    /// that a limit left idle.
+    /// these: stalls, choking rounds, rates, announcing, searching and dialing again, and
+    /// requests to a peer that a limit left idle.
     Tick,
-    /// The client stops. All sessions are about to end, and nobody is dialed any more.
+    /// The client stops. All sessions are about to end, and there are no more dials,
+    /// announces or searches.
     Stopping,
 }
 
 /// What to do about it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Announce us to a tracker. Answered by [`Event::Announced`] or
+    /// [`Event::AnnounceFailed`]. The peers that it knows come as [`Event::PeerFound`].
+    Announce {
+        tracker: TrackerId,
+        event: Option<AnnounceEvent>,
+        progress: Progress,
+    },
+    /// Announce us on the DHT and look for peers there. Answered by
+    /// [`Event::SearchEnded`]. The peers come as [`Event::PeerFound`].
+    SearchDht,
     /// Connect to a peer. Answered by [`Event::Connected`] or [`Event::DialFailed`].
     Dial(SocketAddr),
     Send(SessionId, ToPeer),

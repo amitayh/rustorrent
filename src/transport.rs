@@ -4,8 +4,9 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use log::info;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+
+use crate::core::Stream;
 
 /// Makes connections to peers. The rest of the client only sees the byte streams.
 ///
@@ -18,7 +19,7 @@ pub trait Transport: Send + Sync + 'static {
     /// one forgets to call its `complete`.
     type Incoming: Send + 'static;
 
-    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    type Stream: Stream;
 
     /// Connects to the peer at `addr`, until both are ready to talk. The caller limits
     /// the time, and drops this when it is up.
@@ -107,11 +108,11 @@ mod tests {
     use super::*;
 
     /// Each side has the same address for the side that dials.
-    async fn connects_over(loopback: impl Into<SocketAddr>) {
+    async fn connects_over(loopback: SocketAddr) {
         let ours = Tcp::bind(0).await.unwrap();
         let theirs = Tcp::bind(0).await.unwrap();
 
-        let mut addr = loopback.into();
+        let mut addr = loopback;
         addr.set_port(theirs.port().unwrap());
         let mut dialed = ours.dial(addr).await.unwrap();
         let (incoming, from) = theirs.accept().await.unwrap();
@@ -126,12 +127,12 @@ mod tests {
 
     #[tokio::test]
     async fn connects_over_ipv4() {
-        connects_over((Ipv4Addr::LOCALHOST, 0)).await;
+        connects_over((Ipv4Addr::LOCALHOST, 0).into()).await;
     }
 
     #[tokio::test]
     async fn connects_over_ipv6() {
-        connects_over((Ipv6Addr::LOCALHOST, 0)).await;
+        connects_over((Ipv6Addr::LOCALHOST, 0).into()).await;
     }
 
     #[tokio::test]
@@ -154,6 +155,6 @@ mod tests {
     #[tokio::test]
     async fn connects_over_a_link_local_address() {
         let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-        connects_over(std::net::SocketAddrV6::new(ip, 0, 0, 1)).await;
+        connects_over(std::net::SocketAddrV6::new(ip, 0, 0, 1).into()).await;
     }
 }

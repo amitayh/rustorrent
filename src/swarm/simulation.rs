@@ -20,15 +20,18 @@ use rand::{Rng, SeedableRng};
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
-use super::Swarm;
-use super::config::SwarmConfig;
-use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
+use super::config::{AnnounceConfig, SearchConfig, SwarmConfig};
+use super::event::{
+    AnnounceEvent, Command, Event, FromPeer, SessionId, SessionIds, ToPeer, TrackerId, TrackerIds,
+};
 use super::order::PieceOrder;
 use super::peer::Interest;
 use super::stats::Phase;
+use super::{PeerSources, Swarm};
 use crate::core::{MaxRate, Rates, TransferRate};
 use crate::geometry::tests::geometry;
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
+use crate::metainfo::Visibility;
 use crate::piece_data::PieceData;
 
 /// How many downloads to simulate with each [`PieceOrder`]
@@ -43,6 +46,19 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shorter than by default too, because the download may have to wait for it
 const FIRST_REDIAL: Duration = Duration::from_secs(1);
+
+/// Short enough for several rounds of announces in every download
+const ANNOUNCING: AnnounceConfig = AnnounceConfig {
+    first_retry: Duration::from_secs(1),
+    max_retry: Duration::from_secs(4),
+    max_interval: Duration::from_secs(5),
+};
+
+/// The same for the searches of the DHT
+const SEARCHING: SearchConfig = SearchConfig {
+    interval: Duration::from_secs(5),
+    first_retry: Duration::from_secs(1),
+};
 
 /// How long a download may take in simulated time. The longest of 100,000 took less
 /// than a quarter of this.
@@ -76,6 +92,12 @@ enum Case {
     HangUp,
     /// A peer could have been asked for a block, if there were no limit on the rate
     RateLimit,
+    /// An announce failed, and another tracker of the group was tried at once
+    NextTracker,
+    /// A tracker that had answered was announced to again
+    AnnounceAgain,
+    /// The DHT was searched again
+    SearchAgain,
 }
 
 #[test]
@@ -106,6 +128,9 @@ fn finish_random_downloads(order: PieceOrder) {
         Case::Redial,
         Case::HangUp,
         Case::RateLimit,
+        Case::NextTracker,
+        Case::AnnounceAgain,
+        Case::SearchAgain,
     ] {
         let count = cases.iter().filter(|other| **other == case).count();
         println!("{case:?}: {count}");
@@ -158,8 +183,12 @@ impl Simulation {
                 per_peer: random_rate(&mut rng),
             },
         };
+        let tracker_groups = random_tracker_groups(&mut rng);
+        let visibility = random_visibility(&mut rng);
         let first_piece = geometry.piece(0).unwrap();
         let config = SwarmConfig {
+            announcing: ANNOUNCING,
+            searching: SEARCHING,
             max_peers: NonZeroUsize::new(limits.peers).unwrap(),
             first_redial: FIRST_REDIAL,
             // No address is found twice, so none may be forgotten
@@ -180,10 +209,20 @@ impl Simulation {
                 config,
                 geometry.no_pieces(),
                 limits.download_rates,
+                PeerSources {
+                    tracker_groups: tracker_groups.clone(),
+                    visibility,
+                },
                 StdRng::seed_from_u64(seed),
                 now,
             ),
-            rules: Rules::new(Arc::clone(&geometry), limits, now),
+            rules: Rules::new(
+                Arc::clone(&geometry),
+                limits,
+                tracker_groups,
+                visibility,
+                now,
+            ),
             geometry,
             rng,
             ids: SessionIds::default(),
@@ -196,6 +235,7 @@ impl Simulation {
     }
 
     fn run(&mut self) {
+        self.handle(Event::Started);
         for (role, dialer) in mem::take(&mut self.newcomers) {
             self.add_peer(role, dialer);
             // Long enough for some to stop for good before the next one connects
@@ -249,6 +289,8 @@ impl Simulation {
             1 => self.answer_from_disk(),
             2 => self.answer_dial(),
             3 if !self.rules.hung_up.is_empty() => self.end_session(),
+            4 if self.rules.announcing().next().is_some() => self.answer_announce(),
+            5 if self.rules.is_searching() => Some(Event::SearchEnded),
             _ => {
                 let now = self.elapsed();
                 let awake = self.peers.iter_mut().filter(|peer| match peer.activity {
@@ -281,6 +323,19 @@ impl Simulation {
         })
     }
 
+    /// Ends one of the announces, well or not.
+    fn answer_announce(&mut self) -> Option<Event> {
+        let tracker = self.rules.announcing().choose(&mut self.rng)?;
+        if self.rng.random() {
+            return Some(Event::AnnounceFailed(tracker));
+        }
+        // Often more than we accept, and sometimes less
+        let interval = self
+            .rng
+            .random_range(Duration::ZERO..2 * ANNOUNCING.max_interval);
+        Some(Event::Announced { tracker, interval })
+    }
+
     /// Ends one of the dials, well or not.
     fn answer_dial(&mut self) -> Option<Event> {
         let addr = self.rules.dialing.iter().copied().choose(&mut self.rng)?;
@@ -305,6 +360,12 @@ impl Simulation {
         self.rules.observe(self.now, &event);
         for command in self.swarm.handle(self.now, event) {
             match command {
+                Command::Announce {
+                    tracker,
+                    event,
+                    progress: _,
+                } => self.rules.check_announce(tracker, event),
+                Command::SearchDht => self.rules.check_search(),
                 Command::Dial(addr) => self.rules.check_dial(addr),
                 Command::Send(to, message) => {
                     self.rules.check_message(to, &message);
@@ -360,6 +421,25 @@ fn random_rate(rng: &mut StdRng) -> MaxRate {
     let blocks_per_second = 2f64.powf(rng.random_range(-3.0..2.0));
     let bytes_per_second = blocks_per_second * f64::from(BLOCK_SIZE);
     MaxRate::AtMost(TransferRate::from_bytes_per_second(bytes_per_second as u64))
+}
+
+/// Often none, or only one tracker in a group.
+fn random_tracker_groups(rng: &mut StdRng) -> Vec<Vec<TrackerId>> {
+    let mut ids = TrackerIds::default();
+    (0..rng.random_range(0..=2))
+        .map(|_| {
+            let trackers = 0..rng.random_range(1..=3);
+            trackers.map(|_| ids.next_id()).collect()
+        })
+        .collect()
+}
+
+fn random_visibility(rng: &mut StdRng) -> Visibility {
+    if rng.random() {
+        Visibility::Public
+    } else {
+        Visibility::Private
+    }
 }
 
 /// Every block has other data, so that none can be taken for another.
@@ -698,6 +778,10 @@ struct Rules {
     limits: Limits,
     /// When the latest event happened
     now: Instant,
+    tracker_groups: Vec<TrackerGroup>,
+    search: Search,
+    /// How often the DHT was searched
+    searches: u32,
     /// The addresses that were found, and how often each was dialed. Without those of
     /// the peers that were hung up on.
     dials: BTreeMap<SocketAddr, u32>,
@@ -737,6 +821,42 @@ struct Limits {
     download_rates: Rates,
 }
 
+/// Trackers of which only one is used at a time.
+struct TrackerGroup {
+    trackers: Vec<TrackerId>,
+    /// Those that have ever answered
+    answered: BTreeSet<TrackerId>,
+    /// Those that were tried since the last answer or wait, all in vain
+    failed: BTreeSet<TrackerId>,
+    turn: Turn,
+}
+
+/// What a [`TrackerGroup`] does next.
+#[derive(Debug, Clone, Copy)]
+enum Turn {
+    /// It has to announce at once
+    Announce,
+    /// It waits for this tracker
+    Announcing(TrackerId),
+    /// It may announce from `earliest` on, and has to at a tick from `latest` on
+    Wait { earliest: Instant, latest: Instant },
+}
+
+/// What the swarm does next on the DHT.
+#[derive(Debug, Clone, Copy)]
+enum Search {
+    /// Nothing, because the torrent is private
+    Never,
+    /// It has to search at once
+    Due,
+    InProgress,
+    /// It may search from `earliest` on, and has to at a tick from `latest` on
+    Wait {
+        earliest: Instant,
+        latest: Instant,
+    },
+}
+
 /// One session, as the swarm has to see it.
 struct Supplier {
     addr: SocketAddr,
@@ -769,10 +889,23 @@ enum Pipeline {
 }
 
 impl Rules {
-    fn new(geometry: Arc<Geometry>, limits: Limits, now: Instant) -> Self {
+    fn new(
+        geometry: Arc<Geometry>,
+        limits: Limits,
+        tracker_groups: Vec<Vec<TrackerId>>,
+        visibility: Visibility,
+        now: Instant,
+    ) -> Self {
+        let tracker_groups = tracker_groups.into_iter().map(TrackerGroup::new);
         Self {
             limits,
             now,
+            tracker_groups: tracker_groups.collect(),
+            search: match visibility {
+                Visibility::Public => Search::Due,
+                Visibility::Private => Search::Never,
+            },
+            searches: 0,
             dials: BTreeMap::new(),
             dialing: BTreeSet::new(),
             suppliers: BTreeMap::new(),
@@ -798,6 +931,16 @@ impl Rules {
             supplier.budget.grow(elapsed);
         }
         match event {
+            Event::Announced { tracker, interval } => {
+                self.group_of(*tracker).answered(now, *interval);
+            }
+            Event::AnnounceFailed(tracker) => self.group_of(*tracker).failed(now),
+            Event::SearchEnded => {
+                self.search = Search::Wait {
+                    earliest: now + SEARCHING.first_retry,
+                    latest: now + SEARCHING.interval,
+                };
+            }
             Event::PeerFound(addr) => {
                 self.dials.insert(*addr, 0);
                 if self.free_places() == 0 {
@@ -839,8 +982,15 @@ impl Rules {
             Event::Tick => {
                 self.held_back.clear();
                 self.find_stalled();
+                for group in &mut self.tracker_groups {
+                    group.end_wait(now);
+                }
+                match self.search {
+                    Search::Wait { latest, .. } if latest <= now => self.search = Search::Due,
+                    Search::Wait { .. } | Search::Never | Search::Due | Search::InProgress => {}
+                }
             }
-            Event::Uploaded { to: _, bytes: _ } | Event::Stopping => {}
+            Event::Started | Event::Uploaded { to: _, bytes: _ } | Event::Stopping => {}
         }
     }
 
@@ -897,6 +1047,52 @@ impl Rules {
         self.storing.remove(&piece);
         self.started.remove(&piece);
         self.received.retain(|block, _| block.piece() != piece);
+    }
+
+    /// The trackers that have not answered the last announce yet
+    fn announcing(&self) -> impl Iterator<Item = TrackerId> {
+        self.tracker_groups
+            .iter()
+            .filter_map(|group| match group.turn {
+                Turn::Announcing(tracker) => Some(tracker),
+                Turn::Announce | Turn::Wait { .. } => None,
+            })
+    }
+
+    fn group_of(&mut self, tracker: TrackerId) -> &mut TrackerGroup {
+        let mut groups = self.tracker_groups.iter_mut();
+        let group = groups.find(|group| group.trackers.contains(&tracker));
+        group.unwrap_or_else(|| panic!("{tracker:?} is in no group"))
+    }
+
+    fn check_announce(&mut self, tracker: TrackerId, event: Option<AnnounceEvent>) {
+        let now = self.now;
+        let cases = self.group_of(tracker).check_announce(now, tracker, event);
+        self.cases.extend(cases);
+    }
+
+    fn is_searching(&self) -> bool {
+        match self.search {
+            Search::InProgress => true,
+            Search::Never | Search::Due | Search::Wait { .. } => false,
+        }
+    }
+
+    fn check_search(&mut self) {
+        match self.search {
+            Search::Never => panic!("searched for a private torrent"),
+            Search::Due => {}
+            Search::InProgress => panic!("searched twice at once"),
+            Search::Wait { earliest, .. } => {
+                let now = self.now;
+                assert!(earliest <= now, "searched {:?} early", earliest - now);
+            }
+        }
+        if self.searches > 0 {
+            self.cases.push(Case::SearchAgain);
+        }
+        self.searches += 1;
+        self.search = Search::InProgress;
     }
 
     /// How many more peers the swarm may dial
@@ -1040,6 +1236,16 @@ impl Rules {
         {
             panic!("there is room for {addr}, but it is not dialed");
         }
+        for group in &self.tracker_groups {
+            match group.turn {
+                Turn::Announce => panic!("no announce to any of {:?}", group.trackers),
+                Turn::Announcing(_) | Turn::Wait { .. } => {}
+            }
+        }
+        match self.search {
+            Search::Due => panic!("no search of the DHT"),
+            Search::Never | Search::InProgress | Search::Wait { .. } => {}
+        }
         if let Some((id, block)) = self.overdue.first() {
             panic!("{id:?} has stalled, but still has to send {}", name(*block));
         }
@@ -1128,6 +1334,18 @@ impl Rules {
             self.geometry.total_pieces(),
         );
         eprintln!("room for {:.0} bytes", self.budget.bytes);
+        for group in &self.tracker_groups {
+            group.print(self.now);
+        }
+        match self.search {
+            Search::Never => eprintln!("the torrent is private"),
+            Search::Due => eprintln!("has to search the DHT"),
+            Search::InProgress => eprintln!("searches the DHT"),
+            Search::Wait { earliest, latest } => {
+                let (earliest, latest) = (earliest - self.now, latest - self.now);
+                eprintln!("searches the DHT in {earliest:?} to {latest:?}");
+            }
+        }
         eprintln!("being dialed: {}", list(self.dialing.iter()));
         eprintln!("being stored: {}", list(self.storing.iter()));
         let unrequested = self.unrequested(self.geometry.pieces());
@@ -1145,6 +1363,100 @@ impl Rules {
                 let waiting = self.now - supplier.waiting_since;
                 let requested = list(supplier.requested.iter().copied().map(name));
                 eprintln!("waiting {waiting:?} for {requested}");
+            }
+        }
+    }
+}
+
+impl TrackerGroup {
+    fn new(trackers: Vec<TrackerId>) -> Self {
+        Self {
+            trackers,
+            answered: BTreeSet::new(),
+            failed: BTreeSet::new(),
+            turn: Turn::Announce,
+        }
+    }
+
+    /// The announce in progress got an answer.
+    fn answered(&mut self, now: Instant, interval: Duration) {
+        let Turn::Announcing(tracker) = self.turn else {
+            panic!("nobody announced");
+        };
+        self.answered.insert(tracker);
+        self.failed.clear();
+        let end = now + interval.clamp(ANNOUNCING.first_retry, ANNOUNCING.max_interval);
+        self.turn = Turn::Wait {
+            earliest: end,
+            latest: end,
+        };
+    }
+
+    /// The announce in progress failed.
+    fn failed(&mut self, now: Instant) {
+        let Turn::Announcing(tracker) = self.turn else {
+            panic!("nobody announced");
+        };
+        self.failed.insert(tracker);
+        self.turn = if self.failed.len() < self.trackers.len() {
+            Turn::Announce
+        } else {
+            self.failed.clear();
+            Turn::Wait {
+                earliest: now + ANNOUNCING.first_retry,
+                latest: now + ANNOUNCING.max_retry,
+            }
+        };
+    }
+
+    /// At a tick, a wait that is over has to end.
+    fn end_wait(&mut self, now: Instant) {
+        match self.turn {
+            Turn::Wait { latest, .. } if latest <= now => self.turn = Turn::Announce,
+            Turn::Wait { .. } | Turn::Announce | Turn::Announcing(_) => {}
+        }
+    }
+
+    /// Returns the cases that this is one of.
+    fn check_announce(
+        &mut self,
+        now: Instant,
+        tracker: TrackerId,
+        event: Option<AnnounceEvent>,
+    ) -> Vec<Case> {
+        let announce = format!("announced to {tracker:?}");
+        match self.turn {
+            Turn::Announce => {}
+            Turn::Announcing(other) => panic!("{announce}: {other:?} has not answered yet"),
+            Turn::Wait { earliest, .. } => {
+                assert!(earliest <= now, "{announce}: {:?} early", earliest - now);
+            }
+        }
+        assert!(!self.failed.contains(&tracker), "{announce}: it failed");
+        self.turn = Turn::Announcing(tracker);
+
+        let mut cases = Vec::new();
+        if !self.failed.is_empty() {
+            cases.push(Case::NextTracker);
+        }
+        if self.answered.contains(&tracker) {
+            assert_eq!(event, None, "{announce}: it knows us");
+            cases.push(Case::AnnounceAgain);
+        } else {
+            let started = Some(AnnounceEvent::Started);
+            assert_eq!(event, started, "{announce}: it doesn't know us");
+        }
+        cases
+    }
+
+    fn print(&self, now: Instant) {
+        eprint!("{:?}: ", self.trackers);
+        match self.turn {
+            Turn::Announce => eprintln!("has to announce"),
+            Turn::Announcing(tracker) => eprintln!("waits for {tracker:?}"),
+            Turn::Wait { earliest, latest } => {
+                let (earliest, latest) = (earliest - now, latest - now);
+                eprintln!("announces in {earliest:?} to {latest:?}");
             }
         }
     }

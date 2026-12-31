@@ -9,7 +9,6 @@ pub use file_entry::*;
 pub use info::*;
 
 use crate::bencoding::Value;
-use crate::core::AsyncDecoder;
 
 /// A parsed `.torrent` file (BEP 3 calls it the metainfo file).
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +85,7 @@ mod tests {
 
     use crate::{
         bencoding::Value,
-        core::{Encoder, Md5, Sha1},
+        core::{Md5, Sha1},
         fixtures::{Log, TempDir},
     };
 
@@ -311,9 +310,7 @@ mod tests {
             let torrent = Value::dictionary()
                 .with_entry("announce", Value::string("http://127.0.0.1:1/announce"))
                 .with_entry("info", info);
-            let mut bytes = Vec::new();
-            torrent.encode(&mut bytes).unwrap();
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, torrent.encode()).unwrap();
             Metainfo::from_file(&path).await
         };
 

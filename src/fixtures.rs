@@ -1,19 +1,22 @@
 //! What the tests of several modules use: the Alice torrent, folders for its files, a
-//! disk that hangs, a UDP tracker, and the log.
+//! disk that hangs, a UDP tracker, a DHT, and the log.
 
 use std::fs::Permissions;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, mpsc};
+use std::time::Duration;
 
 use env_logger::{Env, Logger};
 use log::{Level, Metadata, Record};
+use mainline::{Dht, DhtBuilder, Testnet};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
+use tokio::time::{sleep, timeout};
 use url::Url;
 
 use crate::core::{Md5, Sha1};
@@ -24,6 +27,14 @@ use crate::metainfo::{FileEntry, Info, Metainfo, Visibility};
 /// Not 127.0.0.1: macOS can give the same port to a server that listens only there,
 /// like the mock tracker of another test. The dial would end up at that one.
 pub const LOOPBACK: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+/// For what should happen: long, so that a starved machine passes too
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Waits for `what`, but not for longer than [`PATIENCE`].
+pub async fn soon<R>(what: impl Future<Output = R>) -> R {
+    timeout(PATIENCE, what).await.expect("it takes too long")
+}
 
 /// The file with the text of "Alice in Wonderland"
 pub const ALICE: &str = "alice_in_wonderland.txt";
@@ -211,6 +222,37 @@ impl UdpTracker {
         self.answer(&announce, &body).await;
         announce.packet
     }
+}
+
+/// A DHT on this machine. It ends when this is dropped.
+pub fn testnet() -> Testnet {
+    Testnet::builder(10).build().expect("no testnet")
+}
+
+/// Every lookup takes as long as its timeout, because some node never answers.
+pub fn node_of(testnet: &Testnet) -> DhtBuilder {
+    let mut builder = Dht::builder();
+    builder
+        .bootstrap(&testnet.bootstrap)
+        .bind_address(Ipv4Addr::LOCALHOST)
+        .request_timeout(Duration::from_millis(300));
+    builder
+}
+
+/// A UDP port on 127.0.0.1 that was free a moment ago
+pub fn unused_udp_port() -> u16 {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+/// Waits until nobody has this UDP port on 127.0.0.1.
+pub async fn udp_port_is_free(port: u16) {
+    soon(async {
+        while std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
 }
 
 /// What all tests log together. A test looks for words that are only in its own lines,

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::future::{Ready, pending, ready};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
@@ -13,41 +12,34 @@ use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use log::Level;
+use mainline::{Dht, DhtBuilder, Id};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use sha1::Digest;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::{Instant, sleep, timeout};
+use tokio_stream::StreamExt;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::bencoding::Value;
 use crate::client::config::RateConfig;
-use crate::core::{Encoder, MaxRate, Rates, Sha1, TransferRate};
-use crate::discovery::dht::Announcement;
+use crate::core::{MaxRate, Rates, Sha1, TransferRate};
 use crate::fixtures::{
-    ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, test_metainfo, three_files,
-    with_one_blocking_thread,
+    ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, node_of, soon, test_metainfo,
+    testnet, three_files, udp_port_is_free, unused_udp_port, with_one_blocking_thread,
 };
 use crate::metainfo::{FileEntry, Info, Visibility};
 use crate::swarm::config::SwarmConfig;
 use crate::swarm::stats::Phase;
 use crate::transport::Tcp;
 
-/// For what should happen: long, so that a slow machine passes too
-const PATIENCE: Duration = Duration::from_secs(10);
-
 /// Short, so that no test waits long for a tick
 const TICK: Duration = Duration::from_millis(20);
 
 /// Longer than any test takes
 const NEVER: Duration = Duration::from_hours(1);
-
-async fn soon<R>(what: impl Future<Output = R>) -> R {
-    timeout(PATIENCE, what).await.expect("it takes too long")
-}
 
 /// Listens on a port that is free. Unchokes at every tick.
 ///
@@ -67,7 +59,25 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
 
 /// A client that finds peers only through trackers.
 async fn start(metainfo: Metainfo, config: Config) -> Result<Client> {
-    Client::start_with(metainfo, config, |_, _, _, _| ready(())).await
+    Client::start_with(metainfo, config, offline()).await
+}
+
+/// A DHT node that knows no other, so it reaches nothing
+fn offline() -> DhtBuilder {
+    let mut builder = Dht::builder();
+    builder.no_bootstrap().bind_address(Ipv4Addr::LOCALHOST);
+    builder
+}
+
+/// A DHT node whose only entry point is this socket, which never answers. So the test
+/// hears when the node starts.
+async fn unanswered() -> (DhtBuilder, UdpSocket) {
+    let entry = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut builder = Dht::builder();
+    builder
+        .bootstrap(&[entry.local_addr().unwrap()])
+        .bind_address(Ipv4Addr::LOCALHOST);
+    (builder, entry)
 }
 
 /// Why no client starts
@@ -113,9 +123,7 @@ impl Tracker {
                 .with_entry("ip", Value::string(&ip.to_string()))
                 .with_entry("port", Value::Integer(port));
             known.push(peer);
-            let mut body = Vec::new();
-            response.encode(&mut body).unwrap();
-            ResponseTemplate::new(200).set_body_bytes(body)
+            ResponseTemplate::new(200).set_body_bytes(response.encode())
         };
         let mock = Mock::given(method("GET")).respond_with(answer);
         mock.mount(&server).await;
@@ -181,11 +189,11 @@ async fn a_tick_interval_of_0_is_refused() {
 async fn retrying_without_a_pause_is_refused() {
     let folder = TempDir::new("client");
     let mut announcing = config(&folder, TICK);
-    announcing.tracker.first_retry = Duration::ZERO;
+    announcing.swarm.announcing.first_retry = Duration::ZERO;
     let mut resending = config(&folder, TICK);
     resending.tracker.first_resend = Duration::ZERO;
     let mut searching = config(&folder, TICK);
-    searching.dht.first_retry = Duration::ZERO;
+    searching.swarm.searching.first_retry = Duration::ZERO;
     let mut accepting = config(&folder, TICK);
     accepting.connections.accept_retry = Duration::ZERO;
     let mut dialing = config(&folder, TICK);
@@ -287,53 +295,53 @@ async fn download_time(seeder_rates: RateConfig, leecher_rates: RateConfig) -> D
     elapsed
 }
 
-/// Asserts that a download takes a second or longer with a limit for all peers together,
-/// and also with the same one for each peer. `configs` says whom it is for: the seeder,
-/// which comes first, or the leecher.
-async fn assert_takes_a_second(configs: impl Fn(Rates) -> (RateConfig, RateConfig)) {
+/// A limit for all peers together, and the same one for each peer
+fn limits() -> [Rates; 2] {
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
     let limit = MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
-    let time = |rates| {
-        let (seeder, leecher) = configs(rates);
-        download_time(seeder, leecher)
-    };
-    let (total, per_peer) = tokio::join!(
-        time(Rates {
+    [
+        Rates {
             total: limit,
             ..Rates::default()
-        }),
-        time(Rates {
+        },
+        Rates {
             per_peer: limit,
             ..Rates::default()
-        }),
+        },
+    ]
+}
+
+async fn assert_takes_a_second(seeder: RateConfig, leecher: RateConfig) {
+    let elapsed = download_time(seeder.clone(), leecher.clone()).await;
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "{elapsed:?} with the seeder at {seeder:?} and the leecher at {leecher:?}"
     );
-    assert!(total >= Duration::from_secs(1), "total: {total:?}");
-    assert!(per_peer >= Duration::from_secs(1), "per peer: {per_peer:?}");
 }
 
 #[tokio::test]
 async fn a_seeder_keeps_to_its_upload_limits() {
-    assert_takes_a_second(|upload| {
+    let [total, per_peer] = limits().map(|upload| {
         let limited = RateConfig {
             upload,
             ..RateConfig::default()
         };
-        (limited, RateConfig::default())
-    })
-    .await;
+        assert_takes_a_second(limited, RateConfig::default())
+    });
+    tokio::join!(total, per_peer);
 }
 
 #[tokio::test]
 async fn a_leecher_keeps_to_its_download_limits() {
-    assert_takes_a_second(|download| {
+    let [total, per_peer] = limits().map(|download| {
         let limited = RateConfig {
             download,
             ..RateConfig::default()
         };
-        (RateConfig::default(), limited)
-    })
-    .await;
+        assert_takes_a_second(RateConfig::default(), limited)
+    });
+    tokio::join!(total, per_peer);
 }
 
 #[tokio::test]
@@ -367,28 +375,24 @@ async fn downloads_from_a_peer_that_a_udp_tracker_knows() {
 
 #[tokio::test]
 async fn downloads_from_a_peer_that_the_dht_knows() {
+    let testnet = testnet();
     let (seeder_folder, folder) = (TempDir::with_alice("client"), TempDir::new("client"));
-    let (tell_port, port) = oneshot::channel();
-    let search = |us: Announcement, _, _, _| async move { tell_port.send(us.port).unwrap() };
-    let seeder = Client::start_with(test_metainfo(), config(&seeder_folder, TICK), search).await;
-    let addr = SocketAddr::from((LOOPBACK, soon(port).await.unwrap()));
-
-    let (tell_end, mut has_ended) = oneshot::channel();
-    let search = |us: Announcement, _, found: mpsc::Sender<_>, stop: CancellationToken| async move {
-        assert_eq!(us.info_hash, test_metainfo().info.info_hash);
-        found.send(addr).await.unwrap();
-        stop.cancelled().await;
-        sleep(5 * TICK).await;
-        tell_end.send(()).unwrap();
+    let start = |folder| {
+        let mut config = config(folder, TICK);
+        // The first search may come before the other client is on the DHT
+        config.swarm.searching.first_retry = TICK;
+        Client::start_with(test_metainfo(), config, node_of(&testnet))
     };
-    let leecher = Client::start_with(test_metainfo(), config(&folder, TICK), search).await;
+    let seeder = start(&seeder_folder).await.unwrap();
+    let leecher = start(&folder).await.unwrap();
 
-    let leecher = leecher.unwrap();
     completes(&leecher).await;
-    assert!(has_ended.try_recv().is_err(), "the search ended too early");
+
+    let info_hash = Id::from(test_metainfo().info.info_hash.0);
+    let mut peers = testnet.nodes[0].clone().as_async().get_peers(info_hash);
+    assert!(soon(peers.next()).await.is_some(), "it is another torrent");
     soon(leecher.stop()).await.unwrap();
-    has_ended.try_recv().expect("nobody waited for the search");
-    soon(seeder.unwrap().stop()).await.unwrap();
+    soon(seeder.stop()).await.unwrap();
 }
 
 #[tokio::test]
@@ -421,13 +425,20 @@ async fn a_private_torrent_is_announced_only_to_one_of_its_trackers() {
     let url = second_tier.server.uri().parse().unwrap();
     metainfo.trackers.push(vec![url]);
     metainfo.info.visibility = Visibility::Private;
-    let search = |_, _, _, _| -> Ready<()> { panic!("it is on the DHT") };
 
-    let client = Client::start_with(metainfo, config(&folder, TICK), search).await;
+    let (dht, entry) = unanswered().await;
+    let client = Client::start_with(metainfo, config(&folder, TICK), dht).await;
+    let client = client.unwrap();
 
     tracker.has_heard(1).await;
-    soon(client.unwrap().stop()).await.unwrap();
+    // Time for a search to send something
+    sleep(10 * TICK).await;
+    soon(client.stop()).await.unwrap();
     assert!(second_tier.announces().await.is_empty());
+    // What came at any time before is still in the socket's buffer
+    let mut packet = [0; 1024];
+    let heard = timeout(TICK, entry.recv_from(&mut packet)).await;
+    assert!(heard.is_err(), "it is on the DHT");
 }
 
 #[tokio::test]
@@ -543,27 +554,6 @@ async fn a_panic_in_the_loop_is_a_failure_like_any_other() {
     soon(seeder.stop()).await.unwrap();
 }
 
-#[tokio::test]
-async fn a_panic_in_the_search_is_in_the_log_at_once() {
-    let log = Log::start();
-    let folder = TempDir::new("client");
-    let words = "this search is part of the test";
-    let search = |_, _, _, _| async { panic!("this search is part of the test") };
-    let client = Client::start_with(test_metainfo(), config(&folder, TICK), search).await;
-
-    let client = client.unwrap();
-    soon(async {
-        while log.levels_of(words).is_empty() {
-            sleep(TICK).await;
-        }
-    })
-    .await;
-
-    assert_eq!(log.levels_of(words), [Level::Error]);
-    // The rest goes on without it
-    soon(client.stop()).await.unwrap();
-}
-
 #[test]
 fn a_check_that_waits_for_its_turn_never_starts_after_a_drop() {
     with_one_blocking_thread(async {
@@ -582,25 +572,26 @@ fn a_check_that_waits_for_its_turn_never_starts_after_a_drop() {
 
 #[tokio::test]
 async fn dropping_it_stops_everything() {
+    let tracker = Tracker::start(LOOPBACK).await;
     let folder = TempDir::new("client");
-    let (tell_port, port) = oneshot::channel();
-    // Dropped together with the search
-    let (searching, search_ends) = oneshot::channel::<()>();
-    let search = |us: Announcement, _, _, _| async move {
-        let _searching = searching;
-        tell_port.send(us.port).unwrap();
-        pending().await
-    };
-    let client = Client::start_with(test_metainfo(), config(&folder, TICK), search).await;
-    let port = soon(port).await.unwrap();
+    let (mut dht, entry) = unanswered().await;
+    let dht_port = unused_udp_port();
+    // The search waits for an answer all through the test, and has the node
+    dht.port(dht_port).request_timeout(NEVER);
+    let metainfo = tracker.track(test_metainfo());
+    let client = Client::start_with(metainfo, config(&folder, TICK), dht).await;
+    let client = client.unwrap();
+    tracker.has_heard(1).await;
+    let port = tracker.announces().await[0]["port"].parse().unwrap();
+    let mut packet = [0; 1024];
+    soon(entry.recv_from(&mut packet)).await.unwrap();
     assert!(Tcp::bind(port).await.is_err(), "nobody listens");
 
-    let client = client.unwrap();
     let stats = client.stats();
     drop(client);
 
     ends(stats).await;
-    soon(search_ends).await.unwrap_err();
+    udp_port_is_free(dht_port).await;
     soon(async {
         while Tcp::bind(port).await.is_err() {
             sleep(TICK).await;

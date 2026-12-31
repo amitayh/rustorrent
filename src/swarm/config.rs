@@ -4,9 +4,12 @@ use std::time::Duration;
 use crate::geometry::Geometry;
 use crate::swarm::order::PieceOrder;
 
-/// Whom to connect to, what to ask of all the peers together, and whom to serve.
+/// When to look for peers, whom to connect to, what to ask of all the peers together, and
+/// whom to serve.
 #[derive(Debug, Clone)]
 pub struct SwarmConfig {
+    pub announcing: AnnounceConfig,
+    pub searching: SearchConfig,
     /// Nobody is dialed while this many peers are connected or being dialed. Peers that
     /// dial us count too, but are refused only when there are
     /// [`max_connections`](crate::ConnectionConfig::max_connections).
@@ -57,6 +60,8 @@ pub struct SwarmConfig {
 impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
+            announcing: AnnounceConfig::default(),
+            searching: SearchConfig::default(),
             // Well below the 256 files that macOS lets a program open by default
             max_peers: const { NonZeroUsize::new(100).unwrap() },
             first_redial: Duration::from_mins(1),
@@ -75,6 +80,51 @@ impl Default for SwarmConfig {
             rounds_per_rotation: const { NonZeroU32::new(3).unwrap() },
             // Follows a peer's speed, but not every pause
             rate_window: Duration::from_secs(10),
+        }
+    }
+}
+
+/// When to announce to a tracker. `Duration::MAX` means never.
+#[derive(Debug, Clone)]
+pub struct AnnounceConfig {
+    /// The first wait after all trackers of a tier have failed, or all trackers of a
+    /// private torrent. As long as there is another one to try, there is no wait. No
+    /// other wait is shorter than this, whatever the tracker asks for and the limits
+    /// below say. With 0, [`Client::start`](crate::Client::start) returns an error.
+    pub first_retry: Duration,
+    /// The wait doubles each time that all of them fail again, up to this
+    pub max_retry: Duration,
+    /// The longest wait a tracker can ask for
+    pub max_interval: Duration,
+}
+
+impl Default for AnnounceConfig {
+    fn default() -> Self {
+        Self {
+            first_retry: Duration::from_secs(15),
+            max_retry: Duration::from_mins(30),
+            max_interval: Duration::from_hours(3),
+        }
+    }
+}
+
+/// When to search the DHT again. `Duration::MAX` means never.
+#[derive(Debug, Clone)]
+pub struct SearchConfig {
+    /// The time from one search to the next, while a peer is connected
+    pub interval: Duration,
+    /// The first wait while no peer is connected. Each one after it is twice as long,
+    /// up to `interval`. A peer that connects starts the waits over, but not while we
+    /// seed. No two searches are closer than this, whatever `interval` says. With 0,
+    /// [`Client::start`](crate::Client::start) returns an error.
+    pub first_retry: Duration,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_mins(15),
+            first_retry: Duration::from_mins(1),
         }
     }
 }

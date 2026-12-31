@@ -1,6 +1,5 @@
 //! Announces over HTTP(S).
 
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Error, Result, anyhow, bail};
@@ -8,10 +7,10 @@ use url::Url;
 use url::form_urlencoded::byte_serialize;
 
 use super::config::TrackerConfig;
-use super::request::{AnnounceEvent, AnnounceRequest};
+use super::request::AnnounceRequest;
 use super::response::{AnnounceResponse, compact_addresses, one_line};
 use crate::bencoding::Value;
-use crate::core::AsyncDecoder;
+use crate::swarm::event::AnnounceEvent;
 
 /// Announces to `tracker`, and returns what it says. The errors leave out its URL,
 /// which may hold a passkey. The caller limits the time.
@@ -21,30 +20,6 @@ pub async fn announce(
     request: &AnnounceRequest,
     config: &TrackerConfig,
 ) -> Result<AnnounceResponse> {
-    let answer = send(client, tracker, request, config).await??;
-    AnnounceResponse::try_from(answer)
-}
-
-/// [`announce`] for the last time. The tracker owes us no peers for it, so all that
-/// matters is that it did not turn it down.
-pub async fn announce_stopped(
-    client: &reqwest::Client,
-    tracker: &Url,
-    request: &AnnounceRequest,
-    config: &TrackerConfig,
-) -> Result<()> {
-    let _ = send(client, tracker, request, config).await?;
-    Ok(())
-}
-
-/// Sends one announce, and returns the answer unless the tracker turned it down.
-/// Whether the answer makes sense is the caller's business.
-async fn send(
-    client: &reqwest::Client,
-    tracker: &Url,
-    request: &AnnounceRequest,
-    config: &TrackerConfig,
-) -> Result<io::Result<Value>> {
     let mut response = client
         .get(announce_url(tracker, request))
         .send()
@@ -73,7 +48,12 @@ async fn send(
     if !status.is_success() {
         bail!("tracker returned status {status}");
     }
-    Ok(answer)
+    match request.event {
+        // The tracker owes us no peers for it, so all that matters is that it did not
+        // turn it down
+        Some(AnnounceEvent::Stopped) => Ok(AnnounceResponse::default()),
+        Some(AnnounceEvent::Started) | None => AnnounceResponse::try_from(answer?),
+    }
 }
 
 /// The URL to get: the tracker's own, with the request in its query
@@ -188,12 +168,12 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio::time::timeout;
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::core::{PeerId, Sha1};
+    use crate::fixtures::soon;
 
     /// `[2600:1702:6aa3:b210::72]:51413` and `[2001:db8::1]:1234`
     const IPV6_PEERS: &[u8; 36] = b"\
@@ -408,14 +388,14 @@ mod tests {
     }
 
     /// How a "stopped" goes with a tracker that answers `response`
-    async fn say_stopped(response: ResponseTemplate) -> Result<()> {
+    async fn say_stopped(response: ResponseTemplate) -> Result<AnnounceResponse> {
         let (_server, url) = tracker(response).await;
         let request = AnnounceRequest {
             event: Some(AnnounceEvent::Stopped),
             ..request()
         };
         let config = TrackerConfig::default();
-        announce_stopped(&reqwest::Client::new(), &url, &request, &config).await
+        announce(&reqwest::Client::new(), &url, &request, &config).await
     }
 
     #[tokio::test]
@@ -481,9 +461,7 @@ mod tests {
         let config = TrackerConfig::default();
         let announcing = announce(&client, &url, &request, &config);
 
-        // Long, so that a starved machine passes too
-        let result = timeout(Duration::from_secs(10), announcing).await;
-        let result = result.expect("still reading the answer");
+        let result = soon(announcing).await;
         result.expect_err("accepted an endless answer");
         endless.abort();
     }
@@ -528,11 +506,12 @@ mod tests {
         let request = AnnounceRequest {
             info_hash: Sha1(info_hash),
             peer_id: PeerId([b' '; 20]),
+            event: Some(AnnounceEvent::Stopped),
             ..request()
         };
 
         let config = TrackerConfig::default();
-        let sent = announce_stopped(&reqwest::Client::new(), &url, &request, &config).await;
+        let sent = announce(&reqwest::Client::new(), &url, &request, &config).await;
 
         sent.unwrap();
         let requests = server.received_requests().await.unwrap();

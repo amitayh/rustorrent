@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct AnnounceResponse {
     /// Interval that the client should wait between sending regular requests to the tracker.
     pub interval: Duration,

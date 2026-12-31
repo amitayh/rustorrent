@@ -7,15 +7,14 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 
 use crate::bencoding::Value;
-use crate::core::AsyncDecoder;
 
 const BUFFER_SIZE: usize = 1024 * 8;
 /// The most lists and dictionaries inside one another. A value nested any deeper
 /// could overflow the stack, when it is dropped if not before.
 const MAX_DEPTH: usize = 64;
 
-impl AsyncDecoder for Value {
-    async fn decode<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Self> {
+impl Value {
+    pub async fn decode(stream: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
         let mut parser = Parser::new();
         let mut buf = [0; BUFFER_SIZE];
         loop {
@@ -243,7 +242,7 @@ mod tests {
 
     use super::*;
 
-    async fn decode<const N: usize>(input: &[u8; N]) -> Result<Value> {
+    async fn decode(input: &[u8]) -> Result<Value> {
         let cursor = Cursor::new(input);
         let mut buf = BufReader::new(cursor);
         Value::decode(&mut buf).await

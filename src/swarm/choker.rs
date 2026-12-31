@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use rand::Rng;
+use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
 
 use crate::core::TransferRate;
@@ -39,7 +39,7 @@ impl Choker {
     pub fn rechoke(
         &mut self,
         mut interested: Vec<(SessionId, TransferRate)>,
-        rng: &mut impl Rng,
+        rng: &mut StdRng,
     ) -> BTreeSet<SessionId> {
         interested.sort_unstable_by_key(|(id, rate)| (Reverse(*rate), *id));
         let (fastest, others) = interested.split_at(interested.len().min(self.slots.get()));
@@ -60,7 +60,6 @@ impl Choker {
 #[cfg(test)]
 mod tests {
     use rand::SeedableRng;
-    use rand::rngs::StdRng;
 
     use super::*;
     use crate::swarm::piece_states::tests::sessions;

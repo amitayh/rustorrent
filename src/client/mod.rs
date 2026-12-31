@@ -5,20 +5,24 @@ mod event_loop;
 #[cfg(test)]
 mod tests;
 
-use std::net::SocketAddr;
-use std::pin::pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use log::{error, info};
+use mainline::{Dht, DhtBuilder};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinError, JoinSet, spawn_blocking};
+use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::core::MaxRate;
-use crate::discovery::{dht, tiers, tracker};
-use crate::metainfo::{Metainfo, Visibility};
+use crate::discovery::tracker::{self, Trackers};
+use crate::discovery::{Sources, dht, tiers};
+use crate::metainfo::Metainfo;
+use crate::swarm::PeerSources;
+use crate::swarm::event::Progress;
 use crate::swarm::stats::Stats;
 use crate::transport::Tcp;
 use config::Config;
@@ -35,7 +39,7 @@ const FOUND_BUFFER: usize = 128;
 /// and the trackers are not told.
 pub struct Client {
     stats: watch::Receiver<Stats>,
-    /// Tells the event loop to stop. Discovery stops after it.
+    /// Tells the event loop to stop
     stop: CancellationToken,
     /// Owns all the other tasks, and returns why the event loop ended
     running: AbortOnDropHandle<Result<()>>,
@@ -53,44 +57,22 @@ impl Client {
     /// returns, a check that has started goes on in the background. Nothing comes
     /// after it.
     pub async fn start(metainfo: Metainfo, config: Config) -> Result<Self> {
-        Self::start_with(metainfo, config, dht::search).await
+        Self::start_with(metainfo, config, Dht::builder()).await
     }
 
-    /// [`Self::start`] with `search_dht` in the place of [`dht::search`].
-    async fn start_with<Searching>(
-        metainfo: Metainfo,
-        config: Config,
-        search_dht: impl FnOnce(
-            dht::Announcement,
-            watch::Receiver<Stats>,
-            mpsc::Sender<SocketAddr>,
-            CancellationToken,
-        ) -> Searching,
-    ) -> Result<Self>
-    where
-        Searching: Future<Output = ()> + Send + 'static,
-    {
+    /// [`Self::start`] with `dht` to build the node, in the place of the one on the real
+    /// DHT
+    async fn start_with(metainfo: Metainfo, config: Config, dht: DhtBuilder) -> Result<Self> {
         ensure!(!config.tick_interval.is_zero(), "the tick interval is 0");
-        ensure!(
-            !config.tracker.first_retry.is_zero(),
-            "the wait to retry announcing is 0"
-        );
-        ensure!(
-            !config.tracker.first_resend.is_zero(),
-            "the wait to send a request again is 0"
-        );
-        ensure!(
-            !config.dht.first_retry.is_zero(),
-            "the wait to retry the DHT search is 0"
-        );
-        ensure!(
-            !config.connections.accept_retry.is_zero(),
-            "the wait to retry accepting is 0"
-        );
-        ensure!(
-            !config.swarm.first_redial.is_zero(),
-            "the wait to dial again is 0"
-        );
+        for (wait, what) in [
+            (config.swarm.announcing.first_retry, "retry announcing"),
+            (config.tracker.first_resend, "send a request again"),
+            (config.swarm.searching.first_retry, "retry the DHT search"),
+            (config.connections.accept_retry, "retry accepting"),
+            (config.swarm.first_redial, "dial again"),
+        ] {
+            ensure!(!wait.is_zero(), "the wait to {what} is 0");
+        }
         let rates = &config.rates;
         for (limit, rate) in [
             ("total download", rates.download.total),
@@ -116,7 +98,11 @@ impl Client {
 
         let info_hash = metainfo.info.info_hash.clone();
         let visibility = metainfo.info.visibility;
-        let tracker_groups = tiers::groups(metainfo.trackers.clone(), visibility, &mut rand::rng());
+        let tracker_groups = tiers::groups(
+            metainfo.trackers.clone(),
+            visibility,
+            &mut StdRng::from_os_rng(),
+        );
         let http = reqwest::Client::builder()
             .build()
             .context("failed to set up HTTP")?;
@@ -126,60 +112,43 @@ impl Client {
             port,
             config: config.tracker.clone(),
         };
-        let to_dht = dht::Announcement {
-            info_hash,
-            port,
-            config: config.dht.clone(),
-        };
+        let (found_tx, found) = mpsc::channel(FOUND_BUFFER);
+        let node = dht::Node::new(dht, info_hash, port, found_tx.clone());
         let opening = spawn_blocking(move || OpenTorrent::open(metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
 
         let (stats_tx, stats) = watch::channel(torrent.stats());
-        let (found_tx, found) = mpsc::channel(FOUND_BUFFER);
         let stop = CancellationToken::new();
-        let stop_discovery = CancellationToken::new();
-        let mut discovery = JoinSet::new();
-        for trackers in tracker_groups {
-            discovery.spawn(tracker::announce(
-                trackers,
-                to_trackers.clone(),
-                http.clone(),
-                stats.clone(),
-                found_tx.clone(),
-                stop_discovery.clone(),
-            ));
-        }
-        match visibility {
-            Visibility::Public => {
-                discovery.spawn(search_dht(
-                    to_dht,
-                    stats.clone(),
-                    found_tx,
-                    stop_discovery.clone(),
-                ));
-            }
-            Visibility::Private => info!("the torrent is private, so it stays off the DHT"),
-        }
-        let event_loop =
-            event_loop::run(torrent, Arc::new(transport), found, stats_tx, stop.clone());
+        let (trackers, tracker_groups) = Trackers::new(tracker_groups, to_trackers, http, found_tx);
+        let trackers = Arc::new(trackers);
+        let discovery = Sources {
+            trackers: Arc::clone(&trackers),
+            node,
+        };
+        let event_loop = event_loop::run(
+            torrent,
+            Arc::new(transport),
+            Arc::new(discovery),
+            PeerSources {
+                tracker_groups,
+                visibility,
+            },
+            found,
+            stats_tx,
+            stop.clone(),
+        );
+        let last_stats = stats.clone();
         let running = tokio::spawn(async move {
-            let mut event_loop = pin!(catch_panic(event_loop));
-            let ended = loop {
-                tokio::select! {
-                    ended = &mut event_loop => break ended,
-                    Some(ended) = discovery.join_next() => log_panic(ended),
-                }
-            };
             // A panic is an error like any other
-            let result = ended.unwrap_or_else(|err| {
+            let result = catch_panic(event_loop).await.unwrap_or_else(|err| {
                 error!("the event loop failed: {err:#}");
                 Err(err.context("the event loop failed"))
             });
             // Only now, so that the trackers get the last stats
-            stop_discovery.cancel();
-            while let Some(ended) = discovery.join_next().await {
-                log_panic(ended);
+            let progress = Progress::from(&*last_stats.borrow());
+            if let Err(err) = catch_panic(trackers.announce_stopped(progress)).await {
+                error!("failed to tell the trackers we stopped: {err:#}");
             }
             result
         });
@@ -205,12 +174,5 @@ impl Client {
     pub async fn stop(self) -> Result<()> {
         self.stop.cancel();
         self.running.await?
-    }
-}
-
-/// A task that looks for peers ended. The client goes on without it.
-fn log_panic(ended: Result<(), JoinError>) {
-    if let Err(err) = ended {
-        error!("looking for peers failed: {err}");
     }
 }

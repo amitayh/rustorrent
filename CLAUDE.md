@@ -63,7 +63,7 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `DhtConfig`, `ConnectionConfig`, `RateConfig` with its `Rates`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase`, `TransferRate` and `MaxRate`.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `ConnectionConfig`, `RateConfig` with its `Rates`, `StorageConfig`, `SwarmConfig` and `SessionConfig`, `AnnounceConfig` and `SearchConfig` of `SwarmConfig`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase`, `TransferRate` and `MaxRate`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
@@ -75,16 +75,23 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 ### Key Components
 
 #### 1. **Client** (`src/client/`)
-- **Client** (`client/mod.rs`): `start` binds the port, checks the files, and spawns the event loop and discovery; `stats` is a `watch` channel of `Stats`; `stop` ends everything and returns why the client failed, if it did
+- **Client** (`client/mod.rs`): `start` binds the port, checks the files, and spawns the event loop; `stats` is a `watch` channel of `Stats`; `stop` ends everything and returns why the client failed, if it did
+  - "Stopped" is not a command of the swarm: after the event loop has ended, by `stop`, an error or a panic, the client tells every tracker that ever answered, all at once, with the last stats. A client that is dropped tells nobody
 - **Event loop** (`client/event_loop.rs`): Turns whatever happens into an `Event` for the swarm, and carries out its commands
-  - Never waits for a peer or the disk: dials, handshakes, sessions and stores are tasks that it owns
+  - Never waits for a peer, a tracker, the DHT or the disk: dials, handshakes, sessions, stores, announces and searches are tasks that it owns
+  - An announce or a search reports its end even when it fails or panics
   - Holds a permit for every connection, from before the handshake until the session ends. When there is none left, a peer that dials us is refused, and our own dials wait
   - A session always reports `Disconnected` as its last event, even after a panic
   - A piece that can't be written ends the client at once, with an error that names the file
 
 #### 2. **Swarm** (`src/swarm/`)
-- **Swarm** (`swarm/mod.rs`): A state machine that knows every peer and every piece. `handle(now, event)` returns the commands
-- **Events and commands** (`swarm/event.rs`): `Event`, `Command` (`Dial`, `Send`, `Store`, `HangUp`), and the messages from and to a peer (`FromPeer`, `ToPeer`)
+- **Swarm** (`swarm/mod.rs`): A state machine that knows every peer, piece and group of trackers. `handle(now, event)` returns the commands
+- **Events and commands** (`swarm/event.rs`): `Event`, `Command` (`Announce`, `SearchDht`, `Dial`, `Send`, `Store`, `HangUp`), and the messages from and to a peer (`FromPeer`, `ToPeer`)
+  - `Started` starts the search for peers. `Announce` is answered by `Announced` or `AnnounceFailed`, and `SearchDht` by `SearchEnded`. The peers that are found come as `PeerFound`
+  - The swarm knows a tracker only by its `TrackerId`
+- **TrackerGroup** (`swarm/tracker_group.rs`): The trackers of one group. Announces to one of them at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
+- **SearchWaits** (`swarm/search_waits.rs`): When the next DHT search is due: on an interval, and sooner while no peer is connected. While we seed, a peer that connects doesn't make it hurry again: it may be a seeder, which we hang up on. A private torrent stays off the DHT, because the swarm never asks for a search then
+- **Backoff** (`swarm/backoff.rs`): A wait that doubles each time, up to a maximum. `TrackerGroup` and `SearchWaits` use it
 - **PieceStates** (`swarm/piece_states.rs`): Which pieces we have, which are active, and who was asked for each block
 - **PieceOrder** (`swarm/order.rs`): Ranks the pieces: `RarestFirst` or `InOrder`. Active pieces always go before new ones
 - **Addresses** (`swarm/addresses.rs`): Where peers were found, and when to dial each one. An address that fails is dialed again later and later, and then forgotten. Peers that dial us are not in there, unless their address was found too
@@ -105,12 +112,13 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
   - Each block has a task that waits for the session's upload limit, a sublimit of the one that all sessions share, and then reads the block. Everything else goes out meanwhile
 
 #### 4. **Discovery** (`src/discovery/`)
-- Each source of peers is a task that sends addresses into one channel
-- **Tiers** (`discovery/tiers.rs`): Decides which trackers share an announcing task. Every tier has a task of its own, but all tiers of a private torrent share one. The order within a tier is random. A tracker that is neither HTTP(S) nor UDP is left out
-- **Tracker** (`discovery/tracker.rs`): Announces to one of its trackers at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
+- Does what the swarm asks for, when the swarm says so. It uses a few of the swarm's types, such as `TrackerId`. The swarm knows nothing of discovery
+- **Discovery** (`discovery/mod.rs`): A trait, like `Transport`, so that the event loop's tests can play the trackers and the DHT. `Sources` is the real one. All the addresses that are found go into one channel, and reach the swarm as `PeerFound`
+- **Tiers** (`discovery/tiers.rs`): Decides which trackers are in a group. Every tier is a group, but all tiers of a private torrent make one together (BEP 27). The order within a tier is random. A tracker that is neither HTTP(S) nor UDP is left out
+- **Tracker** (`discovery/tracker.rs`): `Trackers` sends one announce to the tracker of a `TrackerId`, and "stopped" to all that ever answered. URLs, which may hold a passkey, and the ids that trackers give us stay here. The log names a tracker by its host only
 - **HTTP** (`discovery/http.rs`): Sends one announce over HTTP(S), and reads the answer
 - **UDP** (`discovery/udp.rs`): The same over UDP (BEP 15). Every announce has its own socket and connection id. A request that isn't answered is sent again, and packets that can't be the answer are ignored
-- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, on an interval, and sooner while no peer is connected. While we seed, a peer that connects doesn't make it hurry again: it may be a seeder, which we hang up on. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts. A private torrent stays off the DHT
+- **DHT** (`discovery/dht.rs`): Announces us on the mainline DHT and looks up peers, once for each search. One node does all the searches. If it can't reach the DHT, the next search starts a new one, because a node looks up its entry points only when it starts
 
 #### 5. **Storage** (`src/storage/`)
 - **PieceStore** (`storage/piece_store.rs`): Finds the valid pieces at start by hashing the files, writes pieces that match their SHA-1, and reads blocks to upload. Its calls block the thread
@@ -134,7 +142,8 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 - **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and the answers of HTTP trackers
 
 #### 10. **Core Utilities** (`src/core/`)
-- Traits for encoding and decoding, the `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
+- The `Sha1` and `Md5` hash types, `PeerId`, and `TransferRate` / `RollingRate` (averaged over a sliding window)
+- **Stream** (`core/stream.rs`): What a connection to a peer is: a byte stream both ways that a task can own. Transports hand these out, and sessions and handshakes run over them
 - **RateLimit** (`core/rate_limit.rs`): Lets so many bytes per second go, at several levels: all peers together, and each peer by itself. The limit of a peer is a `sublimit` of the total. Both `new` and `sublimit` take the `MaxRate` of their own level: `Unlimited`, or `AtMost` some `TransferRate`. A block goes when every level has something left, even if it is larger, and counts for all of them. Uploads wait for that, and the swarm only asks. Don't `take` while somebody waits for the same level: they may not notice. Blocks that wait for the same level go in the order in which they came, and take nothing until then
 
 #### 11. **Terminal UI** (`src/ui/`, binary only)
@@ -146,8 +155,9 @@ The client runs one torrent. All decisions are made in one place, the `Swarm`, w
 ### Event Flow Diagram
 
 ```
-Tracker | DHT      Transport        Sessions       Stores       Timer
- (addresses)     (connections)  (peer messages)  (verdicts)    (ticks)
+ Discovery       Transport        Sessions       Stores       Timer
+ (addresses,    (connections)  (peer messages)  (verdicts)    (ticks)
+  answers)
       │                │               │              │           │
       └────────────────┴───────┬───────┴──────────────┴───────────┘
                                ↓
@@ -156,11 +166,12 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
                     Swarm (decides, without I/O)
                                ↓ Commands
                           event loop
-                 ┌─────────────┼─────────────┐
-                 ↓ Dial        ↓ Send/HangUp ↓ Store
-             Transport      Session      PieceStore
-                 ↓             ↓             ↓
-              Network         Peer          Disk
+      ┌────────────────┬───────┴───────┬──────────────┐
+      ↓ Announce,      ↓ Dial          ↓ Send/HangUp  ↓ Store
+      ↓ SearchDht      ↓               ↓              ↓
+  Discovery        Transport        Session       PieceStore
+      ↓                ↓               ↓              ↓
+Trackers, DHT       Network          Peer           Disk
 ```
 
 ### Important Design Patterns
@@ -176,12 +187,12 @@ Tracker | DHT      Transport        Sessions       Stores       Timer
 
 ## Testing Strategy
 
-- **Swarm** (`swarm/tests.rs`): Single events and their commands. `swarm/simulation.rs` runs 500 random downloads for each piece order and checks the rules that must always hold
+- **Swarm** (`swarm/tests.rs`): Single events and their commands. `swarm/simulation.rs` runs 500 random downloads for each piece order and checks the rules that must always hold. `TrackerGroup`, `SearchWaits` and `Backoff` have tests of their own
 - **Session** (`session/tests.rs`): One session over an in-memory stream, where the test plays the peer and the swarm
-- **Event loop** (`client/event_loop/tests.rs`): Whole downloads over an in-memory `Transport` and over TCP, of one file and of several
+- **Event loop** (`client/event_loop/tests.rs`): Whole downloads over an in-memory `Transport` and over TCP, of one file and of several. `FakeDiscovery` plays the trackers and the DHT
 - **Client** (`client/tests.rs`): `Client` with a mock tracker
 - **Mock tracker**: Uses `wiremock` to stub tracker HTTP responses. For a UDP tracker, the test says what `UdpTracker` in the fixtures answers
-- **No real network**: Client tests call `Client::start_with`, which takes the DHT search as an argument, because `Client::start` searches the real DHT. The DHT's own tests run on a `mainline` testnet on loopback
+- **No real network**: Client tests call `Client::start_with`, which takes a builder of the DHT node as an argument, because `Client::start` searches the real DHT. Most of them pass one for a node that knows no other. The one that finds a peer through the DHT, and the DHT's own tests, run on `mainline` nodes on loopback
 - **Fixtures** (`src/fixtures.rs`): What several modules' tests share, such as temp folders and the "Alice in Wonderland" torrent with 6 pieces (32 KiB each)
 - **Speed** (`client::tests::loopback_speed`, ignored by default): Results vary a lot between runs, so compare medians of several
 - **CI** (`.github/workflows/ci.yml`): Formatting, clippy with warnings as errors, and all the tests, on Linux and macOS. The tests need IPv6 on loopback, and a user other than root
@@ -205,9 +216,10 @@ An order that follows something that changes, such as a playback position, also 
 4. Use it in the place of `Tcp` in `Client::start_with`. The port comes from `Tcp::port`, which is not part of the trait, so read it before wrapping the `Tcp`
 
 ### Adding a Source of Peers
-1. Write a task in `discovery/` that sends addresses into a channel and ends when its token is cancelled, like `dht::search`
-2. Spawn it next to the others in `Client::start_with`, but not for a private torrent: that one may use only its trackers
-3. If it leaves the machine, pass it into `start_with` from `Client::start`, as `dht::search` is. Spawned inside, it would make the client tests use the real network
+1. Write the work in `discovery/`. It sends the addresses that it finds into the channel that the trackers and the DHT use, like `dht::Node::search`. It may be dropped at any `await`, when the client stops
+2. The swarm decides when: add a `Command` and the `Event` that answers it in `swarm/event.rs`, and keep the waits in the swarm, like `SearchWaits`. The new command is sent only if the swarm asks for it on `Started` and on every `Tick`, and the compiler doesn't point there. A private torrent may use only its trackers, so never ask for it then. After `Stopping`, don't ask either
+3. Add a method to `Discovery` and `Sources`, and spawn it into `discovering` in the event loop, like `search_dht`
+4. If it leaves the machine, pass it into `start_with` from `Client::start`, as the builder of the DHT node is. Made inside, it would make the client tests use the real network
 
 ### Adding a New Protocol Message
 1. Add a variant to `Message` in `message/mod.rs`. The compiler lists the places in `message/codec.rs` and `session/reader.rs`
@@ -221,7 +233,8 @@ An order that follows something that changes, such as a playback position, also 
 - Modify `discovery/request.rs` for new announce parameters, and send them in `discovery/http.rs`
 - Update `discovery/response.rs` for additional fields in the answer, and parse them in `discovery/http.rs`
 - For another protocol, add a variant to `TrackerUrl` in `discovery/tracker.rs`, and a file next to `discovery/udp.rs`
-- When to announce, and what to do with the answer, is in `discovery/tracker.rs`
+- When to announce, and to which tracker of a group, is in `swarm/tracker_group.rs`
+- What goes into an announce, and what to do with the answer, is in `discovery/tracker.rs`. What the swarm has to know of the answer goes to it in `Event::Announced`, through what `Discovery::announce` returns
 - Which trackers are used, and which of them at the same time, is in `discovery/tiers.rs`
 
 ### Debugging Peer Communications
@@ -248,20 +261,13 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<name>/...` for many files)
 - `port`: Server listening port (default: 6881; 0 picks a free one)
 - `peer_id`: What we call ourselves (default: random). Two clients of the same torrent need different ones, or they refuse each other. A cloned `Config` has the same one
-- `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s)
+- `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s). The times in `Config::swarm` are only as exact as this
 
 `TrackerConfig` in `discovery/config.rs`, as `Config::tracker`:
-- `first_retry`: The wait after all trackers of a task failed for the first time, and the shortest wait after any other announce (default: 15 s; 0 is an error)
-- `max_retry`: The wait doubles each time that all of them fail again, up to this (default: 30 min)
-- `max_interval`: The longest wait a tracker can ask for (default: 3 h)
-- `request_timeout`: Time allowed for an announce (default: 15 s)
+- `request_timeout`: Time allowed for each announce but the last (default: 15 s)
 - `stop_timeout`: Time allowed for the last announce, "stopped", which holds up shutdown (default: 5 s)
 - `first_resend`: The first wait for an answer over UDP, before the request is sent again. It doubles each time (default: 3 s; 0 is an error)
 - `max_answer_bytes`: The longest answer we read from a tracker over HTTP (default: 1 MiB)
-
-`DhtConfig` in `discovery/config.rs`, as `Config::dht`:
-- `interval`: The time from one search to the next, while a peer is connected (default: 15 min)
-- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter. A peer that connects starts the waits over, but not while we seed (default: 1 min; 0 is an error)
 
 `ConnectionConfig` in `client/config.rs`, as `Config::connections`:
 - `max_connections`: The most connections at once, with those that are not ready yet. With this many, a peer that dials us is refused, and our own dials wait for the next free place. Keep it above `max_peers`, or there may be no room for peers that dial us (default: 150)
@@ -283,6 +289,8 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `check_threads`: How many threads hash the files at start (default: one per core)
 
 `SwarmConfig` in `swarm/config.rs`, as `Config::swarm`:
+- `announcing`: When to announce to a tracker, an `AnnounceConfig`
+- `searching`: When to search the DHT, a `SearchConfig`
 - `max_peers`: Nobody is dialed while this many peers are connected or being dialed. Peers that dial us count, but are refused only when there are `max_connections` (default: 100)
 - `first_redial`: The wait before a lost or failed address is dialed again. It doubles with every failure in a row, and a connection that is lost sooner than this is one too (default: 1 min; 0 is an error)
 - `max_failed_dials`: After this many failures in a row, an address is forgotten until it is found again (default: 5)
@@ -296,6 +304,15 @@ The app uses the defaults for everything but the folder. Each part of the client
 - `upload_slots`: How many of the fastest peers we serve, besides the random one (default: 3)
 - `rounds_per_rotation`: How many choking rounds the random peer keeps its slot (default: 3)
 - `rate_window`: Transfer rates are averages over this long (default: 10 s)
+
+`AnnounceConfig` in `swarm/config.rs`, as `SwarmConfig::announcing`:
+- `first_retry`: The wait after all trackers of a group failed for the first time, and the shortest wait after an announce that was answered (default: 15 s; 0 is an error)
+- `max_retry`: The wait doubles each time that all of them fail again, up to this (default: 30 min)
+- `max_interval`: The longest wait a tracker can ask for (default: 3 h)
+
+`SearchConfig` in `swarm/config.rs`, as `SwarmConfig::searching`:
+- `interval`: The time from one search to the next, while a peer is connected (default: 15 min)
+- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter. A peer that connects starts the waits over, but not while we seed (default: 1 min; 0 is an error)
 
 `SessionConfig` in `session/config.rs`, as `Config::session`:
 - `idle_timeout`: Disconnect a peer that sends nothing, or takes nothing of what we send, for this long (default: 4 min)

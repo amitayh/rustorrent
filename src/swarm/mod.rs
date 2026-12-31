@@ -1,18 +1,22 @@
-//! What to download from whom, and whom to serve. No I/O happens here.
+//! When to look for peers, what to download from whom, and whom to serve. No I/O
+//! happens here.
 
 mod addresses;
 mod availability;
+mod backoff;
 mod choker;
 pub mod config;
 pub mod event;
 pub mod order;
 mod peer;
 mod piece_states;
+mod search_waits;
 #[cfg(test)]
 mod simulation;
 pub mod stats;
 #[cfg(test)]
 mod tests;
+mod tracker_group;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -27,14 +31,17 @@ use tokio_util::bytes::Bytes;
 
 use crate::core::{MaxRate, RateLimit, Rates};
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
+use crate::metainfo::Visibility;
 use addresses::Addresses;
 use availability::Availability;
 use choker::Choker;
 use config::SwarmConfig;
-use event::{Command, Event, FromPeer, SessionId, ToPeer};
+use event::{Command, Event, FromPeer, Progress, SessionId, ToPeer, TrackerId};
 use peer::{InFlight, Interest, Pace, Peer, Service, Supply};
 use piece_states::{Delivery, PieceStates};
+use search_waits::SearchWaits;
 use stats::{Phase, RateMeter, Stats, Traffic};
+use tracker_group::TrackerGroup;
 
 /// Turns what happens into what to do about it.
 ///
@@ -57,6 +64,9 @@ pub struct Swarm {
     peers: BTreeMap<SessionId, Peer>,
     /// Where peers were found. One that dialed us may have an address that is not here.
     addresses: Addresses,
+    tracker_groups: Vec<TrackerGroup>,
+    /// `None` if we don't search the DHT
+    search_waits: Option<SearchWaits>,
     choker: Choker,
     rng: StdRng,
     /// When the last choking round was due, or when we started
@@ -66,6 +76,14 @@ pub struct Swarm {
     /// The bytes of block data from and to all peers, also those that left
     downloaded: u64,
     uploaded: u64,
+}
+
+/// Where the swarm may look for peers.
+pub struct PeerSources {
+    /// All groups are used at the same time, but only one tracker of each
+    pub tracker_groups: Vec<Vec<TrackerId>>,
+    /// A private torrent stays off the DHT
+    pub visibility: Visibility,
 }
 
 /// Whose free request slots to fill after an event. Every event has to answer this,
@@ -92,10 +110,12 @@ impl Swarm {
         config: SwarmConfig,
         have: PieceSet,
         download_rates: Rates,
+        sources: PeerSources,
         rng: StdRng,
         now: Instant,
     ) -> Self {
         let max_storing = config.max_storing(&geometry);
+        let tracker_groups = sources.tracker_groups.into_iter();
         Self {
             states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
             download_limit: RateLimit::new(download_rates.total),
@@ -107,6 +127,16 @@ impl Swarm {
                 config.max_failed_dials,
                 config.max_addresses,
             ),
+            tracker_groups: tracker_groups
+                .map(|trackers| TrackerGroup::new(trackers, &config.announcing))
+                .collect(),
+            search_waits: match sources.visibility {
+                Visibility::Public => Some(SearchWaits::new(&config.searching)),
+                Visibility::Private => {
+                    info!("the torrent is private, so it stays off the DHT");
+                    None
+                }
+            },
             choker: Choker::new(config.upload_slots, config.rounds_per_rotation),
             rng,
             last_round: now,
@@ -121,6 +151,31 @@ impl Swarm {
     pub fn handle(&mut self, now: Instant, event: Event) -> Vec<Command> {
         let mut commands = Vec::new();
         let refill = match event {
+            Event::Started => {
+                self.announce(now, &mut commands);
+                self.search(now, &mut commands);
+                Refill::Nobody
+            }
+            Event::Announced { tracker, interval } => {
+                if let Some(group) = self.announcing_to(tracker) {
+                    group.answered(now, interval);
+                }
+                Refill::Nobody
+            }
+            Event::AnnounceFailed(tracker) => {
+                if let Some(group) = self.announcing_to(tracker) {
+                    group.failed(now);
+                }
+                // The next tracker may be due at once
+                self.announce(now, &mut commands);
+                Refill::Nobody
+            }
+            Event::SearchEnded => {
+                if let Some(waits) = &mut self.search_waits {
+                    waits.ended(now);
+                }
+                Refill::Nobody
+            }
             Event::PeerFound(addr) => self.found(now, addr, &mut commands),
             Event::DialFailed(addr) => {
                 self.lost(now, addr, &mut commands);
@@ -137,6 +192,8 @@ impl Swarm {
             }
             Event::Tick => self.tick(now, &mut commands),
             Event::Stopping => {
+                self.tracker_groups.clear();
+                self.search_waits = None;
                 self.addresses.clear();
                 Refill::Nobody
             }
@@ -165,6 +222,39 @@ impl Swarm {
     /// The same as in [`Self::stats`], but fast enough to ask after every piece.
     pub fn phase(&self) -> Phase {
         Phase::new(self.states.have().len(), self.geometry.total_pieces())
+    }
+
+    /// Announces to the trackers that are due.
+    fn announce(&mut self, now: Instant, commands: &mut Vec<Command>) {
+        let groups = self.tracker_groups.iter_mut();
+        let due: Vec<_> = groups.filter_map(|group| group.announce(now)).collect();
+        if due.is_empty() {
+            return;
+        }
+        let progress = Progress::from(&self.stats());
+        commands.extend(due.into_iter().map(|(tracker, event)| Command::Announce {
+            tracker,
+            event,
+            progress,
+        }));
+    }
+
+    /// The group that waits for `tracker` to answer. If the answer is late, none does.
+    fn announcing_to(&mut self, tracker: TrackerId) -> Option<&mut TrackerGroup> {
+        let mut groups = self.tracker_groups.iter_mut();
+        groups.find(|group| group.is_announcing_to(tracker))
+    }
+
+    /// Searches the DHT if that is due. Has to be called at every tick, because the waits
+    /// go by who is connected meanwhile.
+    fn search(&mut self, now: Instant, commands: &mut Vec<Command>) {
+        let (connected_peers, phase) = (self.peers.len(), self.phase());
+        if let Some(waits) = &mut self.search_waits
+            && waits.is_due(now, connected_peers, phase)
+        {
+            waits.begin(connected_peers);
+            commands.push(Command::SearchDht);
+        }
     }
 
     fn found(&mut self, now: Instant, addr: SocketAddr, commands: &mut Vec<Command>) -> Refill {
@@ -399,6 +489,8 @@ impl Swarm {
             self.rechoke(commands);
         }
 
+        self.announce(now, commands);
+        self.search(now, commands);
         self.dial(now, commands);
         self.release_stalled(now, commands);
         // Even if nobody stalled: there may be room again under the limits

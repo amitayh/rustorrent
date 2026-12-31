@@ -18,9 +18,6 @@ use crate::session::uploads::{UploadRequest, Uploads};
 use crate::session::{SessionContext, SessionEnd};
 use crate::swarm::event::{SessionId, ToPeer};
 
-/// The bytes that a `Have` takes on the wire
-const HAVE_SIZE: usize = 9;
-
 /// Sends what the swarm and the peer ask for, and keep-alives when that is nothing.
 ///
 /// Keeps taking messages while the peer reads none. So it notices when the client
@@ -29,17 +26,14 @@ const HAVE_SIZE: usize = 9;
 /// requests again and again.
 ///
 /// Adds the block data that it sent to `unreported`, in bytes.
-pub async fn run<W>(
+pub async fn run(
     id: SessionId,
-    stream: W,
+    stream: impl AsyncWrite + Unpin,
     mut to_peer: UnboundedReceiver<ToPeer>,
     upload_requests: Receiver<UploadRequest>,
     unreported: &watch::Sender<usize>,
     context: &SessionContext,
-) -> SessionEnd
-where
-    W: AsyncWrite + Unpin,
-{
+) -> SessionEnd {
     let outbox = Outbox::new(stream, &context.geometry);
     let sent = send_all(
         id,
@@ -60,17 +54,14 @@ where
 }
 
 /// Does the work of [`run`], until a write fails.
-async fn send_all<W>(
+async fn send_all<W: AsyncWrite + Unpin>(
     id: SessionId,
     mut outbox: Outbox<W>,
     to_peer: &mut UnboundedReceiver<ToPeer>,
     mut upload_requests: Receiver<UploadRequest>,
     unreported: &watch::Sender<usize>,
     context: &SessionContext,
-) -> io::Result<SessionEnd>
-where
-    W: AsyncWrite + Unpin,
-{
+) -> io::Result<SessionEnd> {
     let SessionContext {
         geometry,
         store,
@@ -78,7 +69,7 @@ where
         upload_limit,
         upload_rate_per_peer,
     } = context;
-    let haves = HAVE_SIZE * geometry.total_pieces();
+    let haves = Message::Have(0).wire_size() * geometry.total_pieces();
     let max_waiting_bytes = config.max_unsent_bytes.saturating_add(haves);
     let mut messages = Vec::new();
     let mut uploads = Uploads::WeChoke;

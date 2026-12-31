@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bit_set::BitSet;
 use futures::{FutureExt, SinkExt};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, ReadBuf, duplex};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream, DuplexStream, ReadBuf, duplex,
+};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::{Instant, sleep, timeout};
@@ -69,37 +71,28 @@ impl Session {
         Self::over_with_config(ours, theirs, 100, config).await
     }
 
-    async fn over<S>(ours: S, theirs: DuplexStream, events: usize) -> Self
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
+    async fn over<S: Stream>(ours: S, theirs: DuplexStream, events: usize) -> Self {
         Self::over_with_config(ours, theirs, events, SessionConfig::default()).await
     }
 
-    async fn over_with_config<S>(
+    async fn over_with_config<S: Stream>(
         ours: S,
         theirs: DuplexStream,
         events: usize,
         config: SessionConfig,
-    ) -> Self
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
+    ) -> Self {
         let no_limit = RateLimit::new(MaxRate::Unlimited);
         Self::over_with_limits(ours, theirs, events, config, no_limit, MaxRate::Unlimited).await
     }
 
-    async fn over_with_limits<S>(
+    async fn over_with_limits<S: Stream>(
         ours: S,
         theirs: DuplexStream,
         events: usize,
         config: SessionConfig,
         upload_limit: RateLimit,
         upload_rate_per_peer: MaxRate,
-    ) -> Self
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
+    ) -> Self {
         let folder = TempDir::with_alice("session");
         let info = test_metainfo().info;
         let geometry = Arc::new(Geometry::new(&info).unwrap());

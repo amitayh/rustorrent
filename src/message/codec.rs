@@ -33,38 +33,26 @@ impl Encoder<Message> for MessageCodec {
     type Error = std::io::Error;
 
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<()> {
-        dst.reserve(item.wire_size());
+        let size = item.wire_size();
+        dst.reserve(size);
+        // The prefix does not count itself
+        dst.put_u32((size - LENGTH_SIZE) as u32);
         match item {
-            Message::KeepAlive => dst.put_u32(0),
-            Message::Choke => {
-                dst.put_u32(1);
-                dst.put_u8(ID_CHOKE);
-            }
-            Message::Unchoke => {
-                dst.put_u32(1);
-                dst.put_u8(ID_UNCHOKE);
-            }
-            Message::Interested => {
-                dst.put_u32(1);
-                dst.put_u8(ID_INTERESTED);
-            }
-            Message::NotInterested => {
-                dst.put_u32(1);
-                dst.put_u8(ID_NOT_INTERESTED);
-            }
+            Message::KeepAlive => (),
+            Message::Choke => dst.put_u8(ID_CHOKE),
+            Message::Unchoke => dst.put_u8(ID_UNCHOKE),
+            Message::Interested => dst.put_u8(ID_INTERESTED),
+            Message::NotInterested => dst.put_u8(ID_NOT_INTERESTED),
             Message::Have(piece) => {
-                dst.put_u32(5);
                 dst.put_u8(ID_HAVE);
                 dst.put_u32(piece as u32);
             }
             Message::Bitfield(bitset) => {
                 let bytes = bitset.get_ref().to_bytes();
-                dst.put_u32(1 + (bytes.len() as u32));
                 dst.put_u8(ID_BITFIELD);
                 dst.extend_from_slice(&bytes);
             }
             Message::Request(range) => {
-                dst.put_u32(13);
                 dst.put_u8(ID_REQUEST);
                 encode_range(range, dst);
             }
@@ -73,20 +61,16 @@ impl Encoder<Message> for MessageCodec {
                 offset,
                 data,
             } => {
-                let length = 9 + data.len();
-                dst.put_u32(length as u32);
                 dst.put_u8(ID_BLOCK);
                 dst.put_u32(piece as u32);
                 dst.put_u32(offset as u32);
                 dst.extend_from_slice(&data);
             }
             Message::Cancel(range) => {
-                dst.put_u32(13);
                 dst.put_u8(ID_CANCEL);
                 encode_range(range, dst);
             }
             Message::Port(port) => {
-                dst.put_u32(3);
                 dst.put_u8(ID_PORT);
                 dst.put_u16(port);
             }

@@ -2,7 +2,7 @@ use std::io::{Error, ErrorKind, Result};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::core::{AsyncDecoder, AsyncEncoder, PeerId, Sha1};
+use crate::core::{PeerId, Sha1};
 
 /// The length of the protocol's name, and the name
 const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
@@ -57,11 +57,9 @@ impl Handshake {
     pub fn new(info_hash: Sha1, peer_id: PeerId) -> Self {
         Self { info_hash, peer_id }
     }
-}
 
-impl AsyncDecoder for Handshake {
     /// Fails if the peer speaks another protocol. Reads nothing past the handshake.
-    async fn decode<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Self> {
+    pub async fn decode(stream: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
         {
             let mut buf = [0; PROTOCOL.len()];
             stream.read_exact(&mut buf).await?;
@@ -89,10 +87,8 @@ impl AsyncDecoder for Handshake {
         };
         Ok(Handshake { info_hash, peer_id })
     }
-}
 
-impl AsyncEncoder for Handshake {
-    async fn encode<S: AsyncWrite + Unpin>(&self, stream: &mut S) -> Result<()> {
+    pub async fn encode(&self, stream: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         // In one write, so that it is one packet
         let mut bytes = Vec::with_capacity(WIRE_SIZE);
         bytes.extend_from_slice(PROTOCOL);

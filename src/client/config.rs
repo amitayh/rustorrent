@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::core::{PeerId, Rates};
-use crate::discovery::config::{DhtConfig, TrackerConfig};
+use crate::discovery::config::TrackerConfig;
 use crate::session::config::SessionConfig;
 use crate::storage::config::StorageConfig;
 use crate::swarm::config::SwarmConfig;
@@ -23,11 +23,11 @@ pub struct Config {
     pub peer_id: PeerId,
     /// How often the stats are published. The times in `swarm` are only as exact
     /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
-    /// `Duration::MAX` means never, and then we don't serve any peer, may not dial anyone
-    /// again, and may never finish a download that has a limit in `rates`.
+    /// `Duration::MAX` means never, and then we don't serve any peer, ask the trackers and
+    /// the DHT for peers only at the start, may not dial anyone again, and may never finish
+    /// a download that has a limit in `rates`.
     pub tick_interval: Duration,
     pub tracker: TrackerConfig,
-    pub dht: DhtConfig,
     pub connections: ConnectionConfig,
     pub rates: RateConfig,
     pub storage: StorageConfig,
@@ -43,7 +43,6 @@ impl Config {
             peer_id: PeerId::random(),
             tick_interval: Duration::from_secs(1),
             tracker: TrackerConfig::default(),
-            dht: DhtConfig::default(),
             connections: ConnectionConfig::default(),
             rates: RateConfig::default(),
             storage: StorageConfig::default(),

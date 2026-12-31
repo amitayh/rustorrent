@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,11 @@ struct StoredFile {
 }
 
 impl StoredFile {
+    /// Adds the file's path to an error of it, and keeps the kind.
+    fn add_path_to(&self, err: io::Error) -> io::Error {
+        io::Error::new(err.kind(), format!("{}: {err}", self.path.display()))
+    }
+
     /// Extends the file to its full size, if it is too short. Adds it to
     /// `extended` with the length it had.
     fn extend<'a>(&'a self, extended: &mut Vec<(&'a Self, u64)>) -> Result<()> {
@@ -108,7 +113,7 @@ impl TorrentFiles {
         } else {
             Contents::Existing
         };
-        ensure_distinct(existing)?;
+        ensure_distinct(&existing)?;
 
         let mut files = Vec::with_capacity(found.len());
         let mut start = 0;
@@ -169,31 +174,33 @@ impl TorrentFiles {
     /// Fail if two entries of the torrent resolve to the same file on disk.
     fn ensure_distinct(&self) -> Result<()> {
         let files = self.files.iter();
-        ensure_distinct(files.map(|stored| (stored.path.as_path(), &stored.file)))
+        let files: Vec<_> = files
+            .map(|stored| (stored.path.as_path(), &stored.file))
+            .collect();
+        ensure_distinct(&files)
     }
 
     /// Fill `buf` from the torrent-wide range, starting at `offset`.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
-        self.for_each_part(offset, buf.len(), |stored, at, range| {
-            stored.file.read_exact_at(&mut buf[range], at)
-        })
+        for (stored, at, range) in self.parts(offset, buf.len())? {
+            let read = stored.file.read_exact_at(&mut buf[range], at);
+            read.map_err(|err| stored.add_path_to(err))?;
+        }
+        Ok(())
     }
 
     /// Write `buf` into the torrent-wide range, starting at `offset`.
     pub fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        self.for_each_part(offset, buf.len(), |stored, at, range| {
-            stored.file.write_all_at(&buf[range], at)
-        })
+        for (stored, at, range) in self.parts(offset, buf.len())? {
+            let written = stored.file.write_all_at(&buf[range], at);
+            written.map_err(|err| stored.add_path_to(err))?;
+        }
+        Ok(())
     }
 
-    /// Split the range into the part inside each file it touches. Calls `f`
-    /// with the file, the position inside it, and the matching range of the buffer.
-    fn for_each_part(
-        &self,
-        offset: u64,
-        len: usize,
-        mut f: impl FnMut(&StoredFile, u64, std::ops::Range<usize>) -> io::Result<()>,
-    ) -> io::Result<()> {
+    /// Split the range into the part inside each file it touches: the file, the
+    /// position inside it, and the matching range of the buffer.
+    fn parts(&self, offset: u64, len: usize) -> io::Result<Vec<(&StoredFile, u64, Range<usize>)>> {
         let end = offset
             .checked_add(len as u64)
             .filter(|end| *end <= self.total_size)
@@ -208,6 +215,7 @@ impl TorrentFiles {
             })?;
         let first = self.files.partition_point(|f| f.start + f.size <= offset);
         let mut pos = offset;
+        let mut parts = Vec::new();
         for stored in &self.files[first..] {
             if pos >= end {
                 break;
@@ -215,13 +223,11 @@ impl TorrentFiles {
             let part_end = end.min(stored.start + stored.size);
             if part_end > pos {
                 let range = (pos - offset) as usize..(part_end - offset) as usize;
-                f(stored, pos - stored.start, range).map_err(|err| {
-                    io::Error::new(err.kind(), format!("{}: {err}", stored.path.display()))
-                })?;
+                parts.push((stored, pos - stored.start, range));
                 pos = part_end;
             }
         }
-        Ok(())
+        Ok(parts)
     }
 }
 
@@ -311,9 +317,9 @@ fn create_empty(path: &Path) -> Result<File> {
 
 /// Fail if two of `files` are the same file on disk. Doesn't compare empty files:
 /// some FAT drivers give them all the same id, and they have nothing to lose.
-fn ensure_distinct<'a>(files: impl IntoIterator<Item = (&'a Path, &'a File)>) -> Result<()> {
+fn ensure_distinct(files: &[(&Path, &File)]) -> Result<()> {
     let mut seen = HashMap::new();
-    for (path, file) in files {
+    for &(path, file) in files {
         let metadata = stat(path, file)?;
         if metadata.len() == 0 {
             continue;
@@ -410,6 +416,11 @@ mod tests {
             format!("{:#}", self.open_or_create(files).err().unwrap())
         }
 
+        fn assert_starts_with_name(&self, err: &io::Error, name: &str) {
+            let start = format!("{}: ", self.path(name).display());
+            assert!(err.to_string().starts_with(&start), "{err}");
+        }
+
         fn assert_names(&self, message: &str, names: &[&str]) {
             for name in names {
                 let path = self.path(name).display().to_string();
@@ -462,6 +473,28 @@ mod tests {
         let (files, _) = folder.open_or_create(&[("a", 4), ("b", 4)]).unwrap();
         let mut buf = [0; 4];
         assert!(files.read_at(&mut buf, 4).is_ok());
+    }
+
+    #[test]
+    fn an_error_names_the_file_that_failed() {
+        let folder = Folder::with("files-error-write", &[("b", &[0; 10])]);
+        folder.make_read_only("b");
+        let (files, _) = folder.open_or_create(&[("a", 10), ("b", 10)]).unwrap();
+        let err = files.write_at(b"abcdef", 7).unwrap_err();
+        // What a write to a file that is open read-only fails with
+        let read_only = File::open(folder.path("b")).unwrap();
+        let expected = read_only.write_all_at(b"x", 0).unwrap_err();
+        assert_eq!(err.kind(), expected.kind());
+        folder.assert_starts_with_name(&err, "b");
+
+        let folder = Folder::new("files-error-read");
+        let (files, _) = folder.open_or_create(&[("a", 10), ("b", 10)]).unwrap();
+        // Cut short after it was opened
+        let cut = OpenOptions::new().write(true).open(folder.path("b"));
+        cut.unwrap().set_len(2).unwrap();
+        let err = files.read_at(&mut [0; 6], 7).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        folder.assert_starts_with_name(&err, "b");
     }
 
     #[test]

@@ -8,19 +8,29 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::time::Instant;
 
-use super::Swarm;
 use super::config::SwarmConfig;
-use super::event::{Command, Event, FromPeer, SessionId, SessionIds, ToPeer};
+use super::event::{
+    AnnounceEvent, Command, Event, FromPeer, Progress, SessionId, SessionIds, ToPeer, TrackerId,
+    TrackerIds,
+};
 use super::piece_states::tests::{At, data};
 use super::stats::{Phase, Stats, Traffic};
+use super::{PeerSources, Swarm};
 use crate::core::{MaxRate, Rates, TransferRate};
 use crate::geometry::tests::{geometry, pieces_at};
 use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
+use crate::metainfo::Visibility;
 use crate::piece_data::PieceData;
 
 /// The address of every peer, in tests where it doesn't matter
 const ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 6881);
 const OTHER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 6881);
+
+const ONE_BLOCK_LEFT: Progress = Progress {
+    uploaded: 0,
+    downloaded: 0,
+    left: BLOCK_SIZE as u64,
+};
 
 /// Plays the rest of the client to a [`Swarm`]: tells it what happens, and
 /// returns every command it answers with.
@@ -42,6 +52,20 @@ impl Client {
     }
 
     fn with_limits(geometry: Geometry, have: &[usize], config: SwarmConfig, rates: Rates) -> Self {
+        let nowhere = PeerSources {
+            tracker_groups: Vec::new(),
+            visibility: Visibility::Private,
+        };
+        Self::with_sources(geometry, have, config, rates, nowhere)
+    }
+
+    fn with_sources(
+        geometry: Geometry,
+        have: &[usize],
+        config: SwarmConfig,
+        rates: Rates,
+        sources: PeerSources,
+    ) -> Self {
         let geometry = Arc::new(geometry);
         let now = Instant::now();
         Self {
@@ -50,6 +74,7 @@ impl Client {
                 config,
                 pieces_at(&geometry, have),
                 rates,
+                sources,
                 StdRng::seed_from_u64(0),
                 now,
             ),
@@ -78,6 +103,26 @@ impl Client {
         Self::with_limits(full_blocks(torrent), &[], SwarmConfig::default(), rates)
     }
 
+    /// Has no pieces yet, and has not started. The torrent is private.
+    fn with_trackers(tracker_groups: Vec<Vec<TrackerId>>, torrent: (usize, usize)) -> Self {
+        let (config, rates) = (SwarmConfig::default(), Rates::default());
+        let sources = PeerSources {
+            tracker_groups,
+            visibility: Visibility::Private,
+        };
+        Self::with_sources(full_blocks(torrent), &[], config, rates, sources)
+    }
+
+    /// Has not started. The torrent has one piece, and no trackers.
+    fn with_dht(have: &[usize]) -> Self {
+        let (config, rates) = (SwarmConfig::default(), Rates::default());
+        let sources = PeerSources {
+            tracker_groups: Vec::new(),
+            visibility: Visibility::Public,
+        };
+        Self::with_sources(full_blocks((1, 1)), have, config, rates, sources)
+    }
+
     /// Has no pieces yet, and dials nobody while there are `max_peers` peers
     fn with_max_peers(max_peers: usize) -> Self {
         let config = SwarmConfig {
@@ -89,6 +134,30 @@ impl Client {
 
     fn handle(&mut self, event: Event) -> Vec<Command> {
         self.swarm.handle(self.now, event)
+    }
+
+    fn start(&mut self) -> Vec<Command> {
+        self.handle(Event::Started)
+    }
+
+    /// `tracker` asks us to wait for so many `seconds`.
+    fn answer_announce(&mut self, tracker: TrackerId, seconds: u64) -> Vec<Command> {
+        let interval = Duration::from_secs(seconds);
+        self.handle(Event::Announced { tracker, interval })
+    }
+
+    fn fail_announce(&mut self, tracker: TrackerId) -> Vec<Command> {
+        self.handle(Event::AnnounceFailed(tracker))
+    }
+
+    fn end_search(&mut self) -> Vec<Command> {
+        self.handle(Event::SearchEnded)
+    }
+
+    /// Fails unless nothing happens for `seconds`, and then a search starts.
+    fn searches_after(&mut self, seconds: u64) {
+        assert_eq!(self.wait(seconds - 1), []);
+        assert_eq!(self.wait(1), [Command::SearchDht]);
     }
 
     fn find(&mut self, addr: SocketAddr) -> Vec<Command> {
@@ -228,6 +297,29 @@ fn addrs<const N: usize>() -> [SocketAddr; N] {
     std::array::from_fn(|index| SocketAddr::from(([10, 0, 1, index as u8], 6881)))
 }
 
+fn trackers<const N: usize>() -> [TrackerId; N] {
+    let mut ids = TrackerIds::default();
+    std::array::from_fn(|_| ids.next_id())
+}
+
+/// What we announce to `tracker` until it answers, if nothing of our only block is there
+fn first_announce(tracker: TrackerId) -> Command {
+    Command::Announce {
+        tracker,
+        event: Some(AnnounceEvent::Started),
+        progress: ONE_BLOCK_LEFT,
+    }
+}
+
+/// The same after it has answered
+fn next_announce(tracker: TrackerId) -> Command {
+    Command::Announce {
+        tracker,
+        event: None,
+        progress: ONE_BLOCK_LEFT,
+    }
+}
+
 fn interested(to: SessionId) -> Command {
     Command::Send(to, ToPeer::Interested)
 }
@@ -250,6 +342,153 @@ fn hang_up(id: SessionId) -> Command {
 
 fn non_zero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).unwrap()
+}
+
+// Announcing
+
+#[test]
+fn announces_when_it_starts_and_when_the_interval_is_over() {
+    let [a] = trackers();
+    let mut client = Client::with_trackers(vec![vec![a]], (1, 1));
+    assert_eq!(client.start(), [first_announce(a)]);
+    assert_eq!(client.wait(60), []);
+
+    assert_eq!(client.answer_announce(a, 60), []);
+    assert_eq!(client.wait(59), []);
+    assert_eq!(client.wait(1), [next_announce(a)]);
+}
+
+#[test]
+fn every_group_announces_by_itself() {
+    let [a, b, c] = trackers();
+    let mut client = Client::with_trackers(vec![vec![a, b], vec![c]], (1, 1));
+    assert_eq!(client.start(), [first_announce(a), first_announce(c)]);
+    assert_eq!(client.fail_announce(a), [first_announce(b)]);
+
+    client.answer_announce(c, 60);
+    assert_eq!(client.wait(30), []);
+    client.answer_announce(b, 60);
+    assert_eq!(client.wait(30), [next_announce(c)]);
+    assert_eq!(client.wait(30), [next_announce(b)]);
+}
+
+#[test]
+fn announces_say_how_far_we_are() {
+    let [a, b] = trackers();
+    let mut client = Client::with_trackers(vec![vec![a, b]], (3, 1));
+    client.start();
+    let peer = client.connect(&[0]);
+    client.unchoke(peer);
+    client.deliver(peer, (0, 0));
+    client.stored(0);
+    client.uploaded(peer, 100);
+
+    let progress = Progress {
+        uploaded: 100,
+        downloaded: data((0, 0)).len() as u64,
+        left: 2 * u64::from(BLOCK_SIZE),
+    };
+    assert_eq!(Progress::from(&client.swarm.stats()), progress);
+    assert_eq!(
+        client.fail_announce(a),
+        [Command::Announce {
+            tracker: b,
+            event: Some(AnnounceEvent::Started),
+            progress,
+        }]
+    );
+}
+
+#[test]
+fn nobody_announces_after_stopping() {
+    let [a, b, c] = trackers();
+    let mut client = Client::with_trackers(vec![vec![a, b], vec![c]], (1, 1));
+    client.start();
+    assert_eq!(client.handle(Event::Stopping), []);
+    // Both were still in progress
+    assert_eq!(client.fail_announce(a), []);
+    assert_eq!(client.answer_announce(c, 60), []);
+    assert_eq!(client.wait(60 * 60), []);
+}
+
+#[test]
+fn an_answer_that_nobody_waits_for_is_ignored() {
+    let [a, b] = trackers();
+    let mut client = Client::with_trackers(vec![vec![a, b]], (1, 1));
+    client.start();
+    assert_eq!(client.answer_announce(b, 60), []);
+    assert_eq!(client.fail_announce(b), []);
+    // It is still the turn of `a`, and `b` has not heard of us
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.fail_announce(a), [first_announce(b)]);
+
+    client.answer_announce(b, 60);
+    assert_eq!(client.wait(30), []);
+    assert_eq!(client.answer_announce(b, 60), []);
+    assert_eq!(client.fail_announce(b), []);
+    assert_eq!(client.wait(30), [next_announce(b)]);
+}
+
+// Searching the DHT
+
+#[test]
+fn searches_the_dht_when_it_starts_and_when_the_wait_is_over() {
+    let mut client = Client::with_dht(&[]);
+    assert_eq!(client.start(), [Command::SearchDht]);
+    assert_eq!(client.wait(60 * 60), []);
+
+    assert_eq!(client.end_search(), []);
+    client.searches_after(60);
+}
+
+#[test]
+fn a_connected_peer_makes_the_searches_rarer() {
+    let mut client = Client::with_dht(&[]);
+    client.start();
+    let peer = client.connect(&[]);
+    client.end_search();
+    client.searches_after(15 * 60);
+
+    client.disconnect(peer);
+    client.end_search();
+    client.searches_after(60);
+}
+
+/// Also when no search is due while it is there
+#[test]
+fn a_peer_that_comes_and_goes_starts_the_waits_over_unless_we_seed() {
+    for (have, next_wait) in [(&[][..], 60), (&[0], 4 * 60)] {
+        let mut client = Client::with_dht(have);
+        client.start();
+        for wait in [60, 2 * 60] {
+            client.end_search();
+            client.searches_after(wait);
+        }
+        client.end_search();
+
+        let peer = client.connect(&[]);
+        assert_eq!(client.wait(1), []);
+        client.disconnect(peer);
+
+        client.searches_after(next_wait - 1);
+    }
+}
+
+#[test]
+fn a_private_torrent_stays_off_the_dht() {
+    let mut client = Client::with_trackers(Vec::new(), (1, 1));
+    assert_eq!(client.start(), []);
+    assert_eq!(client.wait(60 * 60), []);
+}
+
+#[test]
+fn nobody_searches_after_stopping() {
+    let mut client = Client::with_dht(&[]);
+    client.start();
+    assert_eq!(client.handle(Event::Stopping), []);
+    // It was still in progress
+    assert_eq!(client.end_search(), []);
+    assert_eq!(client.wait(60 * 60), []);
 }
 
 // Connecting

@@ -1,7 +1,7 @@
 //! Decides which of a torrent's trackers are used together.
 
 use log::{info, warn};
-use rand::Rng;
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use url::Url;
 
@@ -17,7 +17,7 @@ use crate::metainfo::Visibility;
 pub fn groups(
     tiers: Vec<Vec<Url>>,
     visibility: Visibility,
-    rng: &mut impl Rng,
+    rng: &mut StdRng,
 ) -> Vec<Vec<TrackerUrl>> {
     let tiers = tiers.into_iter().map(|tier| {
         let mut tier: Vec<_> = tier.into_iter().filter_map(supported).collect();
@@ -47,7 +47,6 @@ mod tests {
 
     use log::Level;
     use rand::SeedableRng;
-    use rand::rngs::StdRng;
 
     use super::*;
     use crate::fixtures::Log;
@@ -57,19 +56,19 @@ mod tests {
     }
 
     /// One tracker on each host
-    fn on<const N: usize>(hosts: [&str; N]) -> Vec<Url> {
+    fn on(hosts: &[&str]) -> Vec<Url> {
         let tracker = |host| format!("http://{host}/announce").parse().unwrap();
-        hosts.map(tracker).to_vec()
+        hosts.iter().map(tracker).collect()
     }
 
-    fn http<const N: usize>(hosts: [&str; N]) -> Vec<TrackerUrl> {
+    fn http(hosts: &[&str]) -> Vec<TrackerUrl> {
         on(hosts).into_iter().map(TrackerUrl::Http).collect()
     }
 
     /// The results of many tries with `a` and `b` in the first tier, and `c` in the second
     fn all_groups(visibility: Visibility) -> HashSet<Vec<Vec<TrackerUrl>>> {
         let mut rng = rng();
-        let tiers = vec![on(["a", "b"]), on(["c"])];
+        let tiers = vec![on(&["a", "b"]), on(&["c"])];
         (0..100)
             .map(|_| groups(tiers.clone(), visibility, &mut rng))
             .collect()
@@ -80,8 +79,8 @@ mod tests {
         assert_eq!(
             all_groups(Visibility::Public),
             HashSet::from([
-                vec![http(["a", "b"]), http(["c"])],
-                vec![http(["b", "a"]), http(["c"])],
+                vec![http(&["a", "b"]), http(&["c"])],
+                vec![http(&["b", "a"]), http(&["c"])],
             ])
         );
     }
@@ -90,7 +89,7 @@ mod tests {
     fn a_private_torrent_has_one_group_with_the_tiers_in_order() {
         assert_eq!(
             all_groups(Visibility::Private),
-            HashSet::from([vec![http(["a", "b", "c"])], vec![http(["b", "a", "c"])]])
+            HashSet::from([vec![http(&["a", "b", "c"])], vec![http(&["b", "a", "c"])]])
         );
     }
 

@@ -1,13 +1,13 @@
 use std::{
     collections::BTreeMap,
-    fmt::{Debug, Display, Formatter},
+    fmt::{Debug, Formatter},
     time::Duration,
 };
 
 use anyhow::{Error, Result, anyhow};
 use sha1::Digest;
 
-use crate::core::{Encoder, Md5, Sha1};
+use crate::core::{Md5, Sha1};
 
 #[derive(PartialEq, Clone)]
 pub enum Value {
@@ -30,7 +30,7 @@ impl Value {
         if let Self::List(values) = &mut self {
             values.push(value);
         } else {
-            panic!("unable to add values to {:?}", ValueType::from(&self));
+            panic!("unable to add values to {}", self.type_name());
         }
         self
     }
@@ -43,7 +43,7 @@ impl Value {
         if let Self::Dictionary(entries) = &mut self {
             entries.insert(key.to_string(), value);
         } else {
-            panic!("unable to add entries to {:?}", ValueType::from(&self));
+            panic!("unable to add entries to {}", self.type_name());
         }
         self
     }
@@ -51,7 +51,7 @@ impl Value {
     pub fn try_remove_entry(&mut self, key: &str) -> Result<Option<Value>> {
         match self {
             Value::Dictionary(entries) => Ok(entries.remove(key)),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Dictionary, self))),
+            _ => Err(self.type_mismatch("Dictionary")),
         }
     }
 
@@ -61,6 +61,23 @@ impl Value {
             Ok(None) => Err(anyhow!("key missing: {:?}", key)),
             Err(err) => Err(err),
         }
+    }
+
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::String(_) => "String",
+            Self::Integer(_) => "Integer",
+            Self::List(_) => "List",
+            Self::Dictionary(_) => "Dictionary",
+        }
+    }
+
+    /// Names only the type of `self`: the value may be huge, and errors are logged.
+    fn type_mismatch(&self, expected: &str) -> Error {
+        anyhow!(
+            "type mismatch. expected {expected}, got {}",
+            self.type_name()
+        )
     }
 }
 
@@ -84,7 +101,7 @@ impl TryFrom<Value> for Vec<u8> {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::String(bytes) => Ok(bytes),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
+            _ => Err(value.type_mismatch("String")),
         }
     }
 }
@@ -93,9 +110,17 @@ impl TryFrom<Value> for String {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self> {
+        Ok(String::from_utf8(value.try_into()?)?)
+    }
+}
+
+impl TryFrom<Value> for i64 {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self> {
         match value {
-            Value::String(bytes) => String::from_utf8(bytes).map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
+            Value::Integer(integer) => Ok(integer),
+            _ => Err(value.type_mismatch("Integer")),
         }
     }
 }
@@ -104,10 +129,7 @@ impl TryFrom<Value> for u16 {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self> {
-        match value {
-            Value::Integer(integer) => Self::try_from(integer).map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, &value))),
-        }
+        Ok(i64::try_from(value)?.try_into()?)
     }
 }
 
@@ -115,10 +137,7 @@ impl TryFrom<Value> for usize {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self> {
-        match value {
-            Value::Integer(integer) => Self::try_from(integer).map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, &value))),
-        }
+        Ok(i64::try_from(value)?.try_into()?)
     }
 }
 
@@ -126,12 +145,8 @@ impl TryFrom<Value> for Duration {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self> {
-        match value {
-            Value::Integer(seconds) => u64::try_from(seconds)
-                .map(Duration::from_secs)
-                .map_err(Error::new),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::Integer, &value))),
-        }
+        let seconds = i64::try_from(value)?.try_into()?;
+        Ok(Duration::from_secs(seconds))
     }
 }
 
@@ -141,7 +156,7 @@ impl TryFrom<Value> for Vec<Value> {
     fn try_from(value: Value) -> Result<Self> {
         match value {
             Value::List(list) => Ok(list),
-            _ => Err(Error::new(TypeMismatch::new(ValueType::List, &value))),
+            _ => Err(value.type_mismatch("List")),
         }
     }
 }
@@ -150,76 +165,19 @@ impl TryFrom<Value> for Md5 {
     type Error = Error;
 
     fn try_from(value: Value) -> Result<Self> {
-        match value {
-            Value::String(string) => {
-                let bytes = hex::decode(&string)?;
-                match bytes.try_into() {
-                    Ok(md5) => Ok(Md5(md5)),
-                    Err(_) => Err(anyhow!("invalid md5")),
-                }
-            }
-            _ => Err(Error::new(TypeMismatch::new(ValueType::String, &value))),
+        let text: Vec<u8> = value.try_into()?;
+        match hex::decode(text)?.try_into() {
+            Ok(md5) => Ok(Md5(md5)),
+            Err(_) => Err(anyhow!("invalid md5")),
         }
     }
 }
 
 impl From<&Value> for Sha1 {
     fn from(value: &Value) -> Self {
-        let mut encoded = Vec::new();
-        value
-            .encode(&mut encoded)
-            .expect("encoding to memory can't fail");
-        Sha1(sha1::Sha1::digest(&encoded).into())
+        Sha1(sha1::Sha1::digest(value.encode()).into())
     }
 }
-
-#[derive(Debug)]
-pub enum ValueType {
-    String,
-    Integer,
-    List,
-    Dictionary,
-}
-
-impl From<&Value> for ValueType {
-    fn from(value: &Value) -> Self {
-        match value {
-            Value::String(_) => Self::String,
-            Value::Integer(_) => Self::Integer,
-            Value::List(_) => Self::List,
-            Value::Dictionary(_) => Self::Dictionary,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct TypeMismatch {
-    pub expected: ValueType,
-    pub got: ValueType,
-}
-
-impl TypeMismatch {
-    /// Keeps only the type of `got`: the value may be huge, and errors are
-    /// logged.
-    pub fn new(expected: ValueType, got: &Value) -> Self {
-        Self {
-            expected,
-            got: ValueType::from(got),
-        }
-    }
-}
-
-impl Display for TypeMismatch {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "type mismatch. expected {:?}, got {:?}",
-            self.expected, self.got
-        )
-    }
-}
-
-impl std::error::Error for TypeMismatch {}
 
 #[cfg(test)]
 mod tests {
@@ -241,5 +199,13 @@ mod tests {
             "type mismatch. expected Dictionary, got List"
         );
         assert!(format!("{as_text:?}").len() < 1000);
+    }
+
+    #[test]
+    fn numbers_that_do_not_fit_are_refused() {
+        u16::try_from(Value::Integer(-1)).unwrap_err();
+        u16::try_from(Value::Integer(1 << 16)).unwrap_err();
+        usize::try_from(Value::Integer(-1)).unwrap_err();
+        Duration::try_from(Value::Integer(-1)).unwrap_err();
     }
 }

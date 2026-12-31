@@ -1,78 +1,74 @@
-use std::io::{Result, Write};
+use crate::bencoding::Value;
 
-use crate::{bencoding::Value, core::Encoder};
+impl Value {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.append_to(&mut bytes);
+        bytes
+    }
 
-impl Encoder for Value {
-    fn encode(&self, dest: &mut impl Write) -> Result<()> {
+    fn append_to(&self, dest: &mut Vec<u8>) {
         match self {
-            Self::String(string) => encode_string(string, dest),
-            Self::Integer(integer) => write!(dest, "i{}e", integer),
+            Self::String(string) => append_string(string, dest),
+            Self::Integer(integer) => dest.extend_from_slice(format!("i{}e", integer).as_bytes()),
             Self::List(values) => {
-                write!(dest, "l")?;
+                dest.push(b'l');
                 for value in values {
-                    value.encode(dest)?;
+                    value.append_to(dest);
                 }
-                write!(dest, "e")
+                dest.push(b'e');
             }
             Self::Dictionary(entries) => {
-                write!(dest, "d")?;
+                dest.push(b'd');
                 for (key, value) in entries {
-                    encode_string(key.as_bytes(), dest)?;
-                    value.encode(dest)?;
+                    append_string(key.as_bytes(), dest);
+                    value.append_to(dest);
                 }
-                write!(dest, "e")
+                dest.push(b'e');
             }
         }
     }
 }
 
-fn encode_string(string: &[u8], dest: &mut impl Write) -> Result<()> {
-    write!(dest, "{}:", string.len())?;
-    dest.write_all(string)
+fn append_string(string: &[u8], dest: &mut Vec<u8>) {
+    dest.extend_from_slice(format!("{}:", string.len()).as_bytes());
+    dest.extend_from_slice(string);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn encode(value: Value) -> Vec<u8> {
-        let mut buffer = Vec::new();
-        value.encode(&mut buffer).expect("unable to encode");
-        buffer
-    }
-
     #[test]
     fn integer() {
-        let buffer = encode(Value::Integer(42));
+        let buffer = Value::Integer(42).encode();
 
         assert_eq!(buffer, "i42e".as_bytes());
     }
 
     #[test]
     fn string() {
-        let buffer = encode(Value::string("foo"));
+        let buffer = Value::string("foo").encode();
 
         assert_eq!(buffer, "3:foo".as_bytes());
     }
 
     #[test]
     fn list() {
-        let buffer = encode(
-            Value::list()
-                .with_value(Value::string("foo"))
-                .with_value(Value::string("bar")),
-        );
+        let buffer = Value::list()
+            .with_value(Value::string("foo"))
+            .with_value(Value::string("bar"))
+            .encode();
 
         assert_eq!(buffer, "l3:foo3:bare".as_bytes());
     }
 
     #[test]
     fn dictionary() {
-        let buffer = encode(
-            Value::dictionary()
-                .with_entry("foo", Value::Integer(1))
-                .with_entry("bar", Value::Integer(2)),
-        );
+        let buffer = Value::dictionary()
+            .with_entry("foo", Value::Integer(1))
+            .with_entry("bar", Value::Integer(2))
+            .encode();
 
         // Dictionary keys are sorted
         assert_eq!(buffer, "d3:bari2e3:fooi1ee".as_bytes());

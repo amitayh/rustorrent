@@ -11,11 +11,10 @@ mod writer;
 use std::sync::Arc;
 use std::{fmt, io};
 
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::{Semaphore, watch};
 
-use crate::core::{MaxRate, RateLimit};
+use crate::core::{MaxRate, RateLimit, Stream};
 use crate::geometry::Geometry;
 use crate::message::Message;
 use crate::storage::PieceStore;
@@ -81,16 +80,13 @@ impl fmt::Display for SessionEnd {
 ///
 /// If the swarm has not heard of all that was sent, this returns only when there is room
 /// for that in `events`, or when nobody listens to them any more.
-pub async fn run<S>(
+pub async fn run<S: Stream>(
     id: SessionId,
     peer: Handshaken<S>,
     to_peer: UnboundedReceiver<ToPeer>,
     events: mpsc::Sender<Event>,
     context: SessionContext,
-) -> SessionEnd
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) -> SessionEnd {
     let (reading, writing) = tokio::io::split(peer.into_stream());
     // A channel can't have more room than this
     let max_requests = context.config.max_upload_requests.get();

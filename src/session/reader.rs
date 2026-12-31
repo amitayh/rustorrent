@@ -16,16 +16,13 @@ use crate::swarm::event::{Event, FromPeer, SessionId};
 ///
 /// Waits while `events` is full, and then the peer has to wait too. Never waits for
 /// the writer, which may itself be waiting for the peer to read.
-pub async fn run<R>(
+pub async fn run(
     id: SessionId,
-    stream: R,
+    stream: impl AsyncRead + Unpin,
     upload_requests: &mpsc::Sender<UploadRequest>,
     events: &mpsc::Sender<Event>,
     context: &SessionContext,
-) -> SessionEnd
-where
-    R: AsyncRead + Unpin,
-{
+) -> SessionEnd {
     let geometry = &context.geometry;
     let codec = MessageCodec::new(geometry.max_message_size());
     let buffer_size = context.config.read_buffer_size;

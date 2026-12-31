@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use anyhow::{Error, Result, anyhow};
+use anyhow::{Error, Result, anyhow, ensure};
 
 use crate::metainfo::{FileEntry, parse_files};
 use crate::{bencoding::Value, core::Sha1};
@@ -76,19 +76,13 @@ impl TryFrom<Value> for Info {
 }
 
 fn build_piece_hashes(pieces: &[u8]) -> Result<Vec<Sha1>> {
-    if !pieces.len().is_multiple_of(SHA1_LEN) {
-        return Err(anyhow!(
-            "invalid length {}. must be a multiple of SHA1_LEN",
-            pieces.len()
-        ));
-    }
-    let mut all = Vec::with_capacity(pieces.len() / SHA1_LEN);
-    for i in (0..pieces.len()).step_by(SHA1_LEN) {
-        let mut bytes = [0; SHA1_LEN];
-        bytes.copy_from_slice(&pieces[i..(i + SHA1_LEN)]);
-        all.push(Sha1(bytes));
-    }
-    Ok(all)
+    let (hashes, rest) = pieces.as_chunks::<SHA1_LEN>();
+    ensure!(
+        rest.is_empty(),
+        "invalid length {}. must be a multiple of SHA1_LEN",
+        pieces.len()
+    );
+    Ok(hashes.iter().copied().map(Sha1).collect())
 }
 
 #[cfg(test)]
@@ -133,6 +127,30 @@ mod tests {
 
         let encoded = b"d6:lengthi1e4:name1:a12:piece lengthi1e6:pieces0:7:privatei1ee";
         assert_eq!(info.info_hash, Sha1(sha1::Sha1::digest(encoded).into()));
+    }
+
+    #[test]
+    fn a_list_of_piece_hashes_with_a_part_of_one_is_refused() {
+        let bytes: Vec<u8> = (0..40).collect();
+        let parse = |length| {
+            let pieces = Value::String(bytes[..length].to_vec());
+            Info::try_from(dictionary().with_entry("pieces", pieces))
+        };
+        let hashes = |length| parse(length).unwrap().piece_hashes;
+
+        assert_eq!(hashes(0), []);
+        assert_eq!(hashes(20).len(), 1);
+        let first = Sha1(std::array::from_fn(|i| bytes[i]));
+        let second = Sha1(std::array::from_fn(|i| bytes[20 + i]));
+        assert_eq!(hashes(40), [first, second]);
+        for length in [19, 21, 39] {
+            let error = parse(length).expect_err("accepted a part of a hash");
+            let error = format!("{error:#}");
+            assert!(
+                error.contains(&format!("invalid length {length}")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -16,7 +16,6 @@ use futures::FutureExt;
 use log::{debug, error, info, warn};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::{JoinError, JoinSet, spawn_blocking};
@@ -25,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::config::Config;
-use crate::core::RateLimit;
+use crate::core::{RateLimit, Stream};
+use crate::discovery::Discovery;
 use crate::geometry::{Geometry, PieceIndex, PieceSet};
 use crate::message::Handshake;
 use crate::metainfo::Metainfo;
@@ -33,9 +33,11 @@ use crate::piece_data::PieceData;
 use crate::session::handshake::{Handshaken, initiate, respond};
 use crate::session::{self, SessionContext};
 use crate::storage::{PieceStore, Verdict};
-use crate::swarm::Swarm;
-use crate::swarm::event::{Command, Event, SessionId, SessionIds, ToPeer};
+use crate::swarm::event::{
+    AnnounceEvent, Command, Event, Progress, SessionId, SessionIds, ToPeer, TrackerId,
+};
 use crate::swarm::stats::{Phase, Stats};
+use crate::swarm::{PeerSources, Swarm};
 use crate::transport::Transport;
 
 /// How many events of the sessions can wait for the loop. When there are more, the
@@ -85,7 +87,8 @@ impl OpenTorrent {
 }
 
 /// Downloads and uploads `torrent` until `stop`, or until a piece can't be written
-/// to disk, which is an error. `found` are addresses where a peer may be.
+/// to disk, which is an error. `found` are addresses where a peer may be. Those that
+/// `discovery` finds come through there too, when it asks the `sources`.
 ///
 /// Publishes the stats on every tick and when the phase changes. When this returns,
 /// the last stats are published, and all the tasks it started have ended. Dropping it
@@ -100,14 +103,16 @@ impl OpenTorrent {
 /// Reading and writing files can't be stopped halfway. So after this has returned,
 /// a block for a peer may still be read. After an error or a drop, pieces may still be
 /// written too, if that had started.
-pub async fn run<T: Transport>(
+pub async fn run<T: Transport, D: Discovery>(
     torrent: OpenTorrent,
     transport: Arc<T>,
+    discovery: Arc<D>,
+    sources: PeerSources,
     found: mpsc::Receiver<SocketAddr>,
     stats: watch::Sender<Stats>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let mut event_loop = EventLoop::start(torrent, transport, stats);
+    let mut event_loop = EventLoop::start(torrent, transport, discovery, sources, stats);
     let result = match event_loop.serve(found, stop).await {
         Ok(()) => event_loop.finish().await,
         Err(err) => {
@@ -120,9 +125,14 @@ pub async fn run<T: Transport>(
 }
 
 /// Dropping this aborts all the tasks in it.
-struct EventLoop<T: Transport> {
+struct EventLoop<T: Transport, D> {
     swarm: Swarm,
     stats: watch::Sender<Stats>,
+
+    discovery: Arc<D>,
+    /// The announces and the search in progress. They may wait for room in `found`, which
+    /// only the loop makes, so it never waits for them except after aborting them.
+    discovering: JoinSet<Event>,
 
     transport: Arc<T>,
     handshake: Handshake,
@@ -161,8 +171,14 @@ enum Attempt<S> {
     AcceptFailed,
 }
 
-impl<T: Transport> EventLoop<T> {
-    fn start(torrent: OpenTorrent, transport: Arc<T>, stats: watch::Sender<Stats>) -> Self {
+impl<T: Transport, D: Discovery> EventLoop<T, D> {
+    fn start(
+        torrent: OpenTorrent,
+        transport: Arc<T>,
+        discovery: Arc<D>,
+        sources: PeerSources,
+        stats: watch::Sender<Stats>,
+    ) -> Self {
         let OpenTorrent {
             geometry,
             store,
@@ -186,10 +202,13 @@ impl<T: Transport> EventLoop<T> {
                 config.swarm,
                 have,
                 config.rates.download,
+                sources,
                 StdRng::from_os_rng(),
                 Instant::now(),
             ),
             stats,
+            discovery,
+            discovering: JoinSet::new(),
             transport,
             handshake,
             connect_timeout: config.connections.connect_timeout,
@@ -223,6 +242,7 @@ impl<T: Transport> EventLoop<T> {
         mut found: mpsc::Receiver<SocketAddr>,
         stop: CancellationToken,
     ) -> Result<()> {
+        self.handle(Event::Started);
         let tick_interval = self.tick_interval.min(MAX_TICK_INTERVAL);
         let mut ticks = interval_at(Instant::now() + tick_interval, tick_interval);
         // Without this, all the ticks that we missed come at once
@@ -234,6 +254,7 @@ impl<T: Transport> EventLoop<T> {
                 () = &mut stopped => return Ok(()),
                 _ = ticks.tick() => self.tick(),
                 Some(addr) = found.recv() => self.handle(Event::PeerFound(addr)),
+                Some(event) = self.discovering.join_next() => self.discovered(event),
                 Some((incoming, addr)) = self.accepted.recv() => self.respond(incoming, addr),
                 Some(attempt) = self.handshakes.join_next() => self.attempted(attempt),
                 Some(event) = self.events.recv() => self.handle(event),
@@ -262,9 +283,11 @@ impl<T: Transport> EventLoop<T> {
         self.stores.shutdown().await;
     }
 
-    /// Ends all connections, and handles the last events of the sessions.
+    /// Ends all announces, searches and connections, and handles the last events of the
+    /// sessions.
     async fn hang_up(&mut self) {
         self.handle(Event::Stopping);
+        self.discovering.shutdown().await;
         self.accepting.shutdown().await;
         self.handshakes.shutdown().await;
         // The sessions end now, but may first need room in `events`
@@ -306,6 +329,12 @@ impl<T: Transport> EventLoop<T> {
         }
         for command in self.swarm.handle(Instant::now(), event) {
             match command {
+                Command::Announce {
+                    tracker,
+                    event,
+                    progress,
+                } => self.announce(tracker, event, progress),
+                Command::SearchDht => self.search_dht(),
                 Command::Dial(addr) => self.dial(addr),
                 Command::Send(id, message) => {
                     // The session may have ended without the swarm knowing it yet
@@ -319,6 +348,43 @@ impl<T: Transport> EventLoop<T> {
                 }
             }
         }
+    }
+
+    /// Announces us to `tracker`. An error is in the log at once.
+    fn announce(&mut self, tracker: TrackerId, event: Option<AnnounceEvent>, progress: Progress) {
+        let discovery = Arc::clone(&self.discovery);
+        self.discovering.spawn(async move {
+            let announcing = async { discovery.announce(tracker, event, progress).await };
+            match catch_panic(announcing).await {
+                Ok(Ok(interval)) => Event::Announced { tracker, interval },
+                Ok(Err(err)) => {
+                    warn!("{err:#}");
+                    Event::AnnounceFailed(tracker)
+                }
+                // A bug of our own, unlike a tracker that fails
+                Err(panic) => {
+                    error!("an announce to {tracker:?} failed: {panic:#}");
+                    Event::AnnounceFailed(tracker)
+                }
+            }
+        });
+    }
+
+    /// Searches the DHT. An error is in the log at once.
+    fn search_dht(&mut self) {
+        let discovery = Arc::clone(&self.discovery);
+        self.discovering.spawn(async move {
+            let searching = async { discovery.search_dht().await };
+            if let Err(err) = catch_panic(searching).await.unwrap_or_else(Err) {
+                error!("DHT search failed: {err:#}");
+            }
+            Event::SearchEnded
+        });
+    }
+
+    /// A task in `discovering` is done.
+    fn discovered(&mut self, event: Result<Event, JoinError>) {
+        self.handle(event.expect("panics are caught, and nothing aborts it before the end"));
     }
 
     /// Connects to `addr`, once there is room for one more. Waits for that rather than
@@ -482,16 +548,14 @@ pub async fn catch_panic<R>(task: impl Future<Output = R>) -> Result<R> {
 }
 
 /// Runs a session, and always reports its end. By then, `permit` is free again.
-async fn run_session<S>(
+async fn run_session<S: Stream>(
     id: SessionId,
     peer: Handshaken<S>,
     permit: OwnedSemaphorePermit,
     to_peer: UnboundedReceiver<ToPeer>,
     events: mpsc::Sender<Event>,
     context: SessionContext,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
+) {
     let session = session::run(id, peer, to_peer, events.clone(), context);
     match catch_panic(session).await {
         Ok(end) => info!("{id:?} ended: {end}"),

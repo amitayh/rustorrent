@@ -181,11 +181,13 @@ mod tests {
     }
 
     /// Blocks of so many `bytes` go at the `expected` times, in seconds from now, both if
-    /// we ask and if we wait. `limit` makes a new limit for each.
-    async fn assert_times(limit: impl Fn() -> RateLimit, bytes: usize, expected: &[f64]) {
-        let asked = ask(&limit(), bytes, expected.len());
+    /// we ask and if we wait. `limits` are two that are alike and new, one to ask and one
+    /// to wait for. A clone won't do, because it shares its levels.
+    async fn assert_times(limits: [RateLimit; 2], bytes: usize, expected: &[f64]) {
+        let [to_ask, to_wait_for] = limits;
+        let asked = ask(&to_ask, bytes, expected.len());
         assert_on_time(&asked, expected);
-        let waited = wait(&limit(), bytes, expected.len()).await;
+        let waited = wait(&to_wait_for, bytes, expected.len()).await;
         assert_eq!(waited, asked);
     }
 
@@ -222,7 +224,8 @@ mod tests {
             // Far off if the rate is rounded to tens
             (rate(19), 190, &[0.0, 9.0, 19.0, 29.0]),
         ] {
-            assert_times(|| RateLimit::new(rate), bytes, expected).await;
+            let limits = [RateLimit::new(rate), RateLimit::new(rate)];
+            assert_times(limits, bytes, expected).await;
         }
     }
 
@@ -235,7 +238,7 @@ mod tests {
             limit.take(before, 5000);
             limit
         };
-        assert_times(limit, 500, &[0.0, 0.0, 0.0, 0.5, 1.0]).await;
+        assert_times([limit(), limit()], 500, &[0.0, 0.0, 0.0, 0.5, 1.0]).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -246,7 +249,7 @@ mod tests {
             limit.give_back(950);
             limit
         };
-        assert_times(limit, 100, &[0.0, 0.5, 1.5, 2.5]).await;
+        assert_times([limit(), limit()], 100, &[0.0, 0.5, 1.5, 2.5]).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -259,7 +262,7 @@ mod tests {
             limit.give_back(5000);
             limit
         };
-        assert_times(limit, 500, &[0.0, 0.0, 0.0, 0.5, 1.0]).await;
+        assert_times([limit(), limit()], 500, &[0.0, 0.0, 0.0, 0.5, 1.0]).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -274,7 +277,7 @@ mod tests {
             [MaxRate::Unlimited, MaxRate::Unlimited, slow],
         ] {
             let limit = || RateLimit::new(widest).sublimit(middle).sublimit(narrowest);
-            assert_times(limit, 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
+            assert_times([limit(), limit()], 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
         }
     }
 
@@ -310,7 +313,7 @@ mod tests {
                 .sublimit(MaxRate::Unlimited)
                 .sublimit(MaxRate::Unlimited)
         };
-        assert_times(limit, 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
+        assert_times([limit(), limit()], 100, &[0.0, 0.0, 1.0, 2.0, 3.0]).await;
 
         let now = Instant::now();
         let total = RateLimit::new(rate(100));
@@ -375,7 +378,7 @@ mod tests {
             MaxRate::Unlimited,
         ] {
             let limit = || RateLimit::new(rate).sublimit(rate);
-            assert_times(limit, 1 << 40, &[0.0; 5]).await;
+            assert_times([limit(), limit()], 1 << 40, &[0.0; 5]).await;
         }
     }
 }

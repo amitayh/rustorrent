@@ -1,7 +1,6 @@
 use anyhow::{Result, anyhow};
-use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::core::{AsyncDecoder, AsyncEncoder};
+use crate::core::Stream;
 use crate::message::Handshake;
 
 /// A connection on which both sides sent their handshake, for the same torrent. The
@@ -19,10 +18,7 @@ impl<S> Handshaken<S> {
 }
 
 /// Shakes hands with a peer that we connected to: we go first.
-pub async fn initiate<S>(mut stream: S, ours: &Handshake) -> Result<Handshaken<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+pub async fn initiate<S: Stream>(mut stream: S, ours: &Handshake) -> Result<Handshaken<S>> {
     ours.encode(&mut stream).await?;
     let theirs = Handshake::decode(&mut stream).await?;
     check(ours, &theirs)?;
@@ -31,10 +27,7 @@ where
 
 /// Shakes hands with a peer that connected to us: it goes first, and gets no
 /// answer if we refuse it.
-pub async fn respond<S>(mut stream: S, ours: &Handshake) -> Result<Handshaken<S>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+pub async fn respond<S: Stream>(mut stream: S, ours: &Handshake) -> Result<Handshaken<S>> {
     let theirs = Handshake::decode(&mut stream).await?;
     check(ours, &theirs)?;
     ours.encode(&mut stream).await?;
