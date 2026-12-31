@@ -408,18 +408,19 @@ impl Swarm {
     /// One choking round: chooses anew whom to serve.
     fn rechoke(&mut self, commands: &mut Vec<Command>) {
         let phase = self.phase();
-        let mut interested = Vec::with_capacity(self.peers.len());
-        for (id, peer) in &self.peers {
-            let meter = match phase {
-                Phase::Leeching => &peer.download,
-                // Nobody gives us anything now, so serve those that take the most
-                Phase::Seeding => &peer.upload,
-            };
-            match peer.their_interest {
-                Interest::NotInterested => {}
-                Interest::Interested => interested.push((*id, meter.rate())),
-            }
-        }
+        let interested = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.their_interest == Interest::Interested)
+            .map(|(id, peer)| {
+                let meter = match phase {
+                    Phase::Leeching => &peer.download,
+                    // Nobody gives us anything now, so serve those that take the most
+                    Phase::Seeding => &peer.upload,
+                };
+                (*id, meter.rate())
+            })
+            .collect();
         let served = self.choker.rechoke(interested, &mut self.rng);
         for (id, peer) in &mut self.peers {
             let service = if served.contains(id) {
