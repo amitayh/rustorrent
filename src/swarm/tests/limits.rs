@@ -155,6 +155,18 @@ fn block_that_we_do_not_wait_for_uses_up_the_limits() {
     }
 }
 
+#[test]
+fn a_choke_does_not_make_room_in_the_limit_of_the_peer() {
+    let mut client = Client::with_rates(per_peer(blocks_per_second(2)), (1, 20));
+    let a = client.connect(&[0]);
+    assert_eq!(client.unchoke(a), client.requests(a, 0..2));
+    assert_eq!(client.deliver(a, (0, 0)), []);
+    assert_eq!(client.deliver(a, (0, 1)), []);
+    client.choke(a);
+    assert_eq!(client.unchoke(a), []);
+    assert_eq!(client.wait(1), client.requests(a, 2..4));
+}
+
 // Waking up
 
 /// A peer that serves us, with a limit of one block per second that the first two requests

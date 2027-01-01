@@ -16,7 +16,7 @@
 - **TrackerGroup** (`swarm/tracker_group.rs`): The trackers of one group. Announces to one of them at a time, on the interval that the tracker asks for. When it fails, the next one is tried at once, and the one that answers goes to the front. The growing delays come only when all of them have failed
 - **SearchWaits** (`swarm/search_waits.rs`): When the next DHT search is due: on an interval, and sooner while no peer is connected. While we seed, a peer that connects doesn't make it hurry again: it may be a seeder, which we hang up on. A private torrent stays off the DHT, because the swarm never asks for a search then
 - **Backoff** (`swarm/backoff.rs`): A wait that doubles each time, up to a maximum. `TrackerGroup` and `SearchWaits` use it
-- **PieceStates** (`swarm/piece_states.rs`): Which pieces we have, which are active, and who was asked for each block
+- **PieceStates** (`swarm/piece_states.rs`): Which pieces we have, which are active, who was asked for each block, and how many blocks each peer still owes us and since when
 - **PieceOrder** (`swarm/order.rs`): Ranks the pieces: `RarestFirst` or `InOrder`. Active pieces always go before new ones
 - **Stores** (`swarm/stores.rs`): Complete pieces on their way to the disk. At most `max_concurrent_stores` are there at once, and the others wait here
 - **Addresses** (`swarm/addresses.rs`): Where peers were found, and when to dial each one. An address that is due stays due while there is no room. One that fails is dialed again later and later, and then forgotten. Peers that dial us are not in there, unless their address was found too

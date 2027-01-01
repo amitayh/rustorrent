@@ -46,7 +46,7 @@ use choker::Choker;
 use config::SwarmConfig;
 use connections::Connections;
 use event::{Command, Event, FromPeer, SessionId, ToPeer, TrackerId};
-use peer::{InFlight, Interest, Link, Pace, Peer, Service, Supply};
+use peer::{Interest, Link, Pace, Peer, Service, Supply};
 use piece_states::{Delivery, PieceStates};
 use rate_limit::RateLimit;
 use search_waits::SearchWaits;
@@ -338,10 +338,7 @@ impl Swarm {
             },
             FromPeer::Unchoke => match peer.supply {
                 Supply::ChokesUs => {
-                    peer.supply = Supply::Serves {
-                        pace: Pace::Full,
-                        in_flight: InFlight::Nothing,
-                    };
+                    peer.supply = Supply::Serves { pace: Pace::Full };
                     Refill::Requests(vec![id])
                 }
                 Supply::Serves { .. } => Refill::Nobody,
@@ -405,7 +402,7 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> Refill {
         let bytes = data.len();
-        let others = match self.states.deliver(from, block, data) {
+        let others = match self.states.deliver(now, from, block, data) {
             // Such as a copy that crossed our cancel. The peer did deliver, but its
             // clock and pace stay as they are: we can't tell this from data that
             // we never asked for.
@@ -428,15 +425,13 @@ impl Swarm {
             }
         };
         self.downloaded += bytes as u64;
-        connected_peer(&mut self.peers, from)
-            .download
-            .transferred(bytes);
-        let (pace, in_flight) = self.serving(from);
-        *pace = Pace::Full;
-        in_flight.delivered(now);
+        let peer = connected_peer(&mut self.peers, from);
+        peer.download.transferred(bytes);
+        match &mut peer.supply {
+            Supply::ChokesUs => panic!("a peer that chokes us was asked for a block"),
+            Supply::Serves { pace } => *pace = Pace::Full,
+        }
         for other in &others {
-            let (_, in_flight) = self.serving(*other);
-            in_flight.cancelled();
             self.give_back(now, *other, block);
             let peer = connected_peer(&mut self.peers, *other);
             peer.send(*other, ToPeer::Cancel(block), commands);
@@ -553,17 +548,16 @@ impl Swarm {
         let mut stalled = Vec::new();
         let open = self.peers.iter_mut();
         for (id, peer) in open.filter(|(_, peer)| peer.link == Link::Open) {
-            let (pace, in_flight) = match &mut peer.supply {
+            let pace = match &mut peer.supply {
                 Supply::ChokesUs => continue,
-                Supply::Serves { pace, in_flight } => (pace, in_flight),
+                Supply::Serves { pace } => pace,
             };
-            let waiting = in_flight.waiting(now);
+            let waiting = self.states.waiting(now, *id);
             if waiting.is_none_or(|time| time < self.config.downloading.stall_timeout) {
                 continue;
             }
             warn!("{id:?} has stalled, taking back its requests");
             *pace = Pace::Probe { stalled: now };
-            *in_flight = InFlight::Nothing;
             stalled.push(*id);
         }
         for id in stalled {
@@ -619,15 +613,15 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> usize {
         let peer = connected_peer(&mut self.peers, id);
-        let (pace, in_flight) = match (peer.link, &mut peer.supply) {
+        let pace = match (peer.link, &peer.supply) {
             (Link::HungUp, _) | (Link::Open, Supply::ChokesUs) => return 0,
-            (Link::Open, Supply::Serves { pace, in_flight }) => (pace, in_flight),
+            (Link::Open, Supply::Serves { pace }) => *pace,
         };
         let max_requests = match pace {
             Pace::Full => self.config.downloading.requests_per_peer.get(),
             Pace::Probe { stalled: _ } => 1,
         };
-        let free_slots = max_requests.saturating_sub(in_flight.count());
+        let free_slots = max_requests.saturating_sub(self.states.in_flight(id));
         if free_slots == 0 {
             return 0;
         }
@@ -638,12 +632,15 @@ impl Swarm {
             return 0;
         }
         let blocks: &mut dyn Iterator<Item = BlockId> = match wanted {
-            Wanted::Unrequested => {
-                &mut iter::from_fn(|| self.states.request_new(id, &peer.has, &self.availability))
-            }
+            Wanted::Unrequested => &mut iter::from_fn(|| {
+                self.states
+                    .request_new(now, id, &peer.has, &self.availability)
+            }),
             Wanted::Copies => {
                 let max_requesters = self.config.downloading.end_game_requesters;
-                &mut self.states.request_copies(id, &peer.has, max_requesters)
+                &mut self
+                    .states
+                    .request_copies(now, id, &peer.has, max_requesters)
             }
         };
         let mut requested = 0;
@@ -666,7 +663,6 @@ impl Swarm {
             commands.push(Command::Send(id, ToPeer::Request(block)));
             requested += 1;
         }
-        in_flight.requested(requested, now);
         requested
     }
 
@@ -678,22 +674,14 @@ impl Swarm {
         for (id, peer) in &self.peers {
             match peer.supply {
                 Supply::ChokesUs => {}
-                Supply::Serves { pace, in_flight } => {
+                Supply::Serves { pace } => {
                     let speed = peer.download.rate();
-                    ranked.push((pace, in_flight.count(), Reverse(speed), *id));
+                    ranked.push((pace, self.states.in_flight(*id), Reverse(speed), *id));
                 }
             }
         }
         ranked.sort_unstable();
         ranked.into_iter().map(|(_, _, _, id)| id).collect()
-    }
-
-    /// The pace of a peer that `PieceStates` has a request for, and its requests.
-    fn serving(&mut self, id: SessionId) -> (&mut Pace, &mut InFlight) {
-        match &mut connected_peer(&mut self.peers, id).supply {
-            Supply::ChokesUs => panic!("a peer that chokes us was asked for a block"),
-            Supply::Serves { pace, in_flight } => (pace, in_flight),
-        }
     }
 }
 

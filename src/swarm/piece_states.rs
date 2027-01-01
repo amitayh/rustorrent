@@ -1,11 +1,14 @@
-//! Which pieces we have, which are in progress, and who was asked for each block.
+//! Which pieces we have, which are active, who was asked for each block, and how many
+//! blocks each peer still owes us and since when.
 
 use std::collections::BTreeMap;
 use std::iter;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
@@ -14,7 +17,7 @@ use crate::swarm::availability::Availability;
 use crate::swarm::event::SessionId;
 use crate::swarm::order::{PieceOrder, Rank};
 
-/// How far along every piece of the torrent is.
+/// How far along every piece of the torrent is, and what each peer still owes us.
 ///
 /// A piece we need and have not started is in neither `have` nor `active`.
 pub struct PieceStates {
@@ -27,6 +30,15 @@ pub struct PieceStates {
     /// No piece is started while this many are being stored, so a slow disk
     /// can't fill the memory
     max_storing: NonZeroUsize,
+    /// A peer with nothing in flight is not in here
+    in_flight: BTreeMap<SessionId, InFlight>,
+}
+
+/// The requests a peer has not answered yet.
+struct InFlight {
+    count: NonZeroUsize,
+    /// Its last delivery, or our first request if that was later
+    since: Instant,
 }
 
 enum ActivePiece {
@@ -81,6 +93,7 @@ impl PieceStates {
             active: BTreeMap::new(),
             order,
             max_storing,
+            in_flight: BTreeMap::new(),
         }
     }
 
@@ -94,6 +107,7 @@ impl PieceStates {
     /// Of either kind, the piece with the lowest [`Rank`] is chosen.
     pub fn request_new(
         &mut self,
+        now: Instant,
         from: SessionId,
         offered: &PieceSet,
         rarity: &Availability,
@@ -118,6 +132,7 @@ impl PieceStates {
             others: Vec::new(),
         };
         partial.set(block, BlockState::Requested(requesters));
+        count_request(&mut self.in_flight, now, from);
         Some(block)
     }
 
@@ -128,6 +143,7 @@ impl PieceStates {
     /// A block is only requested once the iterator returns it.
     pub fn request_copies(
         &mut self,
+        now: Instant,
         from: SessionId,
         offered: &PieceSet,
         max_requesters: NonZeroUsize,
@@ -153,15 +169,23 @@ impl PieceStates {
             }
         }
         candidates.sort_unstable_by_key(|(total, block, _)| (*total, *block));
+        let in_flight = &mut self.in_flight;
         candidates.into_iter().map(move |(_, block, requesters)| {
             requesters.others.push(from);
+            count_request(in_flight, now, from);
             block
         })
     }
 
     /// `data` arrived from `from`, and has the size of `block`. After
     /// [`Delivery::Completed`], the piece waits for `stored` or `corrupt`.
-    pub fn deliver(&mut self, from: SessionId, block: BlockId, data: Bytes) -> Delivery {
+    pub fn deliver(
+        &mut self,
+        now: Instant,
+        from: SessionId,
+        block: BlockId,
+        data: Bytes,
+    ) -> Delivery {
         let Some(active) = self.active.get_mut(&block.piece()) else {
             return Delivery::Unexpected;
         };
@@ -172,7 +196,16 @@ impl PieceStates {
             return Delivery::Unexpected;
         };
         partial.set(block, BlockState::Received(data));
-        match active.finish() {
+        let complete = active.finish();
+        self.count_down(from);
+        if let Some(in_flight) = self.in_flight.get_mut(&from) {
+            in_flight.since = now;
+        }
+        // A cancel says nothing about a peer's speed, so `since` stays
+        for other in &others {
+            self.count_down(*other);
+        }
+        match complete {
             None => Delivery::Accepted { others },
             Some(data) => Delivery::Completed { others, data },
         }
@@ -181,6 +214,7 @@ impl PieceStates {
     /// `from` will not deliver what it was asked for. Returns those blocks, in
     /// order. The ones that nobody else was asked for are unrequested again.
     pub fn release(&mut self, from: SessionId) -> Vec<BlockId> {
+        self.in_flight.remove(&from);
         let mut released = Vec::new();
         for (piece, active) in &mut self.active {
             let Some(partial) = active.downloading_mut() else {
@@ -194,6 +228,18 @@ impl PieceStates {
             }
         }
         released
+    }
+
+    /// How many blocks we still wait for from this peer.
+    pub fn in_flight(&self, from: SessionId) -> usize {
+        let in_flight = self.in_flight.get(&from);
+        in_flight.map_or(0, |in_flight| in_flight.count.get())
+    }
+
+    /// How long this peer has kept us waiting for a block. `None` if nothing is in flight.
+    pub fn waiting(&self, now: Instant, from: SessionId) -> Option<Duration> {
+        let in_flight = self.in_flight.get(&from);
+        in_flight.map(|in_flight| now - in_flight.since)
     }
 
     /// `piece` was valid, and is on disk now.
@@ -266,6 +312,23 @@ impl PieceStates {
         self.order.rank(piece, rarity.peers_with(piece))
     }
 
+    /// We no longer wait for one of the blocks that `from` was asked for.
+    ///
+    /// # Panics
+    /// If it has nothing in flight.
+    fn count_down(&mut self, from: SessionId) {
+        let in_flight = self
+            .in_flight
+            .get_mut(&from)
+            .expect("a peer that was asked for a block has one in flight");
+        match NonZeroUsize::new(in_flight.count.get() - 1) {
+            Some(count) => in_flight.count = count,
+            None => {
+                self.in_flight.remove(&from);
+            }
+        }
+    }
+
     fn end_storing(&mut self, piece: PieceIndex) {
         match self.active.remove(&piece) {
             Some(ActivePiece::Storing) => {}
@@ -274,6 +337,17 @@ impl PieceStates {
             }
         }
     }
+}
+
+/// `from` was asked for one more block.
+fn count_request(in_flight: &mut BTreeMap<SessionId, InFlight>, now: Instant, from: SessionId) {
+    in_flight
+        .entry(from)
+        .and_modify(|in_flight| in_flight.count = in_flight.count.saturating_add(1))
+        .or_insert(InFlight {
+            count: NonZeroUsize::MIN,
+            since: now,
+        });
 }
 
 impl ActivePiece {
@@ -386,6 +460,7 @@ pub mod tests {
         geometry: Arc<Geometry>,
         states: PieceStates,
         rarity: Availability,
+        now: Instant,
     }
 
     const LAST_PIECE: At = (3, 0);
@@ -411,6 +486,7 @@ pub mod tests {
                 ),
                 rarity: Availability::new(&geometry),
                 geometry,
+                now: Instant::now(),
             }
         }
 
@@ -426,7 +502,9 @@ pub mod tests {
         /// One new request to a peer that has the `offered` pieces
         fn request_offered(&mut self, from: SessionId, offered: &[usize]) -> Option<At> {
             let offered = pieces_at(&self.geometry, offered);
-            let block = self.states.request_new(from, &offered, &self.rarity)?;
+            let block = self
+                .states
+                .request_new(self.now, from, &offered, &self.rarity)?;
             Some(at(block))
         }
 
@@ -451,13 +529,15 @@ pub mod tests {
         ) -> Vec<At> {
             let offered = pieces_at(&self.geometry, offered);
             let max_requesters = NonZeroUsize::new(max_requesters).unwrap();
-            let copies = self.states.request_copies(from, &offered, max_requesters);
+            let copies = self
+                .states
+                .request_copies(self.now, from, &offered, max_requesters);
             copies.take(slots).map(at).collect()
         }
 
         fn deliver(&mut self, from: SessionId, block: At) -> Delivery {
             let (block, data) = (self.block(block), data(block));
-            self.states.deliver(from, block, data)
+            self.states.deliver(self.now, from, block, data)
         }
 
         /// Requests and delivers all of `piece`, so that it is being stored
@@ -636,6 +716,64 @@ pub mod tests {
             download.deliver(a, (0, 2)),
             completed(&[], &[(0, 0), (0, 1), (0, 2)])
         );
+    }
+
+    #[test]
+    fn counts_the_blocks_that_each_peer_has_not_answered_for() {
+        let mut download = FourPieces::resumed(&[0, 1], PieceOrder::InOrder, 10);
+        let [a, b, c] = sessions();
+        let counts = |download: &FourPieces| [a, b, c].map(|id| download.states.in_flight(id));
+        download.request_all(a);
+        assert_eq!(download.copies(b, &[2], 3, 2), [(2, 0), (2, 1)]);
+        assert_eq!(download.copies(c, &[3], 3, 1), [LAST_PIECE]);
+        assert_eq!(counts(&download), [4, 2, 1]);
+
+        // Whoever else was asked for the block no longer owes it to us
+        download.deliver(b, (2, 0));
+        assert_eq!(counts(&download), [3, 1, 1]);
+        // Too late, and never asked for
+        download.deliver(a, (2, 0));
+        download.deliver(c, (2, 2));
+        assert_eq!(counts(&download), [3, 1, 1]);
+        download.deliver(a, LAST_PIECE);
+        assert_eq!(counts(&download), [2, 1, 0]);
+
+        download.release(a);
+        assert_eq!(counts(&download), [0, 1, 0]);
+    }
+
+    #[test]
+    fn waits_since_the_last_delivery_or_the_first_request_after_it() {
+        let mut download = FourPieces::in_order();
+        let [a, b] = sessions();
+        let waiting = |download: &FourPieces| {
+            let waiting = download.states.waiting(download.now, a);
+            waiting.map(|time| time.as_secs())
+        };
+        assert_eq!(waiting(&download), None);
+        download.request(a);
+        download.now += Duration::from_secs(5);
+        download.request(a);
+        download.request(a);
+        assert_eq!(waiting(&download), Some(5));
+        download.deliver(a, (0, 0));
+        assert_eq!(waiting(&download), Some(0));
+
+        // Neither a copy that is cancelled nor one that comes too late is a delivery
+        download.copies(b, &[0], 2, 1);
+        download.now += Duration::from_secs(3);
+        download.deliver(b, (0, 1));
+        download.deliver(a, (0, 1));
+        assert_eq!(waiting(&download), Some(3));
+
+        // With nothing in flight there is nothing to wait for
+        download.deliver(a, (0, 2));
+        assert_eq!(waiting(&download), None);
+        download.now += Duration::from_secs(7);
+        download.request(a);
+        assert_eq!(waiting(&download), Some(0));
+        download.release(a);
+        assert_eq!(waiting(&download), None);
     }
 
     #[test]
