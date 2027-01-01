@@ -306,10 +306,26 @@ impl Rules {
         );
     }
 
-    /// `published` is the last that the swarm published at this event.
-    pub fn check_published(&self, published: Option<Stats>, stats: &Stats) {
+    /// `published` is the last that the swarm published at this event. Its rates can be
+    /// anything.
+    pub fn check_published(&self, published: Option<Stats>) {
         match self.publishing {
-            Publishing::Due => assert_eq!(published.as_ref(), Some(stats)),
+            Publishing::Due => {
+                let stats = published.expect("no stats were published");
+                let expected = Stats {
+                    connected_peers: self.suppliers.len(),
+                    download: Traffic {
+                        bytes: self.downloaded,
+                        ..stats.download
+                    },
+                    upload: Traffic {
+                        bytes: self.customers.uploaded(),
+                        ..stats.upload
+                    },
+                    ..Stats::new(&self.geometry, &self.have)
+                };
+                assert_eq!(stats, expected);
+            }
             Publishing::NotDue => assert_eq!(published, None),
         }
     }

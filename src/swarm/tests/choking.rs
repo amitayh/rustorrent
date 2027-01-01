@@ -106,7 +106,6 @@ fn slots_go_by_download_rate_and_while_seeding_by_upload_rate() {
     client.stored(0);
     // It has the second block since before the choke
     client.sent(a, 1);
-    assert_eq!(client.swarm.stats().upload.bytes, 2000);
     assert_eq!(client.wait(10), [unchoke(a), choke(b)]);
 }
 

@@ -114,9 +114,11 @@ fn an_upload_goes_from_the_request_to_the_statistics() {
     let range = WireRange::new(1, 5, 1000);
     assert_eq!(client.ask(a, range), [client.read(a, range)]);
     assert_eq!(client.was_read(a, range), [client.block_at(a, range)]);
-    assert_eq!(client.swarm.stats().upload.bytes, 0);
+    assert_eq!(client.wait(10), []);
+    assert_eq!(client.last_stats().upload.bytes, 0);
     assert_eq!(client.sent(a, 1), []);
-    assert_eq!(client.swarm.stats().upload.bytes, 1000);
+    assert_eq!(client.wait(10), []);
+    assert_eq!(client.last_stats().upload.bytes, 1000);
 }
 
 #[test]

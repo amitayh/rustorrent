@@ -295,7 +295,7 @@ impl Swarm {
 
     /// How things are now, with the rates as of the last tick. This goes over every
     /// piece, so it is not for every event.
-    pub fn stats(&self) -> Stats {
+    fn stats(&self) -> Stats {
         Stats {
             connected_peers: self.peers.len(),
             download: Traffic {
@@ -311,7 +311,7 @@ impl Swarm {
     }
 
     /// The same as in [`Self::stats`], but fast enough to ask after every piece.
-    pub fn phase(&self) -> Phase {
+    fn phase(&self) -> Phase {
         Phase::new(self.states.have().len(), self.geometry.total_pieces())
     }
 

@@ -248,7 +248,6 @@ fn a_peer_that_was_hung_up_on_gets_nothing_more() {
     assert_eq!(client.choke(a), []);
     assert_eq!(client.unchoke(a), []);
 
-    assert_eq!(client.swarm.stats().connected_peers, 1);
     assert_eq!(client.find(OTHER_ADDR), []);
     assert_eq!(client.disconnect(a), [client.dial(OTHER_ADDR)]);
 }

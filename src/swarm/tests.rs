@@ -245,6 +245,11 @@ impl Client {
         commands
     }
 
+    /// The latest stats that the swarm published
+    fn last_stats(&self) -> &Stats {
+        self.published.last().expect("no stats were published")
+    }
+
     /// Time passes until the next wake-up. Fails if the swarm then wants another at once.
     fn wake_up_once(&mut self) -> Vec<Command> {
         self.now = self.swarm.next_wakeup();
@@ -657,9 +662,13 @@ fn stats_are_published_at_every_tick() {
     client.unchoke(a);
     client.deliver(a, (0, 0));
     assert_eq!(client.published, []);
-    client.wait(3);
-    assert_eq!(client.published.len(), 3);
-    assert_eq!(client.published.last(), Some(&client.swarm.stats()));
+    client.wait(2);
+    client.deliver(a, (0, 1));
+    client.wait(1);
+    let published = client.published.iter();
+    let downloaded: Vec<_> = published.map(|stats| stats.download.bytes).collect();
+    let block_size = data((0, 0)).len() as u64;
+    assert_eq!(downloaded, [block_size, block_size, 2 * block_size]);
 }
 
 #[test]
@@ -672,18 +681,19 @@ fn the_last_piece_is_published_without_a_tick() {
     client.stored(0);
     assert_eq!(client.published, []);
     client.stored(1);
-    assert_eq!(client.published, [client.swarm.stats()]);
-    assert_eq!(client.published[0].phase(), Phase::Seeding);
+    assert_eq!(client.published.len(), 1);
+    assert_eq!(client.last_stats().phase(), Phase::Seeding);
 }
 
 #[test]
 fn stats_start_with_the_pieces_we_had() {
     // The last piece has 10 bytes
     let geometry = geometry(100, 4, &[310]);
-    let client = Client::with_geometry(geometry, &[0], patient());
-    let stats = client.swarm.stats();
+    let mut client = Client::with_geometry(geometry, &[0], patient());
+    client.wait(1);
+    let stats = client.last_stats();
     assert_eq!(
-        stats,
+        *stats,
         Stats {
             total_pieces: 4,
             completed_pieces: 1,
@@ -704,12 +714,13 @@ fn nothing_is_left_once_the_last_piece_is_stored() {
     let a = client.connect(&[3]);
     client.unchoke(a);
     client.deliver(a, (3, 0));
-    let stats = client.swarm.stats();
+    client.wait(1);
+    let stats = client.last_stats();
     assert_eq!((stats.completed_pieces, stats.left), (3, 10));
     assert_eq!(stats.phase(), Phase::Leeching);
 
     client.stored(3);
-    let stats = client.swarm.stats();
+    let stats = client.last_stats();
     assert_eq!((stats.completed_pieces, stats.left), (4, 0));
     assert_eq!(stats.phase(), Phase::Seeding);
     assert_eq!(stats.completed_percentage(), 100.0);
@@ -718,40 +729,46 @@ fn nothing_is_left_once_the_last_piece_is_stored() {
 #[test]
 fn only_sessions_count_as_connected() {
     let mut client = Client::with_default_config((1, 1));
-    let connected = |client: &Client| client.swarm.stats().connected_peers;
+    let connected = |client: &mut Client| {
+        client.wait(1);
+        client.last_stats().connected_peers
+    };
     client.find(ADDR);
     client.find(OTHER_ADDR);
-    assert_eq!(connected(&client), 0);
+    assert_eq!(connected(&mut client), 0);
 
     let [a, _] = [client.connect(&[]), client.connect(&[])];
-    assert_eq!(connected(&client), 2);
+    assert_eq!(connected(&mut client), 2);
     client.disconnect(a);
-    assert_eq!(connected(&client), 1);
+    assert_eq!(connected(&mut client), 1);
 }
 
 #[test]
 fn only_blocks_we_asked_for_count_as_downloaded() {
     let mut client = Client::with_default_config((1, 2));
-    let downloaded = |client: &Client| client.swarm.stats().download.bytes;
+    let downloaded = |client: &mut Client| {
+        client.wait(1);
+        client.last_stats().download.bytes
+    };
     let block_size = data((0, 0)).len() as u64;
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.deliver(a, (0, 0));
-    assert_eq!(downloaded(&client), 0);
+    assert_eq!(downloaded(&mut client), 0);
 
     client.unchoke(a);
     client.unchoke(b);
     client.deliver(a, (0, 0));
     // The copy that lost
     client.deliver(b, (0, 0));
-    assert_eq!(downloaded(&client), block_size);
+    assert_eq!(downloaded(&mut client), block_size);
     client.deliver(b, (0, 1));
-    assert_eq!(downloaded(&client), 2 * block_size);
+    assert_eq!(downloaded(&mut client), 2 * block_size);
 
     // The second time around counts too
     client.corrupt(0);
     client.deliver(a, (0, 0));
-    assert_eq!(downloaded(&client), 3 * block_size);
-    assert_eq!(client.swarm.stats().upload.bytes, 0);
+    assert_eq!(downloaded(&mut client), 3 * block_size);
+    assert_eq!(client.last_stats().upload.bytes, 0);
 }
 
 /// The stats have whole bytes per second
@@ -763,7 +780,7 @@ fn rounded(bytes_per_second: f64) -> TransferRate {
 fn rates_are_summed_over_the_peers_we_have() {
     let mut client = Client::new((2, 3), &[1], choking_at_every_tick());
     let rates = |client: &Client| {
-        let stats = client.swarm.stats();
+        let stats = client.last_stats();
         (stats.download.rate, stats.upload.rate)
     };
     let block_size = data((0, 0)).len() as f64;
@@ -782,11 +799,12 @@ fn rates_are_summed_over_the_peers_we_have() {
     assert_eq!(rates(&client), (rounded(1.5 * block_size), rounded(200.0)));
 
     client.disconnect(a);
-    assert_eq!(rates(&client), (rounded(0.5 * block_size), rounded(150.0)));
-    assert_eq!(client.swarm.stats().upload.bytes, 400);
+    client.wait(1);
+    assert_eq!(rates(&client), (rounded(block_size / 3.0), rounded(100.0)));
+    assert_eq!(client.last_stats().upload.bytes, 400);
 
     // What it did more than 10 seconds ago no longer counts
-    client.wait(8);
+    client.wait(7);
     assert_eq!(rates(&client), (rounded(0.1 * block_size), rounded(30.0)));
     client.wait(1);
     assert_eq!(rates(&client), (TransferRate::EMPTY, TransferRate::EMPTY));
@@ -817,7 +835,7 @@ fn the_config_says_how_long_a_transfer_counts() {
         client.wake_after(SECOND - NANOSECOND);
         for (wait, expected) in [(2, after_3_seconds), (1, after_4_seconds)] {
             client.wait(wait);
-            let stats = client.swarm.stats();
+            let stats = client.last_stats();
             assert_eq!(stats.download.rate, rounded(block_size * expected));
             assert_eq!(stats.upload.rate, rounded(1200.0 * expected));
         }

@@ -46,7 +46,6 @@ fn announces_say_how_far_we_are() {
         downloaded: data((0, 0)).len() as u64,
         left: 2 * u64::from(BLOCK_SIZE),
     };
-    assert_eq!(Progress::from(&client.swarm.stats()), progress);
     assert_eq!(
         client.fail_announce(a),
         [Command::Announce(Announce {

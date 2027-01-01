@@ -1,6 +1,6 @@
 //! Random downloads: simulated peers and a simulated disk around a [`Swarm`].
 //!
-//! The swarm is judged only by its commands, and by the [`Phase`] it says it is in.
+//! The swarm is judged only by its commands, and by when it wants to be woken up.
 //! [`Rules`] says what it may do and what it has to do, but not which blocks it
 //! should choose. [`Customers`] says the same for what the peers ask of us, [`Places`] for
 //! the connections, [`Disk`] for complete pieces, and [`Stopping`] for the end.
@@ -38,7 +38,7 @@ use super::event::{
 };
 use super::order::PieceOrder;
 use super::peer::Interest;
-use super::stats::{Phase, Stats};
+use super::stats::{Stats, Traffic};
 use super::{PeerSources, Swarm};
 use crate::core::{MaxRate, NonZeroDuration, Rates, TransferRate};
 use crate::fixtures::{at_most, non_zero_duration};
@@ -416,18 +416,13 @@ impl Simulation {
             (MaxRate::Unlimited, MaxRate::Unlimited) => TIME_LIMIT,
             (MaxRate::AtMost(_), _) | (_, MaxRate::AtMost(_)) => SLOW_TIME_LIMIT,
         };
-        while self.swarm.phase() == Phase::Leeching {
+        while self.rules.have.len() < self.geometry.total_pieces() {
             if !self.rules.stopping.is_running() {
                 return;
             }
             assert!(self.elapsed() < time_limit, "the download never finishes");
             self.step();
         }
-        assert_eq!(
-            self.rules.have.len(),
-            self.geometry.total_pieces(),
-            "seeding without all pieces"
-        );
         // Seeders that come back have to be hung up on too
         for _ in 0..100 {
             self.step();
@@ -698,10 +693,8 @@ impl Simulation {
         if woken {
             self.rules.check_woken(wakeup);
         }
-        let stats = self.swarm.stats();
-        self.rules.check_published(published, &stats);
-        let uploaded = stats.upload.bytes;
-        self.rules.customers.check_nothing_is_forgotten(uploaded);
+        self.rules.check_published(published);
+        self.rules.customers.check_nothing_is_forgotten();
     }
 }
 

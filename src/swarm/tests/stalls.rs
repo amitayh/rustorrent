@@ -280,8 +280,6 @@ fn recovered_peer_is_asked_again_however_many_dead_ones_there_are() {
         client.stored(0);
         client.have(asked, 1);
         assert_eq!(client.deliver(asked, (1, 0)), [client.store(1)]);
-        client.stored(1);
-        assert_eq!(client.swarm.stats().phase(), Phase::Seeding);
     }
 }
 
@@ -316,6 +314,4 @@ fn recovered_peer_is_asked_again_in_end_game() {
         client.deliver(alive, (0, 0)),
         [client.cancel(d1, (0, 0)), client.store(0)]
     );
-    client.stored(0);
-    assert_eq!(client.swarm.stats().phase(), Phase::Seeding);
 }

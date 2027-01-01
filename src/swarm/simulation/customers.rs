@@ -282,10 +282,8 @@ impl Customers {
         }
     }
 
-    /// The swarm has done everything it wants to do about an event, and says that it
-    /// `uploaded` so many bytes.
-    pub fn check_nothing_is_forgotten(&mut self, uploaded: u64) {
-        assert_eq!(uploaded, self.uploaded, "wrong number of bytes uploaded");
+    /// The swarm has done everything it wants to do about an event.
+    pub fn check_nothing_is_forgotten(&mut self) {
         let mut held_back = BTreeSet::new();
         for (id, customer) in &self.customers {
             match customer.link {

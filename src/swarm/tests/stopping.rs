@@ -41,17 +41,17 @@ impl Client {
             reason: format!("no space for {piece}"),
         }
     }
+}
 
-    /// What `tracker` hears in the end
-    fn last_announce(&self, tracker: TrackerId, token: Option<TrackerToken>) -> Command {
-        Command::Announce(Announce {
-            tracker,
-            event: Some(AnnounceEvent::Stopped),
-            progress: Progress::from(&self.swarm.stats()),
-            token,
-            timeout: Duration::from_secs(5),
-        })
-    }
+/// What `tracker` hears in the end
+fn last_announce(tracker: TrackerId, token: Option<TrackerToken>, progress: Progress) -> Command {
+    Command::Announce(Announce {
+        tracker,
+        event: Some(AnnounceEvent::Stopped),
+        progress,
+        token,
+        timeout: Duration::from_secs(5),
+    })
 }
 
 fn no_sources() -> PeerSources {
@@ -94,10 +94,23 @@ fn an_idle_client_finishes_at_once() {
 
 #[test]
 fn the_last_stats_come_right_before_the_end() {
-    let mut client = Client::with_default_config((1, 1));
-    let commands = client.swarm.handle(client.now, Event::Stop);
-    let publish = Command::Publish(client.swarm.stats());
-    assert_eq!(commands, [Command::StopDiscovery, publish, finish()]);
+    let (mut client, a) = Client::with_complete_pieces(2, 1, &[0], no_sources());
+    client.stop();
+    client.disconnect(a);
+    let stored = Event::PieceStored(client.piece(0));
+    let commands = client.swarm.handle(client.now, stored);
+    let stats = Stats {
+        total_pieces: 2,
+        completed_pieces: 1,
+        connected_peers: 0,
+        left: BLOCK_SIZE.into(),
+        download: Traffic {
+            bytes: data((0, 0)).len() as u64,
+            rate: TransferRate::EMPTY,
+        },
+        upload: Traffic::EMPTY,
+    };
+    assert_eq!(commands, [Command::Publish(stats), finish()]);
     client.now += Duration::from_hours(1);
     assert_eq!(client.swarm.handle(client.now, Event::WakeUp), []);
 }
@@ -143,14 +156,13 @@ fn stopping_goes_step_by_step() {
         }
 
         assert_eq!(client.stored(0), [client.store(1)]);
-        let commands = client.stored(1);
-        assert_eq!(commands, [client.last_announce(tracker, token.clone())]);
         let progress = Progress {
             uploaded: 0,
             downloaded: 2 * data((0, 0)).len() as u64,
             left: BLOCK_SIZE.into(),
         };
-        assert_eq!(Progress::from(&client.swarm.stats()), progress);
+        let told = last_announce(tracker, token.clone(), progress);
+        assert_eq!(client.stored(1), [told]);
         assert_eq!(client.wait(60), []);
         assert_eq!(client.answer_announce(tracker, 60), [finish()]);
     }
@@ -237,7 +249,7 @@ fn nothing_new_starts_after_the_stop() {
 
     // This makes room for others
     let commands = client.disconnect(peer);
-    assert_eq!(commands, [client.last_announce(c, None)]);
+    assert_eq!(commands, [last_announce(c, None, ONE_BLOCK_LEFT)]);
     assert_eq!(client.find(found), []);
     assert_eq!(client.incoming(OTHER_ADDR), [Command::Refuse(OTHER_ADDR)]);
     assert_eq!(client.wait(60 * 60), []);
@@ -254,7 +266,7 @@ fn a_tracker_whose_answer_comes_after_the_stop_hears_it_too() {
     client.start();
     assert_eq!(client.stop(), [Command::StopDiscovery]);
     let commands = client.answer_announce(a, 60);
-    assert_eq!(commands, [client.last_announce(a, None)]);
+    assert_eq!(commands, [last_announce(a, None, ONE_BLOCK_LEFT)]);
     assert_eq!(client.answer_announce(a, 60), [finish()]);
 }
 
@@ -268,7 +280,7 @@ fn a_late_answer_does_not_pass_for_the_last_one() {
 
     assert_eq!(client.stop(), [Command::StopDiscovery]);
     let commands = client.answer_announce(a, 60);
-    assert_eq!(commands, [client.last_announce(a, None)]);
+    assert_eq!(commands, [last_announce(a, None, ONE_BLOCK_LEFT)]);
     assert_eq!(client.wait(60), []);
     assert_eq!(client.fail_announce(a), [finish()]);
 }
@@ -295,7 +307,7 @@ fn all_trackers_are_told_at_once() {
     // Now it goes before `a`
     client.answer_announce(b, 60);
 
-    let told = [b, a, c].map(|tracker| client.last_announce(tracker, None));
+    let told = [b, a, c].map(|tracker| last_announce(tracker, None, ONE_BLOCK_LEFT));
     let commands = client.stop();
     assert_eq!(commands[0], Command::StopDiscovery);
     assert_eq!(commands[1..], told);
@@ -328,8 +340,13 @@ fn a_failed_store_ends_the_client_without_waiting_for_the_disk() {
     // Although there is room for piece 2
     assert_eq!(client.fail_store(0), [hang_up(a), Command::StopDiscovery]);
     assert_eq!(client.deliver(a, (3, 0)), []);
-    let commands = client.disconnect(a);
-    assert_eq!(commands, [client.last_announce(tracker, None)]);
+    let progress = Progress {
+        uploaded: 0,
+        downloaded: 4 * data((0, 0)).len() as u64,
+        left: 4 * u64::from(BLOCK_SIZE),
+    };
+    let told = last_announce(tracker, None, progress);
+    assert_eq!(client.disconnect(a), [told]);
     let commands = client.answer_announce(tracker, 60);
     assert_eq!(commands, [Command::Finish(Err(client.store_error(0)))]);
     assert_eq!(client.stored(1), []);
