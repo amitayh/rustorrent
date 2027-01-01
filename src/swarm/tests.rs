@@ -1,3 +1,8 @@
+mod stopping;
+mod timeouts;
+mod uploads;
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::Range;
@@ -7,10 +12,11 @@ use std::time::Duration;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::time::Instant;
+use tokio_util::bytes::Bytes;
 
-use super::config::SwarmConfig;
+use super::config::{AnnounceConfig, ConnectConfig, DownloadConfig, SwarmConfig, UploadConfig};
 use super::event::{
-    AnnounceEvent, Command, Event, FromPeer, Progress, SessionId, SessionIds, ToPeer, TrackerId,
+    Announce, AnnounceEvent, Command, Event, FromPeer, Progress, SessionId, ToPeer, TrackerId,
     TrackerIds,
 };
 use super::piece_states::tests::{At, data};
@@ -18,13 +24,23 @@ use super::stats::{Phase, Stats, Traffic};
 use super::{PeerSources, Swarm};
 use crate::core::{MaxRate, Rates, TransferRate};
 use crate::geometry::tests::{geometry, pieces_at};
-use crate::geometry::{BLOCK_SIZE, BlockId, Geometry, PieceIndex, PieceSet};
+use crate::geometry::{BLOCK_SIZE, BlockId, ByteRange, Geometry, PieceIndex, PieceSet};
+use crate::message::WireRange;
 use crate::metainfo::Visibility;
 use crate::piece_data::PieceData;
 
 /// The address of every peer, in tests where it doesn't matter
 const ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 6881);
 const OTHER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 6881);
+
+const SECOND: Duration = Duration::from_secs(1);
+const MINUTE: Duration = Duration::from_mins(1);
+
+/// How long a dial or an accept may take
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a tracker may take to answer
+const ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(15);
 
 const ONE_BLOCK_LEFT: Progress = Progress {
     uploaded: 0,
@@ -37,8 +53,43 @@ const ONE_BLOCK_LEFT: Progress = Progress {
 struct Client {
     geometry: Arc<Geometry>,
     swarm: Swarm,
-    ids: SessionIds,
+    /// The latest dial to each address
+    dials: HashMap<SocketAddr, SessionId>,
+    /// How many messages each session has and has not reported as sent
+    unsent: BTreeMap<SessionId, usize>,
+    /// The stats of every [`Command::Publish`], which no method returns
+    published: Vec<Stats>,
     now: Instant,
+}
+
+/// Hangs up on nobody for being silent or not reading, and sends no keep-alives. Most
+/// tests don't say what else the peers and their sessions do. Every complete piece goes
+/// to the disk at once, however many cores there are.
+fn patient() -> SwarmConfig {
+    SwarmConfig {
+        downloading: DownloadConfig {
+            max_concurrent_stores: NonZeroUsize::MAX,
+            ..DownloadConfig::default()
+        },
+        connecting: ConnectConfig {
+            idle_timeout: Duration::MAX,
+            keep_alive_interval: Duration::MAX,
+            ..ConnectConfig::default()
+        },
+        ..SwarmConfig::default()
+    }
+}
+
+/// [`patient`], and every wake-up is a tick and a choking round
+fn choking_at_every_tick() -> SwarmConfig {
+    SwarmConfig {
+        tick_interval: Duration::ZERO,
+        uploading: UploadConfig {
+            choking_interval: Duration::ZERO,
+            ..patient().uploading
+        },
+        ..patient()
+    }
 }
 
 impl Client {
@@ -48,22 +99,17 @@ impl Client {
     }
 
     fn with_geometry(geometry: Geometry, have: &[usize], config: SwarmConfig) -> Self {
-        Self::with_limits(geometry, have, config, Rates::default())
-    }
-
-    fn with_limits(geometry: Geometry, have: &[usize], config: SwarmConfig, rates: Rates) -> Self {
         let nowhere = PeerSources {
             tracker_groups: Vec::new(),
             visibility: Visibility::Private,
         };
-        Self::with_sources(geometry, have, config, rates, nowhere)
+        Self::with_sources(geometry, have, config, nowhere)
     }
 
     fn with_sources(
         geometry: Geometry,
         have: &[usize],
         config: SwarmConfig,
-        rates: Rates,
         sources: PeerSources,
     ) -> Self {
         let geometry = Arc::new(geometry);
@@ -73,67 +119,144 @@ impl Client {
                 Arc::clone(&geometry),
                 config,
                 pieces_at(&geometry, have),
-                rates,
                 sources,
                 StdRng::seed_from_u64(0),
                 now,
             ),
             geometry,
-            ids: SessionIds::default(),
+            dials: HashMap::new(),
+            unsent: BTreeMap::new(),
+            published: Vec::new(),
             now,
         }
     }
 
     /// Has no pieces yet, and asks a peer for as many blocks as it can
     fn with_default_config(torrent: (usize, usize)) -> Self {
-        Self::new(torrent, &[], SwarmConfig::default())
+        Self::new(torrent, &[], patient())
     }
 
     /// Has no pieces yet, and asks a peer for at most `requests` blocks at a time
     fn with_requests_per_peer(requests: usize, torrent: (usize, usize)) -> Self {
         let config = SwarmConfig {
-            requests_per_peer: non_zero(requests),
-            ..SwarmConfig::default()
+            downloading: DownloadConfig {
+                requests_per_peer: non_zero(requests),
+                ..patient().downloading
+            },
+            ..patient()
         };
         Self::new(torrent, &[], config)
     }
 
     /// Has no pieces yet, and downloads no faster than `rates`
     fn with_rates(rates: Rates, torrent: (usize, usize)) -> Self {
-        Self::with_limits(full_blocks(torrent), &[], SwarmConfig::default(), rates)
+        let config = SwarmConfig {
+            downloading: DownloadConfig {
+                rates,
+                ..patient().downloading
+            },
+            ..patient()
+        };
+        Self::new(torrent, &[], config)
+    }
+
+    /// The same, but there is no tick, so only the limits wake it up
+    fn without_ticks(rates: Rates, torrent: (usize, usize)) -> Self {
+        let config = SwarmConfig {
+            downloading: DownloadConfig {
+                rates,
+                ..patient().downloading
+            },
+            tick_interval: Duration::MAX,
+            ..patient()
+        };
+        Self::new(torrent, &[], config)
     }
 
     /// Has no pieces yet, and has not started. The torrent is private.
     fn with_trackers(tracker_groups: Vec<Vec<TrackerId>>, torrent: (usize, usize)) -> Self {
-        let (config, rates) = (SwarmConfig::default(), Rates::default());
         let sources = PeerSources {
             tracker_groups,
             visibility: Visibility::Private,
         };
-        Self::with_sources(full_blocks(torrent), &[], config, rates, sources)
+        Self::with_sources(full_blocks(torrent), &[], patient(), sources)
     }
 
     /// Has not started. The torrent has one piece, and no trackers.
     fn with_dht(have: &[usize]) -> Self {
-        let (config, rates) = (SwarmConfig::default(), Rates::default());
         let sources = PeerSources {
             tracker_groups: Vec::new(),
             visibility: Visibility::Public,
         };
-        Self::with_sources(full_blocks((1, 1)), have, config, rates, sources)
+        Self::with_sources(full_blocks((1, 1)), have, patient(), sources)
     }
 
     /// Has no pieces yet, and dials nobody while there are `max_peers` peers
     fn with_max_peers(max_peers: usize) -> Self {
         let config = SwarmConfig {
-            max_peers: non_zero(max_peers),
-            ..SwarmConfig::default()
+            connecting: ConnectConfig {
+                max_peers: non_zero(max_peers),
+                ..patient().connecting
+            },
+            ..patient()
         };
         Self::new((1, 1), &[], config)
     }
 
+    /// Has the only piece, and at most `max_connections` at once
+    fn with_max_connections(max_connections: NonZeroUsize) -> Self {
+        let config = SwarmConfig {
+            connecting: ConnectConfig {
+                max_connections,
+                ..patient().connecting
+            },
+            ..patient()
+        };
+        Self::new((1, 1), &[0], config)
+    }
+
     fn handle(&mut self, event: Event) -> Vec<Command> {
-        self.swarm.handle(self.now, event)
+        let mut commands = self.swarm.handle(self.now, event);
+        commands.retain(|command| {
+            let Command::Publish(stats) = command else {
+                return true;
+            };
+            self.published.push(stats.clone());
+            false
+        });
+        for command in &commands {
+            if let Command::Send(id, _) = command {
+                *self.unsent.entry(*id).or_default() += 1;
+            }
+            if let Command::Dial { id, addr, .. } = command {
+                self.dials.insert(*addr, *id);
+            }
+        }
+        commands
+    }
+
+    /// Time passes until the next wake-up. Fails if the swarm then wants another at once.
+    fn wake_up_once(&mut self) -> Vec<Command> {
+        self.now = self.swarm.next_wakeup();
+        let commands = self.handle(Event::WakeUp);
+        assert!(
+            self.swarm.next_wakeup() > self.now,
+            "it would wake up again at once"
+        );
+        commands
+    }
+
+    /// Time passes until a wake-up makes the swarm do something. Fails if that takes longer
+    /// than 10 minutes.
+    fn wake_up(&mut self) -> Vec<Command> {
+        let end = self.now + 10 * MINUTE;
+        loop {
+            assert!(self.swarm.next_wakeup() <= end, "nothing wakes it");
+            let commands = self.wake_up_once();
+            if !commands.is_empty() {
+                return commands;
+            }
+        }
     }
 
     fn start(&mut self) -> Vec<Command> {
@@ -143,7 +266,22 @@ impl Client {
     /// `tracker` asks us to wait for so many `seconds`.
     fn answer_announce(&mut self, tracker: TrackerId, seconds: u64) -> Vec<Command> {
         let interval = Duration::from_secs(seconds);
-        self.handle(Event::Announced { tracker, interval })
+        self.announced(tracker, interval, &[])
+    }
+
+    fn announced(
+        &mut self,
+        tracker: TrackerId,
+        interval: Duration,
+        peers: &[SocketAddr],
+    ) -> Vec<Command> {
+        let peers = peers.to_vec();
+        self.handle(Event::Announced {
+            tracker,
+            interval,
+            token: None,
+            peers,
+        })
     }
 
     fn fail_announce(&mut self, tracker: TrackerId) -> Vec<Command> {
@@ -165,35 +303,59 @@ impl Client {
     }
 
     fn fail_dial(&mut self, addr: SocketAddr) -> Vec<Command> {
-        self.handle(Event::DialFailed(addr))
+        self.handle(Event::ConnectFailed(self.dials[&addr]))
+    }
+
+    /// The dial to `addr` leads to a session with a peer that has `pieces`.
+    fn connect_dial(&mut self, addr: SocketAddr, pieces: &[usize]) -> SessionId {
+        let id = self.dials[&addr];
+        self.handle(Event::Connected(id));
+        self.bitfield(id, pieces);
+        id
+    }
+
+    /// A peer dials us from `addr`.
+    fn incoming(&mut self, addr: SocketAddr) -> Vec<Command> {
+        self.handle(Event::Incoming(addr))
+    }
+
+    /// Fails unless a peer that dials us from `addr` is let in. It still has to shake
+    /// hands.
+    fn is_let_in(&mut self, addr: SocketAddr) -> SessionId {
+        let commands = self.incoming(addr);
+        let [Command::Accept { id, .. }] = commands[..] else {
+            panic!("{addr} is not let in: {commands:?}");
+        };
+        let timeout = CONNECT_TIMEOUT;
+        assert_eq!(commands, [Command::Accept { id, addr, timeout }]);
+        id
     }
 
     /// Fails unless nothing happens for `minutes`, and then [`ADDR`] is dialed.
     fn redials_after(&mut self, minutes: u64) {
         assert_eq!(self.wait(minutes * 60 - 1), []);
-        assert_eq!(self.wait(1), [Command::Dial(ADDR)]);
+        assert_eq!(self.wait(1), [self.dial(ADDR)]);
     }
 
-    /// `seconds` pass, with a tick after each one. Returns the commands of all ticks.
+    /// `seconds` pass, with a wake-up after each one. Returns the commands of all of them.
     fn wait(&mut self, seconds: u64) -> Vec<Command> {
-        (0..seconds)
-            .flat_map(|_| self.tick_after(Duration::from_secs(1)))
-            .collect()
+        (0..seconds).flat_map(|_| self.wake_after(SECOND)).collect()
     }
 
-    fn tick_after(&mut self, time: Duration) -> Vec<Command> {
+    fn wake_after(&mut self, time: Duration) -> Vec<Command> {
         self.now += time;
-        self.handle(Event::Tick)
+        self.handle(Event::WakeUp)
     }
 
     fn receive(&mut self, from: SessionId, message: FromPeer) -> Vec<Command> {
         self.handle(Event::Received(from, message))
     }
 
-    /// A peer that has `pieces` connects. Like every peer, it chokes us at first.
+    /// A peer that has `pieces` dials us and connects. Like every peer, it chokes us at
+    /// first.
     fn connect(&mut self, pieces: &[usize]) -> SessionId {
-        let id = self.ids.next_id();
-        self.handle(Event::Connected(id, ADDR));
+        let id = self.is_let_in(ADDR);
+        self.handle(Event::Connected(id));
         self.bitfield(id, pieces);
         id
     }
@@ -218,8 +380,42 @@ impl Client {
         self.receive(from, FromPeer::NotInterested)
     }
 
-    fn uploaded(&mut self, to: SessionId, bytes: usize) -> Vec<Command> {
-        self.handle(Event::Uploaded { to, bytes })
+    fn keep_alive(&mut self, from: SessionId) -> Vec<Command> {
+        self.receive(from, FromPeer::KeepAlive)
+    }
+
+    fn ask(&mut self, from: SessionId, range: WireRange) -> Vec<Command> {
+        self.receive(from, FromPeer::Request(self.range(range)))
+    }
+
+    fn cancel_upload(&mut self, from: SessionId, range: WireRange) -> Vec<Command> {
+        self.receive(from, FromPeer::Cancel(self.range(range)))
+    }
+
+    /// The disk has read `range`.
+    fn was_read(&mut self, to: SessionId, range: WireRange) -> Vec<Command> {
+        let (range, data) = (self.range(range), contents(range));
+        self.handle(Event::BlockRead { to, range, data })
+    }
+
+    /// The session has sent so many `messages` more.
+    fn sent(&mut self, to: SessionId, messages: usize) -> Vec<Command> {
+        let unsent = self.unsent.get_mut(&to).expect("it has no messages");
+        *unsent = unsent.checked_sub(messages).expect("it has fewer");
+        self.handle(Event::Sent(to, messages))
+    }
+
+    /// The session has sent everything.
+    fn all_sent(&mut self, to: SessionId) -> Vec<Command> {
+        self.sent(to, self.unsent[&to])
+    }
+
+    /// `to` gets the first `bytes` of a piece that we have.
+    fn upload(&mut self, to: SessionId, piece: usize, bytes: usize) {
+        let range = WireRange::new(piece, 0, bytes);
+        assert_eq!(self.ask(to, range), [self.read(to, range)]);
+        assert_eq!(self.was_read(to, range), [self.block_at(to, range)]);
+        self.all_sent(to);
     }
 
     fn have(&mut self, from: SessionId, piece: usize) -> Vec<Command> {
@@ -243,6 +439,15 @@ impl Client {
         self.handle(Event::PieceCorrupt(self.piece(piece)))
     }
 
+    /// The latest dial to `addr`
+    fn dial(&self, addr: SocketAddr) -> Command {
+        Command::Dial {
+            id: self.dials[&addr],
+            addr,
+            timeout: CONNECT_TIMEOUT,
+        }
+    }
+
     fn piece(&self, index: usize) -> PieceIndex {
         self.geometry.piece(index).unwrap()
     }
@@ -254,6 +459,20 @@ impl Client {
     fn block(&self, (piece, index): At) -> BlockId {
         let mut blocks = self.geometry.blocks(self.piece(piece));
         blocks.nth(index).unwrap()
+    }
+
+    fn range(&self, range: WireRange) -> ByteRange {
+        self.geometry.check_range(range).unwrap()
+    }
+
+    fn read(&self, to: SessionId, range: WireRange) -> Command {
+        let range = self.range(range);
+        Command::Read { to, range }
+    }
+
+    fn block_at(&self, to: SessionId, range: WireRange) -> Command {
+        let (range, data) = (self.range(range), contents(range));
+        Command::Send(to, ToPeer::Block { range, data })
     }
 
     fn request(&self, to: SessionId, at: At) -> Command {
@@ -292,6 +511,13 @@ fn full_blocks((pieces, blocks): (usize, usize)) -> Geometry {
     geometry(piece_length, pieces, &[pieces * piece_length])
 }
 
+/// What is on disk at `range`
+fn contents(range: WireRange) -> Bytes {
+    let first = range.piece + range.offset;
+    let bytes = (first..first + range.length).map(|byte| byte as u8);
+    bytes.collect()
+}
+
 /// Other addresses than [`ADDR`], the lowest first
 fn addrs<const N: usize>() -> [SocketAddr; N] {
     std::array::from_fn(|index| SocketAddr::from(([10, 0, 1, index as u8], 6881)))
@@ -304,20 +530,24 @@ fn trackers<const N: usize>() -> [TrackerId; N] {
 
 /// What we announce to `tracker` until it answers, if nothing of our only block is there
 fn first_announce(tracker: TrackerId) -> Command {
-    Command::Announce {
+    Command::Announce(Announce {
         tracker,
         event: Some(AnnounceEvent::Started),
         progress: ONE_BLOCK_LEFT,
-    }
+        token: None,
+        timeout: ANNOUNCE_TIMEOUT,
+    })
 }
 
 /// The same after it has answered
 fn next_announce(tracker: TrackerId) -> Command {
-    Command::Announce {
+    Command::Announce(Announce {
         tracker,
         event: None,
         progress: ONE_BLOCK_LEFT,
-    }
+        token: None,
+        timeout: ANNOUNCE_TIMEOUT,
+    })
 }
 
 fn interested(to: SessionId) -> Command {
@@ -381,7 +611,9 @@ fn announces_say_how_far_we_are() {
     client.unchoke(peer);
     client.deliver(peer, (0, 0));
     client.stored(0);
-    client.uploaded(peer, 100);
+    client.interested(peer);
+    client.wait(10);
+    client.upload(peer, 0, 100);
 
     let progress = Progress {
         uploaded: 100,
@@ -391,24 +623,66 @@ fn announces_say_how_far_we_are() {
     assert_eq!(Progress::from(&client.swarm.stats()), progress);
     assert_eq!(
         client.fail_announce(a),
-        [Command::Announce {
+        [Command::Announce(Announce {
             tracker: b,
             event: Some(AnnounceEvent::Started),
             progress,
-        }]
+            token: None,
+            timeout: ANNOUNCE_TIMEOUT,
+        })]
     );
 }
 
 #[test]
-fn nobody_announces_after_stopping() {
-    let [a, b, c] = trackers();
-    let mut client = Client::with_trackers(vec![vec![a, b], vec![c]], (1, 1));
+fn an_announce_says_how_long_it_may_take() {
+    let [a] = trackers();
+    for timeout in [Duration::from_secs(15), Duration::from_secs(3)] {
+        let config = SwarmConfig {
+            announcing: AnnounceConfig {
+                timeout,
+                ..AnnounceConfig::default()
+            },
+            ..patient()
+        };
+        let sources = PeerSources {
+            tracker_groups: vec![vec![a]],
+            visibility: Visibility::Private,
+        };
+        let mut client = Client::with_sources(full_blocks((1, 1)), &[], config, sources);
+
+        let announce = Announce {
+            tracker: a,
+            event: Some(AnnounceEvent::Started),
+            progress: ONE_BLOCK_LEFT,
+            token: None,
+            timeout,
+        };
+        assert_eq!(client.start(), [Command::Announce(announce)]);
+    }
+}
+
+#[test]
+fn the_peers_of_an_answer_are_dialed() {
+    let [a] = trackers();
+    let config = SwarmConfig {
+        connecting: ConnectConfig {
+            max_peers: non_zero(2),
+            ..patient().connecting
+        },
+        ..patient()
+    };
+    let sources = PeerSources {
+        tracker_groups: vec![vec![a]],
+        visibility: Visibility::Private,
+    };
+    let mut client = Client::with_sources(full_blocks((1, 1)), &[], config, sources);
     client.start();
-    assert_eq!(client.handle(Event::Stopping), []);
-    // Both were still in progress
-    assert_eq!(client.fail_announce(a), []);
-    assert_eq!(client.answer_announce(c, 60), []);
-    assert_eq!(client.wait(60 * 60), []);
+    let [first, second, third] = addrs();
+
+    // All at once, so the order in the answer doesn't say who is dialed
+    let commands = client.announced(a, Duration::from_secs(60), &[third, second, first]);
+
+    assert_eq!(commands, [client.dial(first), client.dial(second)]);
 }
 
 #[test]
@@ -481,32 +755,22 @@ fn a_private_torrent_stays_off_the_dht() {
     assert_eq!(client.wait(60 * 60), []);
 }
 
-#[test]
-fn nobody_searches_after_stopping() {
-    let mut client = Client::with_dht(&[]);
-    client.start();
-    assert_eq!(client.handle(Event::Stopping), []);
-    // It was still in progress
-    assert_eq!(client.end_search(), []);
-    assert_eq!(client.wait(60 * 60), []);
-}
-
 // Connecting
 
 #[test]
 fn address_that_is_found_again_keeps_its_state() {
     let mut client = Client::with_default_config((1, 1));
-    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [client.dial(ADDR)]);
     assert_eq!(client.find(ADDR), []);
-    assert_eq!(client.find(OTHER_ADDR), [Command::Dial(OTHER_ADDR)]);
+    assert_eq!(client.find(OTHER_ADDR), [client.dial(OTHER_ADDR)]);
 
-    let a = client.connect(&[]);
+    let a = client.connect_dial(ADDR, &[]);
     assert_eq!(client.find(ADDR), []);
 
     assert_eq!(client.disconnect(a), []);
     assert_eq!(client.wait(59), []);
     assert_eq!(client.find(ADDR), []);
-    assert_eq!(client.wait(1), [Command::Dial(ADDR)]);
+    assert_eq!(client.wait(1), [client.dial(ADDR)]);
 }
 
 #[test]
@@ -520,7 +784,7 @@ fn address_that_fails_is_dialed_less_and_less_often_and_then_forgotten() {
     assert_eq!(client.fail_dial(ADDR), []);
     assert_eq!(client.wait(60 * 60), []);
 
-    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [client.dial(ADDR)]);
     assert_eq!(client.fail_dial(ADDR), []);
     client.redials_after(1);
 }
@@ -530,12 +794,12 @@ fn connection_that_is_lost_within_the_first_redial_is_a_failure() {
     let mut client = Client::with_default_config((1, 1));
     client.find(ADDR);
     for minutes in [1, 2, 4, 8] {
-        let a = client.connect(&[]);
+        let a = client.connect_dial(ADDR, &[]);
         assert_eq!(client.wait(59), []);
         assert_eq!(client.disconnect(a), []);
         client.redials_after(minutes);
     }
-    let a = client.connect(&[]);
+    let a = client.connect_dial(ADDR, &[]);
     assert_eq!(client.disconnect(a), []);
     assert_eq!(client.wait(60 * 60), []);
 }
@@ -549,7 +813,7 @@ fn connection_that_lasts_clears_the_failures() {
         client.redials_after(minutes);
     }
 
-    let a = client.connect(&[]);
+    let a = client.connect_dial(ADDR, &[]);
     assert_eq!(client.wait(60), []);
     assert_eq!(client.disconnect(a), []);
     client.redials_after(1);
@@ -562,18 +826,21 @@ fn connection_that_lasts_clears_the_failures() {
 #[test]
 fn address_is_forgotten_at_once_if_it_is_never_dialed_again() {
     let config = SwarmConfig {
-        first_redial: Duration::MAX,
-        ..SwarmConfig::default()
+        connecting: ConnectConfig {
+            first_redial: Duration::MAX,
+            ..patient().connecting
+        },
+        ..patient()
     };
     let mut client = Client::new((1, 1), &[], config);
     client.find(ADDR);
     assert_eq!(client.fail_dial(ADDR), []);
-    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [client.dial(ADDR)]);
 
-    let a = client.connect(&[]);
+    let a = client.connect_dial(ADDR, &[]);
     client.wait(60 * 60);
     assert_eq!(client.disconnect(a), []);
-    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [client.dial(ADDR)]);
 }
 
 #[test]
@@ -586,7 +853,7 @@ fn address_of_a_peer_that_dialed_us_is_not_dialed_while_any_session_has_it() {
     assert_eq!(client.find(ADDR), []);
 
     client.disconnect(b);
-    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [client.dial(ADDR)]);
 }
 
 #[test]
@@ -628,24 +895,24 @@ fn nobody_is_dialed_while_there_are_enough_peers() {
     let mut client = Client::with_max_peers(2);
     let [first, second, third] = addrs();
     let a = client.connect(&[]);
-    assert_eq!(client.find(first), [Command::Dial(first)]);
+    assert_eq!(client.find(first), [client.dial(first)]);
     assert_eq!(client.find(second), []);
     assert_eq!(client.find(third), []);
 
     // Every place that gets free is used at once
-    assert_eq!(client.fail_dial(first), [Command::Dial(second)]);
-    let b = client.ids.next_id();
-    assert_eq!(client.handle(Event::Connected(b, second)), []);
+    assert_eq!(client.fail_dial(first), [client.dial(second)]);
+    let b = client.dials[&second];
+    assert_eq!(client.handle(Event::Connected(b)), []);
     assert_eq!(client.wait(60), []);
-    assert_eq!(client.disconnect(b), [Command::Dial(third)]);
+    assert_eq!(client.disconnect(b), [client.dial(third)]);
 
     // Peers that dial us get in anyway, and take the places of others
     let [c, d] = [client.connect(&[]), client.connect(&[])];
     assert_eq!(client.fail_dial(third), []);
     assert_eq!(client.wait(60), []);
     assert_eq!(client.disconnect(a), []);
-    assert_eq!(client.disconnect(c), [Command::Dial(first)]);
-    assert_eq!(client.disconnect(d), [Command::Dial(second)]);
+    assert_eq!(client.disconnect(c), [client.dial(first)]);
+    assert_eq!(client.disconnect(d), [client.dial(second)]);
 }
 
 #[test]
@@ -657,21 +924,24 @@ fn address_that_is_due_first_is_dialed_first() {
     assert_eq!(client.find(third), []);
     client.wait(1);
     assert_eq!(client.find(first), []);
-    assert_eq!(client.fail_dial(second), [Command::Dial(third)]);
+    assert_eq!(client.fail_dial(second), [client.dial(third)]);
 
     // `second` is due again now, but `first` has waited for longer
     assert_eq!(client.wait(60), []);
-    assert_eq!(client.fail_dial(third), [Command::Dial(first)]);
-    assert_eq!(client.fail_dial(first), [Command::Dial(second)]);
+    assert_eq!(client.fail_dial(third), [client.dial(first)]);
+    assert_eq!(client.fail_dial(first), [client.dial(second)]);
 }
 
 #[test]
 fn new_addresses_are_ignored_while_the_list_is_full() {
     let config = SwarmConfig {
-        max_peers: non_zero(1),
-        max_failed_dials: NonZeroU32::MIN,
-        max_addresses: non_zero(2),
-        ..SwarmConfig::default()
+        connecting: ConnectConfig {
+            max_peers: non_zero(1),
+            max_failed_dials: NonZeroU32::MIN,
+            max_addresses: non_zero(2),
+            ..patient().connecting
+        },
+        ..patient()
     };
     let mut client = Client::new((1, 1), &[], config);
     let [first, second, third] = addrs();
@@ -680,32 +950,129 @@ fn new_addresses_are_ignored_while_the_list_is_full() {
     assert_eq!(client.find(third), []);
 
     // The first is forgotten, which makes room for another
-    assert_eq!(client.fail_dial(first), [Command::Dial(second)]);
+    assert_eq!(client.fail_dial(first), [client.dial(second)]);
     assert_eq!(client.find(first), []);
     assert_eq!(client.find(third), []);
-    assert_eq!(client.fail_dial(second), [Command::Dial(first)]);
+    assert_eq!(client.fail_dial(second), [client.dial(first)]);
     assert_eq!(client.fail_dial(first), []);
 }
 
 #[test]
-fn nobody_is_dialed_once_the_client_stops() {
-    let mut client = Client::with_max_peers(1);
-    let [waiting] = addrs();
-    client.find(ADDR);
-    let a = client.connect(&[]);
-    client.find(waiting);
+fn a_peer_that_dials_us_is_let_in_while_there_is_room() {
+    let mut client = Client::with_max_connections(non_zero(2));
+    let [first, second, third] = addrs();
+    let [a, b] = [client.is_let_in(first), client.is_let_in(second)];
+    assert_ne!(a, b);
+    assert_eq!(client.incoming(third), [Command::Refuse(third)]);
+}
 
-    assert_eq!(client.handle(Event::Stopping), []);
-    assert_eq!(client.disconnect(a), []);
-    assert_eq!(client.wait(60 * 60), []);
+#[test]
+fn a_place_is_taken_until_the_connection_has_ended() {
+    let mut client = Client::with_max_connections(non_zero(1));
+    let a = client.is_let_in(ADDR);
+    assert_eq!(client.incoming(ADDR), [Command::Refuse(ADDR)]);
+    assert_eq!(client.handle(Event::ConnectFailed(a)), []);
+
+    let b = client.connect(&[]);
+    assert_eq!(client.incoming(ADDR), [Command::Refuse(ADDR)]);
+    // It has every piece, as we do
+    assert_eq!(client.have(b, 0), [hang_up(b)]);
+    assert_eq!(client.incoming(ADDR), [Command::Refuse(ADDR)]);
+    assert_eq!(client.disconnect(b), []);
+    client.is_let_in(ADDR);
+}
+
+#[test]
+fn an_address_that_is_due_waits_for_a_place_and_goes_first() {
+    let mut client = Client::with_max_connections(non_zero(1));
+    let [first, second] = addrs();
+    let a = client.is_let_in(ADDR);
+    assert_eq!(client.find(first), []);
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.handle(Event::ConnectFailed(a)), [client.dial(first)]);
+    assert_eq!(client.incoming(ADDR), [Command::Refuse(ADDR)]);
+
+    assert_eq!(client.find(second), []);
+    let b = client.connect_dial(first, &[]);
+    assert_eq!(client.wait(60), []);
+    assert_eq!(client.disconnect(b), [client.dial(second)]);
+    assert_eq!(client.incoming(ADDR), [Command::Refuse(ADDR)]);
+}
+
+#[test]
+fn an_address_that_got_due_goes_before_a_peer_that_dials_us() {
+    let mut client = Client::with_max_connections(non_zero(1));
+    client.find(ADDR);
+    client.fail_dial(ADDR);
+    assert_eq!(client.wait(59), []);
+    // Before the next tick
+    client.now += Duration::from_secs(1);
+    assert_eq!(
+        client.incoming(OTHER_ADDR),
+        [client.dial(ADDR), Command::Refuse(OTHER_ADDR)]
+    );
+}
+
+#[test]
+fn a_peer_that_fails_to_shake_hands_says_nothing_about_its_address() {
+    let mut client = Client::with_default_config((1, 1));
+    client.find(ADDR);
+    // Neither while we dial it
+    let a = client.is_let_in(ADDR);
+    assert_eq!(client.handle(Event::ConnectFailed(a)), []);
+    assert_eq!(client.wait(5), []);
+    assert_eq!(client.fail_dial(ADDR), []);
+
+    // Nor while it waits
+    assert_eq!(client.wait(30), []);
+    let b = client.is_let_in(ADDR);
+    assert_eq!(client.handle(Event::ConnectFailed(b)), []);
+    assert_eq!(client.wait(29), []);
+    assert_eq!(client.wait(1), [client.dial(ADDR)]);
+    assert_eq!(client.fail_dial(ADDR), []);
+    client.redials_after(2);
+}
+
+#[test]
+fn without_a_limit_everybody_gets_in() {
+    let mut client = Client::with_max_connections(NonZeroUsize::MAX);
+    let [found] = addrs();
+    for _ in 0..1000 {
+        client.is_let_in(ADDR);
+    }
+    assert_eq!(client.find(found), [client.dial(found)]);
+}
+
+#[test]
+fn the_config_says_how_long_a_connection_may_take() {
+    let timeout = Duration::from_secs(3);
+    let config = SwarmConfig {
+        connecting: ConnectConfig {
+            connect_timeout: timeout,
+            ..patient().connecting
+        },
+        ..patient()
+    };
+    let mut client = Client::new((1, 1), &[], config);
+
+    let commands = client.find(ADDR);
+    let id = client.dials[&ADDR];
+    let addr = ADDR;
+    assert_eq!(commands, [Command::Dial { id, addr, timeout }]);
+    let commands = client.incoming(OTHER_ADDR);
+    let [Command::Accept { id, .. }] = commands[..] else {
+        panic!("it is not let in: {commands:?}");
+    };
+    let addr = OTHER_ADDR;
+    assert_eq!(commands, [Command::Accept { id, addr, timeout }]);
 }
 
 #[test]
 fn our_bitfield_is_the_first_message() {
-    let mut client = Client::new((3, 1), &[0, 2], SwarmConfig::default());
-    let a = client.ids.next_id();
+    let mut client = Client::new((3, 1), &[0, 2], patient());
+    let a = client.is_let_in(ADDR);
     assert_eq!(
-        client.handle(Event::Connected(a, ADDR)),
+        client.handle(Event::Connected(a)),
         [Command::Send(a, ToPeer::Bitfield(client.pieces(&[0, 2])))]
     );
 }
@@ -713,8 +1080,8 @@ fn our_bitfield_is_the_first_message() {
 #[test]
 fn no_bitfield_is_sent_when_we_have_nothing() {
     let mut client = Client::with_default_config((3, 1));
-    let a = client.ids.next_id();
-    assert_eq!(client.handle(Event::Connected(a, ADDR)), []);
+    let a = client.is_let_in(ADDR);
+    assert_eq!(client.handle(Event::Connected(a)), []);
 }
 
 // Interest
@@ -733,7 +1100,7 @@ fn interest_is_sent_once() {
 
 #[test]
 fn we_are_not_interested_in_pieces_we_have() {
-    let mut client = Client::new((3, 1), &[0, 1], SwarmConfig::default());
+    let mut client = Client::new((3, 1), &[0, 1], patient());
     let a = client.connect(&[]);
     assert_eq!(client.have(a, 0), []);
     assert_eq!(client.bitfield(a, &[0, 1]), []);
@@ -887,9 +1254,9 @@ fn complete_piece_is_stored_and_then_announced_to_everyone() {
         ]
     );
 
-    let d = client.ids.next_id();
+    let d = client.is_let_in(ADDR);
     assert_eq!(
-        client.handle(Event::Connected(d, ADDR)),
+        client.handle(Event::Connected(d)),
         [Command::Send(d, ToPeer::Bitfield(client.pieces(&[0])))]
     );
 }
@@ -919,8 +1286,11 @@ fn pieces_waiting_for_the_disk_hold_back_new_ones() {
     // Room for less than one piece still lets one wait
     for (max_storing_bytes, max_storing) in [(1, 1), (piece_length, 1), (3 * piece_length - 1, 2)] {
         let config = SwarmConfig {
-            max_storing_bytes,
-            ..SwarmConfig::default()
+            downloading: DownloadConfig {
+                max_storing_bytes,
+                ..patient().downloading
+            },
+            ..patient()
         };
         let mut client = Client::new((4, 2), &[], config);
         // A peer for each of the first pieces, and nobody has the last
@@ -1308,8 +1678,11 @@ fn copies_go_to_an_idle_peer_before_a_faster_one_that_is_busy() {
 #[test]
 fn stalled_peer_goes_last_even_if_it_was_the_fastest() {
     let config = SwarmConfig {
-        stall_timeout: Duration::from_secs(3),
-        ..SwarmConfig::default()
+        downloading: DownloadConfig {
+            stall_timeout: Duration::from_secs(3),
+            ..patient().downloading
+        },
+        ..patient()
     };
     // Nobody has piece 2, so there is no end game
     let mut client = Client::new((3, 3), &[], config);
@@ -1572,6 +1945,131 @@ fn block_that_we_do_not_wait_for_uses_up_the_limits() {
     }
 }
 
+// Waking up
+
+/// A peer that serves us, with a limit of one block per second that the first two requests
+/// used up. Returns when there is room again.
+fn held_back() -> (Client, SessionId, Instant) {
+    let mut client = Client::without_ticks(total(blocks_per_second(1)), (1, 20));
+    let a = client.connect(&[0]);
+    assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    assert_eq!(client.wake_up(), client.requests(a, 1..2));
+    let at = client.swarm.next_wakeup();
+    (client, a, at)
+}
+
+#[test]
+fn a_limited_download_goes_on_at_the_wake_up() {
+    let mut client = Client::without_ticks(total(blocks_per_second(1)), (1, 20));
+    let a = client.connect(&[0]);
+    assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    assert_eq!(client.wake_up_once(), client.requests(a, 1..2));
+    assert_eq!(client.wake_up_once(), client.requests(a, 2..3));
+}
+
+#[test]
+fn any_event_after_the_wake_up_time_does_its_work() {
+    let (mut client, a, at) = held_back();
+    let b = client.connect(&[0]);
+    client.now = at + Duration::from_millis(1);
+    assert_eq!(client.interested(b), client.requests(a, 2..3));
+}
+
+#[test]
+fn a_wake_up_that_was_missed_stays_due() {
+    let (mut client, _, at) = held_back();
+    let b = client.connect(&[0]);
+    client.now = at - Duration::from_millis(1);
+    assert_eq!(client.interested(b), []);
+    assert_eq!(client.swarm.next_wakeup(), at);
+}
+
+#[test]
+fn what_is_given_back_goes_to_whoever_was_held_back() {
+    let mut client = Client::without_ticks(total(blocks_per_second(1)), (1, 20));
+    let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+    assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    assert_eq!(client.unchoke(b), []);
+    assert_eq!(client.choke(a), client.requests(b, 0..1));
+}
+
+/// A delivery refills only the peers that had the block
+#[test]
+fn what_a_cancelled_copy_gives_back_goes_to_whoever_was_held_back() {
+    let mut client = Client::without_ticks(total(blocks_per_second(1)), (2, 1));
+    let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+    let [c, d] = [client.connect(&[1]), client.connect(&[1])];
+    assert_eq!(client.unchoke(a), client.requests(a, 0..1));
+    assert_eq!(client.unchoke(d), []);
+    assert_eq!(client.wake_up(), [client.request(d, (1, 0))]);
+    assert_eq!(client.unchoke(b), []);
+    assert_eq!(client.unchoke(c), []);
+    assert_eq!(client.wake_up(), [client.request(b, (0, 0))]);
+    assert_eq!(
+        client.deliver(a, (0, 0)),
+        [
+            client.cancel(b, (0, 0)),
+            client.store(0),
+            client.request(c, (1, 0)),
+        ]
+    );
+}
+
+#[test]
+fn a_tick_is_due_one_interval_after_the_last() {
+    let mut client = Client::with_default_config((1, 1));
+    let started = client.now;
+    let moment = Duration::from_millis(1);
+
+    client.wake_after(SECOND - moment);
+    assert_eq!(client.published, []);
+    assert_eq!(client.swarm.next_wakeup(), started + SECOND);
+    client.wake_after(moment);
+    assert_eq!(client.published.len(), 1);
+    assert_eq!(client.swarm.next_wakeup(), started + 2 * SECOND);
+
+    // Those that were missed are not made up for
+    client.wake_after(10 * SECOND + moment);
+    assert_eq!(client.published.len(), 2);
+    assert_eq!(client.swarm.next_wakeup(), client.now + SECOND);
+}
+
+#[test]
+fn only_a_wake_up_is_a_tick() {
+    let mut client = Client::with_default_config((1, 1));
+    let due = client.now + SECOND;
+    client.now += 5 * SECOND;
+    client.connect(&[]);
+    assert_eq!(client.published, []);
+    assert_eq!(client.swarm.next_wakeup(), due);
+}
+
+#[test]
+fn ticks_come_in_time_while_a_limit_wakes_us_up() {
+    let mut client = Client::with_rates(total(blocks_per_second(4)), (1, 100));
+    let a = client.connect(&[0]);
+    let end = client.now + 10 * SECOND;
+    let mut requests = client.unchoke(a).len();
+    while client.swarm.next_wakeup() <= end {
+        requests += client.wake_up_once().len();
+    }
+    assert_eq!(client.published.len(), 10);
+    // A second's worth at once, and a block more
+    assert!((44..=45).contains(&requests), "{requests} requests");
+}
+
+#[test]
+fn without_a_limit_only_ticks_wake_us() {
+    let mut client = Client::with_default_config((1, 100));
+    let started = client.now;
+    let a = client.connect(&[0]);
+    client.unchoke(a);
+    client.deliver(a, (0, 0));
+    assert_eq!(client.swarm.next_wakeup(), started + SECOND);
+    client.wait(1);
+    assert_eq!(client.swarm.next_wakeup(), started + 2 * SECOND);
+}
+
 // Choking
 
 #[test]
@@ -1610,13 +2108,17 @@ fn peer_keeps_its_slot_until_the_round_after_it_lost_interest() {
 
 #[test]
 fn rounds_go_by_the_time_and_not_by_the_number_of_ticks() {
-    let mut client = Client::with_default_config((1, 1));
+    let config = SwarmConfig {
+        tick_interval: Duration::ZERO,
+        ..patient()
+    };
+    let mut client = Client::new((1, 1), &[], config);
     let a = client.connect(&[]);
     client.interested(a);
     for _ in 0..100 {
-        assert_eq!(client.tick_after(Duration::ZERO), []);
+        assert_eq!(client.wake_after(Duration::ZERO), []);
     }
-    assert_eq!(client.tick_after(Duration::from_secs(13)), [unchoke(a)]);
+    assert_eq!(client.wake_after(Duration::from_secs(13)), [unchoke(a)]);
 
     // That tick was late, but the next round still is 20 seconds after the start
     client.not_interested(a);
@@ -1625,7 +2127,7 @@ fn rounds_go_by_the_time_and_not_by_the_number_of_ticks() {
 
     // The rounds of a long pause are not made up for
     client.interested(a);
-    assert_eq!(client.tick_after(Duration::from_secs(95)), [unchoke(a)]);
+    assert_eq!(client.wake_after(Duration::from_secs(95)), [unchoke(a)]);
     client.not_interested(a);
     assert_eq!(client.wait(9), []);
     assert_eq!(client.wait(1), [choke(a)]);
@@ -1646,33 +2148,49 @@ fn three_peers_are_served_and_from_the_third_round_one_more() {
 #[test]
 fn slots_go_by_download_rate_and_while_seeding_by_upload_rate() {
     let config = SwarmConfig {
-        upload_slots: non_zero(1),
-        // No optimistic slot in this test
-        rounds_per_rotation: NonZeroU32::MAX,
-        ..SwarmConfig::default()
+        uploading: UploadConfig {
+            slots: non_zero(1),
+            // No optimistic slot in this test
+            rounds_per_rotation: NonZeroU32::MAX,
+            ..patient().uploading
+        },
+        ..patient()
     };
     // Neither has every piece, so both stay when we seed
     let mut client = Client::new((2, 2), &[1], config);
     let [a, b] = [client.connect(&[]), client.connect(&[0])];
     client.interested(a);
+    assert_eq!(client.wait(10), [unchoke(a)]);
+    client.all_sent(a);
+    let ranges = [WireRange::new(1, 0, 1000), WireRange::new(1, 1000, 1000)];
+    for range in ranges {
+        client.ask(a, range);
+        assert_eq!(client.was_read(a, range), [client.block_at(a, range)]);
+    }
+
     client.interested(b);
     client.unchoke(b);
     client.deliver(b, (0, 0));
-    client.uploaded(a, 1000);
-    assert_eq!(client.wait(10), [unchoke(b)]);
+    client.sent(a, 1);
+    assert_eq!(client.wait(10), [choke(a), unchoke(b)]);
 
     client.deliver(b, (0, 1));
     client.stored(0);
-    client.uploaded(a, 1000);
+    // It has the second block since before the choke
+    client.sent(a, 1);
+    assert_eq!(client.swarm.stats().upload.bytes, 2000);
     assert_eq!(client.wait(10), [unchoke(a), choke(b)]);
 }
 
 #[test]
 fn optimistic_peer_that_loses_interest_is_choked() {
     let config = SwarmConfig {
-        upload_slots: non_zero(1),
-        rounds_per_rotation: NonZeroU32::new(2).unwrap(),
-        ..SwarmConfig::default()
+        uploading: UploadConfig {
+            slots: non_zero(1),
+            rounds_per_rotation: NonZeroU32::new(2).unwrap(),
+            ..patient().uploading
+        },
+        ..patient()
     };
     let mut client = Client::new((1, 1), &[], config);
     // Neither sends us anything, so the older session counts as the fastest
@@ -1714,7 +2232,7 @@ fn seeder_is_hung_up_on_once_we_have_every_piece() {
 
 #[test]
 fn peer_is_hung_up_on_once_it_has_every_piece_while_we_seed() {
-    let mut client = Client::new((3, 1), &[0, 1, 2], SwarmConfig::default());
+    let mut client = Client::new((3, 1), &[0, 1, 2], patient());
     let [a, b] = [client.connect(&[]), client.connect(&[])];
     assert_eq!(client.bitfield(a, &[0, 1, 2]), [hang_up(a)]);
 
@@ -1725,21 +2243,47 @@ fn peer_is_hung_up_on_once_it_has_every_piece_while_we_seed() {
 
 #[test]
 fn seeder_that_was_hung_up_on_is_dialed_only_if_it_is_found_again() {
-    let mut client = Client::new((1, 1), &[0], SwarmConfig::default());
+    let mut client = Client::new((1, 1), &[0], patient());
     client.find(ADDR);
-    let a = client.connect(&[0]);
+    let a = client.connect_dial(ADDR, &[0]);
     assert_eq!(client.disconnect(a), []);
     assert_eq!(client.wait(60 * 60), []);
-    assert_eq!(client.find(ADDR), [Command::Dial(ADDR)]);
+    assert_eq!(client.find(ADDR), [client.dial(ADDR)]);
 }
 
 // Stats
 
 #[test]
+fn stats_are_published_at_every_tick() {
+    let mut client = Client::with_default_config((1, 2));
+    let a = client.connect(&[0]);
+    client.unchoke(a);
+    client.deliver(a, (0, 0));
+    assert_eq!(client.published, []);
+    client.wait(3);
+    assert_eq!(client.published.len(), 3);
+    assert_eq!(client.published.last(), Some(&client.swarm.stats()));
+}
+
+#[test]
+fn the_last_piece_is_published_without_a_tick() {
+    let mut client = Client::with_default_config((2, 1));
+    let a = client.connect(&[0, 1]);
+    client.unchoke(a);
+    client.deliver(a, (0, 0));
+    client.deliver(a, (1, 0));
+    client.stored(0);
+    assert_eq!(client.published, []);
+    client.stored(1);
+    assert_eq!(client.published, [client.swarm.stats()]);
+    assert_eq!(client.published[0].phase(), Phase::Seeding);
+}
+
+#[test]
 fn stats_start_with_the_pieces_we_had() {
     // The last piece has 10 bytes
     let geometry = geometry(100, 4, &[310]);
-    let client = Client::with_geometry(geometry, &[0], SwarmConfig::default());
+    let client = Client::with_geometry(geometry, &[0], patient());
     let stats = client.swarm.stats();
     assert_eq!(
         stats,
@@ -1759,7 +2303,7 @@ fn stats_start_with_the_pieces_we_had() {
 #[test]
 fn nothing_is_left_once_the_last_piece_is_stored() {
     let geometry = geometry(100, 4, &[310]);
-    let mut client = Client::with_geometry(geometry, &[0, 1, 2], SwarmConfig::default());
+    let mut client = Client::with_geometry(geometry, &[0, 1, 2], patient());
     let a = client.connect(&[3]);
     client.unchoke(a);
     client.deliver(a, (3, 0));
@@ -1820,20 +2364,23 @@ fn rounded(bytes_per_second: f64) -> TransferRate {
 
 #[test]
 fn rates_are_summed_over_the_peers_we_have() {
-    let mut client = Client::with_default_config((1, 3));
+    let mut client = Client::new((2, 3), &[1], choking_at_every_tick());
     let rates = |client: &Client| {
         let stats = client.swarm.stats();
         (stats.download.rate, stats.upload.rate)
     };
     let block_size = data((0, 0)).len() as f64;
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
+    client.interested(a);
+    client.interested(b);
+    client.wake_after(Duration::ZERO);
     client.unchoke(a);
     client.unchoke(b);
     client.deliver(a, (0, 0));
     client.deliver(a, (0, 1));
     client.deliver(b, (0, 2));
-    client.uploaded(a, 100);
-    client.uploaded(b, 300);
+    client.upload(a, 1, 100);
+    client.upload(b, 1, 300);
     client.wait(2);
     assert_eq!(rates(&client), (rounded(1.5 * block_size), rounded(200.0)));
 
@@ -1860,13 +2407,15 @@ fn the_config_says_how_long_a_transfer_counts() {
     ] {
         let config = SwarmConfig {
             rate_window,
-            ..SwarmConfig::default()
+            ..choking_at_every_tick()
         };
-        let mut client = Client::new((1, 2), &[], config);
+        let mut client = Client::new((2, 2), &[1], config);
         let a = client.connect(&[0]);
+        client.interested(a);
+        client.wake_after(Duration::ZERO);
         client.unchoke(a);
         client.deliver(a, (0, 0));
-        client.uploaded(a, 1200);
+        client.upload(a, 1, 1200);
         for (wait, expected) in [(3, after_3_seconds), (1, after_4_seconds)] {
             client.wait(wait);
             let stats = client.swarm.stats();
@@ -1889,6 +2438,7 @@ fn late_events_of_an_ended_session_return_no_commands() {
         block: client.block((0, 0)),
         data: data((0, 0)),
     };
+    let range = client.range(WireRange::new(0, 0, 1));
     for message in [
         FromPeer::Unchoke,
         FromPeer::Choke,
@@ -1897,10 +2447,13 @@ fn late_events_of_an_ended_session_return_no_commands() {
         FromPeer::Have(client.piece(0)),
         FromPeer::Bitfield(client.pieces(&[0])),
         block,
+        FromPeer::Request(range),
+        FromPeer::Cancel(range),
+        FromPeer::KeepAlive,
     ] {
         assert_eq!(client.receive(a, message), []);
     }
-    assert_eq!(client.handle(Event::Uploaded { to: a, bytes: 1 }), []);
+    assert_eq!(client.handle(Event::Sent(a, 1)), []);
     assert_eq!(client.disconnect(a), []);
 
     // Nor do they count. Otherwise piece 1 would be the rarest.

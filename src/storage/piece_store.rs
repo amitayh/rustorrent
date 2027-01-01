@@ -404,7 +404,6 @@ mod tests {
                 write_size,
                 read_size: non_zero(read_size),
                 check_threads: non_zero(check_threads),
-                ..StorageConfig::default()
             };
             let folder = TempDir::new("store-config");
             let pieces = open_with(&info, folder.path(), config.clone());

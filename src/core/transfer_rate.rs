@@ -62,6 +62,23 @@ impl Ord for TransferRate {
     }
 }
 
+/// The highest rate at which bytes may go.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum MaxRate {
+    #[default]
+    Unlimited,
+    AtMost(TransferRate),
+}
+
+/// The highest rates in one direction: down or up.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Rates {
+    /// For all peers together
+    pub total: MaxRate,
+    /// For each peer by itself
+    pub per_peer: MaxRate,
+}
+
 /// Transfer rate over a sliding window of consecutive samples.
 ///
 /// Each sample is the amount transferred during one interval, and samples must

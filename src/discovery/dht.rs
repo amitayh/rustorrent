@@ -12,6 +12,7 @@ use tokio::task::spawn_blocking;
 use tokio_stream::StreamExt;
 
 use crate::core::Sha1;
+use crate::swarm::event::Event;
 
 /// Our node on the DHT. It starts with the first search, and is kept from one search to
 /// the next.
@@ -20,32 +21,25 @@ pub struct Node {
     info_hash: Id,
     /// Where we listen for peers
     port: u16,
-    found: mpsc::Sender<SocketAddr>,
     /// `None` before the first search, while a search has it, and after one that failed
     running: Mutex<Option<AsyncDht>>,
 }
 
 impl Node {
-    /// The peers that the node finds go into `found`.
-    pub fn new(
-        builder: DhtBuilder,
-        info_hash: Sha1,
-        port: u16,
-        found: mpsc::Sender<SocketAddr>,
-    ) -> Self {
+    pub fn new(builder: DhtBuilder, info_hash: Sha1, port: u16) -> Self {
         Self {
             builder,
             info_hash: Id::from(info_hash.0),
             port,
-            found,
             running: Mutex::new(None),
         }
     }
 
-    /// Announces us and searches once. Fails if it can't reach the DHT. The next search
-    /// starts a new node then, because a node resolves the bootstrap hosts only when it
-    /// starts. One that started offline would never reach the DHT.
-    pub async fn search(&self) -> Result<()> {
+    /// Announces us and searches once, and sends what it finds to `events`. Fails if it
+    /// can't reach the DHT. The next search starts a new node then, because a node resolves
+    /// the bootstrap hosts only when it starts. One that started offline would never reach
+    /// the DHT.
+    pub async fn search(&self, events: &mpsc::Sender<Event>) -> Result<()> {
         let running = self.running().take();
         let dht = match running {
             Some(dht) => dht,
@@ -70,7 +64,8 @@ impl Node {
         while let Some(peers) = results.next().await {
             info!("DHT discovered {} peer(s)", peers.len());
             for peer in peers {
-                if self.found.send(SocketAddr::from(peer)).await.is_err() {
+                let found = Event::PeerFound(SocketAddr::from(peer));
+                if events.send(found).await.is_err() {
                     return Ok(());
                 }
             }
@@ -111,28 +106,33 @@ mod tests {
         other
     }
 
-    /// A node that announces [`US`], and what it finds
-    fn searcher(builder: DhtBuilder) -> (Node, mpsc::Receiver<SocketAddr>) {
-        let (found_tx, found) = mpsc::channel(1000);
-        (Node::new(builder, INFO_HASH, US.port(), found_tx), found)
+    /// A node that announces [`US`]
+    fn searcher(builder: DhtBuilder) -> Node {
+        Node::new(builder, INFO_HASH, US.port())
     }
 
     /// Searches once, and returns what that finds. Some of it comes several times.
-    async fn search(
-        node: &Node,
-        found: &mut mpsc::Receiver<SocketAddr>,
-    ) -> Result<Vec<SocketAddr>> {
-        soon(node.search()).await?;
-        Ok(std::iter::from_fn(|| found.try_recv().ok()).collect())
+    async fn search(node: &Node) -> Result<Vec<SocketAddr>> {
+        let (events, mut found) = mpsc::channel(1000);
+        soon(node.search(&events)).await?;
+        let peer = |event| {
+            let Event::PeerFound(addr) = event else {
+                panic!("not a peer: {event:?}");
+            };
+            addr
+        };
+        Ok(std::iter::from_fn(|| found.try_recv().ok())
+            .map(peer)
+            .collect())
     }
 
     #[tokio::test]
     async fn finds_a_peer_and_announces_us() {
         let testnet = testnet();
         let other = announce_other(&testnet).await;
-        let (node, mut found) = searcher(node_of(&testnet));
+        let node = searcher(node_of(&testnet));
 
-        let peers = search(&node, &mut found).await.unwrap();
+        let peers = search(&node).await.unwrap();
 
         assert!(peers.contains(&OTHER.into()), "{peers:?}");
         let mut announced = other.get_peers(Id::from(INFO_HASH.0));
@@ -153,8 +153,8 @@ mod tests {
         let port = unused_udp_port();
         let mut builder = node_of(&testnet);
         builder.port(port);
-        let (node, mut found) = searcher(builder);
-        let peers = search(&node, &mut found).await.unwrap();
+        let node = searcher(builder);
+        let peers = search(&node).await.unwrap();
         assert!(peers.contains(&US.into()), "{peers:?}");
 
         // A node that was dropped lets go of its port within 50 ms. With the port taken,
@@ -164,7 +164,7 @@ mod tests {
         assert!(taken.is_err(), "the node is gone");
         announce_other(&testnet).await;
 
-        let peers = search(&node, &mut found).await.unwrap();
+        let peers = search(&node).await.unwrap();
         assert!(peers.contains(&OTHER.into()), "{peers:?}");
     }
 
@@ -180,14 +180,14 @@ mod tests {
             .bind_address(Ipv4Addr::LOCALHOST)
             .port(port)
             .request_timeout(Duration::from_millis(300));
-        let (node, mut found) = searcher(builder);
+        let node = searcher(builder);
 
-        let error = search(&node, &mut found).await.unwrap_err().to_string();
+        let error = search(&node).await.unwrap_err().to_string();
         assert!(error.contains("in use"), "{error}");
 
         // What a node is like when it starts offline
         drop(held);
-        let error = search(&node, &mut found).await.unwrap_err().to_string();
+        let error = search(&node).await.unwrap_err().to_string();
         assert!(error.contains("failed to bootstrap"), "{error}");
         udp_port_is_free(port).await;
 
@@ -199,7 +199,7 @@ mod tests {
             .port(entry.port())
             .build()
             .expect("no entry point");
-        let peers = search(&node, &mut found).await.unwrap();
+        let peers = search(&node).await.unwrap();
         assert!(peers.contains(&US.into()), "{peers:?}");
     }
 
@@ -210,8 +210,8 @@ mod tests {
         let mut builder = node_of(&testnet);
         builder.port(port);
         // There is room for one address, and every node of the testnet sends some
-        let (found_tx, found) = mpsc::channel(1);
-        let node = Node::new(builder, INFO_HASH, US.port(), found_tx);
+        let (events, found) = mpsc::channel(1);
+        let node = searcher(builder);
 
         let something_found = async {
             while found.is_empty() {
@@ -219,7 +219,7 @@ mod tests {
             }
         };
         tokio::select! {
-            ended = node.search() => panic!("it ended: {ended:?}"),
+            ended = node.search(&events) => panic!("it ended: {ended:?}"),
             () = soon(something_found) => {}
         }
 

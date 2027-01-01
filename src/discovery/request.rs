@@ -1,5 +1,5 @@
 use crate::core::{PeerId, Sha1};
-use crate::swarm::event::AnnounceEvent;
+use crate::swarm::event::{AnnounceEvent, TrackerToken};
 
 #[derive(Debug)]
 pub struct AnnounceRequest {
@@ -15,5 +15,6 @@ pub struct AnnounceRequest {
     /// in the torrent.
     pub left: u64,
     pub event: Option<AnnounceEvent>,
-    pub tracker_id: Option<Vec<u8>>,
+    /// The "tracker id" of the protocol
+    pub token: Option<TrackerToken>,
 }

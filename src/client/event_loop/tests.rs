@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, Cursor};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
@@ -18,7 +19,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::Framed;
 
 use super::*;
-use crate::client::config::ConnectionConfig;
+use crate::client::config::NetworkConfig;
 use crate::core::{MaxRate, PeerId, Sha1, TransferRate};
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, soon, test_metainfo as one_file,
@@ -26,8 +27,9 @@ use crate::fixtures::{
 };
 use crate::message::{Message, MessageCodec, WireRange};
 use crate::metainfo::{FileEntry, Visibility};
-use crate::swarm::config::SwarmConfig;
-use crate::swarm::event::TrackerIds;
+use crate::swarm::config::{ConnectConfig, SwarmConfig, UploadConfig};
+use crate::swarm::event::{self, Progress, TrackerId, TrackerIds, TrackerToken};
+use crate::swarm::stats::Phase;
 use crate::transport::Tcp;
 
 /// Short, so that no test waits long for a tick
@@ -56,9 +58,12 @@ fn folder_with_alice() -> TempDir {
 /// Ticks and unchokes often
 fn config(folder: &TempDir) -> Config {
     Config {
-        tick_interval: TICK,
         swarm: SwarmConfig {
-            choking_interval: TICK,
+            tick_interval: TICK,
+            uploading: UploadConfig {
+                choking_interval: TICK,
+                ..UploadConfig::default()
+            },
             ..SwarmConfig::default()
         },
         ..Config::new(folder.path().into())
@@ -94,10 +99,11 @@ fn pieces_on_disk(folder: &TempDir) -> Vec<usize> {
 }
 
 /// Trackers and a DHT that the test plays: it gets every announce and every search, and
-/// answers them.
+/// answers them. A search also passes on the addresses that the test sends to it.
 struct FakeDiscovery {
     announces: UnboundedSender<Announce>,
     searches: UnboundedSender<Search>,
+    found: tokio::sync::Mutex<mpsc::Receiver<SocketAddr>>,
 }
 
 /// An announce in progress. Dropping `reply` makes it panic. No other test may drop one,
@@ -107,7 +113,17 @@ struct Announce {
     tracker: TrackerId,
     event: Option<AnnounceEvent>,
     progress: Progress,
-    reply: oneshot::Sender<Result<Duration>>,
+    token: Option<TrackerToken>,
+    reply: oneshot::Sender<Result<AnnounceResponse>>,
+}
+
+/// The tracker wants no other announce during the test.
+fn answer(token: Option<TrackerToken>) -> AnnounceResponse {
+    AnnounceResponse {
+        interval: NEVER,
+        token,
+        ..AnnounceResponse::default()
+    }
 }
 
 /// Ends a search. Dropping it makes the search panic.
@@ -120,7 +136,7 @@ struct Asked {
 }
 
 impl FakeDiscovery {
-    fn new() -> (Self, Asked) {
+    fn new(found: mpsc::Receiver<SocketAddr>) -> (Self, Asked) {
         let (announces, announces_rx) = mpsc::unbounded_channel();
         let (searches, searches_rx) = mpsc::unbounded_channel();
         let asked = Asked {
@@ -131,34 +147,51 @@ impl FakeDiscovery {
             Self {
                 announces,
                 searches,
+                found: tokio::sync::Mutex::new(found),
             },
             asked,
         )
     }
+
+    /// Never ends by itself
+    async fn pass_on(&self, events: &mpsc::Sender<Event>) -> Result<()> {
+        let mut found = self.found.lock().await;
+        while let Some(addr) = found.recv().await {
+            events.send(Event::PeerFound(addr)).await?;
+        }
+        std::future::pending().await
+    }
 }
 
 impl Discovery for FakeDiscovery {
-    async fn announce(
-        &self,
-        tracker: TrackerId,
-        event: Option<AnnounceEvent>,
-        progress: Progress,
-    ) -> Result<Duration> {
+    async fn announce(&self, announce: event::Announce) -> Result<AnnounceResponse> {
+        let event::Announce {
+            tracker,
+            event,
+            progress,
+            token,
+            timeout: _,
+        } = announce;
         let (reply, answer) = oneshot::channel();
         let announce = Announce {
             tracker,
             event,
             progress,
+            token,
             reply,
         };
         let _ = self.announces.send(announce);
         answer.await.expect("the test dropped the announce")
     }
 
-    async fn search_dht(&self) -> Result<()> {
+    async fn search_dht(&self, events: &mpsc::Sender<Event>) -> Result<()> {
         let (reply, answer) = oneshot::channel();
-        let _ = self.searches.send(reply);
-        answer.await.expect("the test dropped the search")
+        // Keeps `reply` when no test answers the searches, so this one goes on
+        let _unanswered = self.searches.send(reply);
+        tokio::select! {
+            answered = answer => answered.expect("the test dropped the search"),
+            ended = self.pass_on(events) => ended,
+        }
     }
 }
 
@@ -174,6 +207,14 @@ fn no_sources() -> PeerSources {
     }
 }
 
+/// No trackers, and a DHT
+fn dht_only() -> PeerSources {
+    PeerSources {
+        visibility: Visibility::Public,
+        ..no_sources()
+    }
+}
+
 /// [`run`] with peers only from `found`
 async fn run_without_sources(
     torrent: OpenTorrent,
@@ -182,18 +223,9 @@ async fn run_without_sources(
     stats: watch::Sender<Stats>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let (discovery, _) = FakeDiscovery::new();
+    let (discovery, _) = FakeDiscovery::new(found);
     let discovery = Arc::new(discovery);
-    run(
-        torrent,
-        transport,
-        discovery,
-        no_sources(),
-        found,
-        stats,
-        stop,
-    )
-    .await
+    run(torrent, transport, discovery, dht_only(), stats, stop).await
 }
 
 /// The event loop of a client, in a task
@@ -207,8 +239,10 @@ struct RunningLoop<T> {
 
 impl<T: Transport> RunningLoop<T> {
     fn start(torrent: OpenTorrent, transport: T) -> Self {
-        let (client, _) = Self::with_sources(torrent, transport, no_sources());
-        client
+        let (found, found_rx) = mpsc::channel(8);
+        // Drops [`Asked`] before the loop starts. If a search came first, it would panic.
+        let (discovery, _) = FakeDiscovery::new(found_rx);
+        Self::spawn(torrent, transport, dht_only(), discovery, found)
     }
 
     fn with_trackers(
@@ -225,18 +259,26 @@ impl<T: Transport> RunningLoop<T> {
     }
 
     fn with_dht(torrent: OpenTorrent, transport: T) -> (Self, UnboundedReceiver<Search>) {
-        let sources = PeerSources {
-            visibility: Visibility::Public,
-            ..no_sources()
-        };
-        let (client, asked) = Self::with_sources(torrent, transport, sources);
+        let (client, asked) = Self::with_sources(torrent, transport, dht_only());
         (client, asked.searches)
     }
 
     fn with_sources(torrent: OpenTorrent, transport: T, sources: PeerSources) -> (Self, Asked) {
-        let transport = Arc::new(transport);
-        let (discovery, asked) = FakeDiscovery::new();
         let (found, found_rx) = mpsc::channel(8);
+        let (discovery, asked) = FakeDiscovery::new(found_rx);
+        let client = Self::spawn(torrent, transport, sources, discovery, found);
+        (client, asked)
+    }
+
+    /// `discovery` finds what is sent to `found`.
+    fn spawn(
+        torrent: OpenTorrent,
+        transport: T,
+        sources: PeerSources,
+        discovery: FakeDiscovery,
+        found: mpsc::Sender<SocketAddr>,
+    ) -> Self {
+        let transport = Arc::new(transport);
         let (stats_tx, stats) = watch::channel(torrent.stats());
         let stop = CancellationToken::new();
         let running = tokio::spawn({
@@ -248,7 +290,6 @@ impl<T: Transport> RunningLoop<T> {
                     Arc::clone(&transport),
                     Arc::clone(&discovery),
                     sources,
-                    found_rx,
                     stats_tx,
                     stop,
                 )
@@ -261,14 +302,13 @@ impl<T: Transport> RunningLoop<T> {
                 result
             }
         });
-        let client = Self {
+        Self {
             transport,
             found,
             stats,
             stop,
             running,
-        };
-        (client, asked)
+        }
     }
 
     async fn find(&self, addr: SocketAddr) {
@@ -557,7 +597,8 @@ async fn two_seeders_together_keep_to_the_total_download_limit() {
     let mut config = config(&folder);
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
-    config.rates.download.total = MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
+    config.swarm.downloading.rates.total =
+        MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
     let time = time_with_two_others(config, [folder_with_alice(), folder_with_alice()]).await;
     assert!(time >= SECOND, "{time:?}");
 }
@@ -568,8 +609,30 @@ async fn two_leechers_together_keep_to_the_total_upload_limit() {
     let mut config = config(&seeder_folder);
     // They take the text twice. The first 150,000 bytes are free, and so is the last
     // block, which has 16,384 at most. The other 174,810 take 1.2 seconds.
-    config.rates.upload.total = MaxRate::AtMost(TransferRate::from_bytes_per_second(150_000));
+    config.swarm.uploading.rates.total =
+        MaxRate::AtMost(TransferRate::from_bytes_per_second(150_000));
     let time = time_with_two_others(config, [folder(), folder()]).await;
+    assert!(time >= SECOND, "{time:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limited_download_needs_no_tick() {
+    let (seeder_folder, leecher_folder) = (folder_with_alice(), folder());
+    let network = Network::default();
+    let (seeder, node) = (network.join(1), network.join(2));
+    let addr = seeder.addr;
+    let seeder = RunningLoop::start(open(&one_file(), config(&seeder_folder)), seeder);
+    let mut limited = config(&leecher_folder);
+    limited.swarm.tick_interval = NEVER;
+    // The first 65,536 bytes are free, and so is the last block, which has 16,384 at
+    // most. The other 88,677 take 1.3 seconds.
+    limited.swarm.downloading.rates.total =
+        MaxRate::AtMost(TransferRate::from_bytes_per_second(64 * 1024));
+    let leecher = RunningLoop::start(open(&one_file(), limited), node);
+
+    let started = Instant::now();
+    download(seeder, addr, leecher).await;
+    let time = started.elapsed();
     assert!(time >= SECOND, "{time:?}");
 }
 
@@ -579,7 +642,7 @@ async fn a_lost_peer_that_still_listens_is_dialed_again() {
     let network = Network::default();
     let node = network.join(1);
     let mut config = config(&folder);
-    config.swarm.first_redial = TICK;
+    config.swarm.connecting.first_redial = TICK;
     let mut client = RunningLoop::start(open(&one_file(), config), network.join(2));
 
     client.find(node.addr).await;
@@ -657,10 +720,8 @@ async fn downloads_from_a_peer(config: Config) {
 #[tokio::test]
 async fn seeding_is_published_without_a_tick() {
     let folder = folder();
-    let config = Config {
-        tick_interval: Duration::MAX,
-        ..config(&folder)
-    };
+    let mut config = config(&folder);
+    config.swarm.tick_interval = Duration::MAX;
     downloads_from_a_peer(config).await;
 }
 
@@ -668,7 +729,7 @@ async fn seeding_is_published_without_a_tick() {
 async fn any_number_of_pieces_may_be_stored_at_the_same_time() {
     let folder = folder();
     let mut config = config(&folder);
-    config.storage.max_concurrent_stores = NonZeroUsize::MAX;
+    config.swarm.downloading.max_concurrent_stores = NonZeroUsize::MAX;
     downloads_from_a_peer(config).await;
 }
 
@@ -676,7 +737,7 @@ async fn any_number_of_pieces_may_be_stored_at_the_same_time() {
 async fn any_number_of_connections_may_be_open() {
     let folder = folder();
     let mut config = config(&folder);
-    config.connections.max_connections = NonZeroUsize::MAX;
+    config.swarm.connecting.max_connections = NonZeroUsize::MAX;
     downloads_from_a_peer(config).await;
 }
 
@@ -733,7 +794,7 @@ async fn a_peer_that_dials_us_has_to_shake_hands_in_time() {
     let node = network.join(1);
     let addr = node.addr;
     let config = config(&folder);
-    let limit = config.connections.connect_timeout;
+    let limit = config.swarm.connecting.connect_timeout;
     let client = RunningLoop::start(open(&one_file(), config), node);
 
     let mut silent = network.join(2).dial(addr).await.unwrap();
@@ -751,7 +812,7 @@ fn crowded(folder: &TempDir, network: &Network, max: usize) -> (RunningLoop<Node
     let node = network.join(1);
     let addr = node.addr;
     let mut config = config(folder);
-    config.connections.max_connections = NonZeroUsize::new(max).unwrap();
+    config.swarm.connecting.max_connections = NonZeroUsize::new(max).unwrap();
     let client = RunningLoop::start(open(&one_file(), config), node);
     (client, addr)
 }
@@ -827,7 +888,7 @@ async fn a_peer_takes_up_room_until_its_handshake_fails() {
     assert_refused(&network.join(3), addr).await;
 
     let mut received = Vec::new();
-    let connect_timeout = ConnectionConfig::default().connect_timeout;
+    let connect_timeout = ConnectConfig::default().connect_timeout;
     let hung_up = timeout(connect_timeout + SECOND, silent.read_to_end(&mut received));
     hung_up.await.expect("the client still waits").unwrap();
 
@@ -842,10 +903,10 @@ async fn a_dial_waits_for_room() {
     let (us, found) = (network.join(1), network.join(2));
     let addr = us.addr;
     let mut config = config(&folder);
-    config.connections.max_connections = NonZeroUsize::MIN;
+    config.swarm.connecting.max_connections = NonZeroUsize::MIN;
     // An address that fails once is not dialed again
-    config.swarm.max_failed_dials = NonZeroU32::MIN;
-    let connect_timeout = config.connections.connect_timeout;
+    config.swarm.connecting.max_failed_dials = NonZeroU32::MIN;
+    let connect_timeout = config.swarm.connecting.connect_timeout;
     let client = RunningLoop::start(open(&one_file(), config), us);
 
     let first = Peer::dial(&network.join(3), addr).await;
@@ -939,7 +1000,7 @@ async fn is_dialed_again(dial: Dial, time: Duration) {
     let folder = folder();
     let (dialed, mut dials) = mpsc::unbounded_channel();
     let config = config(&folder);
-    let first_redial = config.swarm.first_redial;
+    let first_redial = config.swarm.connecting.first_redial;
     let client = RunningLoop::start(open(&one_file(), config), Dialer { dial, dialed });
     let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
 
@@ -1037,7 +1098,7 @@ async fn accepts_after(fail: Failure) {
         calls: Arc::clone(&calls),
     };
     let mut config = config(&folder);
-    config.connections.accept_retry = 2 * SECOND;
+    config.network.accept_retry = 2 * SECOND;
     let client = RunningLoop::start(open(&one_file(), config), transport);
 
     let mut peer = Peer::dial(&network.join(2), addr).await;
@@ -1105,7 +1166,7 @@ impl Greeter {
         let node = network.join(1);
         let addr = node.addr;
         let mut config = config(folder);
-        config.connections.connect_timeout = connect_timeout;
+        config.swarm.connecting.connect_timeout = connect_timeout;
         let client = RunningLoop::start(open(&one_file(), config), Greeted(node));
         Self {
             network,
@@ -1164,7 +1225,7 @@ async fn ends_only_its_connection(byte: u8) {
     let mut stream = greeter.dial().await;
     stream.write_u8(byte).await.unwrap();
 
-    let accept_retry = ConnectionConfig::default().accept_retry;
+    let accept_retry = NetworkConfig::default().accept_retry;
     greeter.serves_others_within(accept_retry).await;
 
     let mut received = Vec::new();
@@ -1201,8 +1262,8 @@ async fn blocks_that_wait_when_a_tick_is_late_came_in_time() {
     let node = network.join(1);
     let mut config = Config::new(folder.path().into());
     // So that the client has no other reason to send something
-    config.session.keep_alive_interval = NEVER;
-    let stall_timeout = config.swarm.stall_timeout;
+    config.swarm.connecting.keep_alive_interval = NEVER;
+    let stall_timeout = config.swarm.downloading.stall_timeout;
     let torrent = open(&one_file(), config);
     let (stats, _) = watch::channel(torrent.stats());
     let (found, found_rx) = mpsc::channel(1);
@@ -1239,7 +1300,6 @@ async fn missed_ticks_are_not_made_up_for() {
     let folder = folder();
     let torrent = open(&one_file(), Config::new(folder.path().into()));
     let (stats, mut published) = watch::channel(torrent.stats());
-    // Nobody looks for peers any more, which is no reason to end
     let (_, found) = mpsc::channel(1);
     let transport = Arc::new(Network::default().join(1));
     let stop = CancellationToken::new();
@@ -1317,7 +1377,7 @@ fn stopping_waits_for_the_complete_pieces() {
         let folder = folder();
         let disk = SlowDisk::occupy().await;
         let mut config = config(&folder);
-        config.storage.max_concurrent_stores = NonZeroUsize::MIN;
+        config.swarm.downloading.max_concurrent_stores = NonZeroUsize::MIN;
         let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
 
         client.stop.cancel();
@@ -1338,7 +1398,7 @@ fn only_so_many_pieces_are_stored_at_the_same_time() {
         let disk = SlowDisk::occupy().await;
         let two = NonZeroUsize::new(2).unwrap();
         let mut config = config(&folder);
-        config.storage.max_concurrent_stores = two;
+        config.swarm.downloading.max_concurrent_stores = two;
         let (mut client, _peer) = disk.holds_up(&one_file(), config).await;
 
         // Such as the read of an upload. It waits for no more than two pieces.
@@ -1372,7 +1432,7 @@ fn a_piece_that_cant_be_written_ends_the_client() {
         let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
         let mut config = config(&folder);
-        config.storage.max_concurrent_stores = NonZeroUsize::MIN;
+        config.swarm.downloading.max_concurrent_stores = NonZeroUsize::MIN;
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
         // The disk gets to one piece, and then it hangs
@@ -1400,7 +1460,7 @@ fn a_write_that_fails_after_the_stop_is_returned() {
         let folder = TempDir::with_read_only_part("event-loop");
         let disk = SlowDisk::occupy().await;
         let mut config = config(&folder);
-        config.storage.max_concurrent_stores = NonZeroUsize::MIN;
+        config.swarm.downloading.max_concurrent_stores = NonZeroUsize::MIN;
         let (client, mut peer) = disk.holds_up(&three_files(), config).await;
 
         client.stop.cancel();
@@ -1428,7 +1488,7 @@ fn dropping_it_leaves_no_piece_for_later() {
         let disk = SlowDisk::occupy().await;
         let two = NonZeroUsize::new(2).unwrap();
         let mut config = config(&folder);
-        config.storage.max_concurrent_stores = two;
+        config.swarm.downloading.max_concurrent_stores = two;
         let (mut client, mut peer) = disk.holds_up(&one_file(), config).await;
 
         client.running.abort();
@@ -1447,11 +1507,9 @@ async fn blocks_that_wait_when_it_stops_are_stored() {
     let folder = folder();
     let network = Network::default();
     let node = network.join(1);
+    let mut config = config(&folder);
     // A tick would handle all that waits, before the client looks at `stop`
-    let config = Config {
-        tick_interval: NEVER,
-        ..config(&folder)
-    };
+    config.swarm.tick_interval = NEVER;
     let torrent = open(&one_file(), config);
     let (stats, published) = watch::channel(torrent.stats());
     let (found, found_rx) = mpsc::channel(1);
@@ -1502,7 +1560,7 @@ async fn stopping_doesnt_wait_for_busy_peers() {
     let node = network.join(1);
     let addr = node.addr;
     let torrent = open(&one_file(), config(&folder));
-    let (stats, published) = watch::channel(torrent.stats());
+    let (stats, mut published) = watch::channel(torrent.stats());
     let (_found, found) = mpsc::channel(1);
     let stop = CancellationToken::new();
     let mut running = pin!(run_without_sources(
@@ -1524,18 +1582,32 @@ async fn stopping_doesnt_wait_for_busy_peers() {
         };
         peers.push(meanwhile(running.as_mut(), connecting).await);
     }
+    // The connections to these have room for 8 of the blocks, and their sessions have the
+    // other 4
+    const BLOCK: usize = 30 * 1024;
+    let (busy, uploading) = peers.split_first_mut().unwrap();
+    for peer in &mut *uploading {
+        for index in 0..12 {
+            let block = WireRange::new(index % 5, index, BLOCK);
+            peer.send(Message::Request(block)).await;
+        }
+    }
+    let sent = async {
+        let uploaded = (2 * 8 * BLOCK) as u64;
+        let sent = published.wait_for(|stats| stats.upload.bytes == uploaded);
+        soon(sent).await.unwrap();
+        sleep(5 * TICK).await;
+    };
+    meanwhile(running.as_mut(), sent).await;
     // From here on, nobody handles events. The first peer sends more than fit in
     // the queue.
-    let (busy, uploading) = peers.split_first_mut().unwrap();
     for _ in 0..2 * EVENTS_BUFFER {
         busy.send(Message::Interested).await;
     }
     sleep(5 * TICK).await;
     // The sessions of the others have uploads to report, and no room for that
     for peer in uploading {
-        for piece in 0..5 {
-            let block = WireRange::new(piece, 0, 16 * 1024);
-            peer.send(Message::Request(block)).await;
+        for _ in 0..12 {
             assert!(matches!(peer.received().await, Message::Block { .. }));
         }
     }
@@ -1545,7 +1617,39 @@ async fn stopping_doesnt_wait_for_busy_peers() {
 
     let stats = published.borrow();
     assert_eq!(stats.connected_peers, 0);
-    assert_eq!(stats.upload.bytes, 2 * 5 * 16 * 1024);
+    assert_eq!(stats.upload.bytes, (2 * 12 * BLOCK) as u64);
+}
+
+#[tokio::test]
+async fn a_block_that_cannot_be_read_does_not_end_the_session() {
+    let folder = folder_with_alice();
+    let network = Network::default();
+    let node = network.join(1);
+    let addr = node.addr;
+    let client = RunningLoop::start(open(&one_file(), config(&folder)), node);
+    let mut peer = Peer::dial(&network.join(2), addr).await;
+    peer.send(Message::Interested).await;
+    while peer.received().await != Message::Unchoke {}
+
+    // Only the first piece is left
+    let file = File::options().write(true).open(folder.path().join(ALICE));
+    file.unwrap().set_len(PIECE_LENGTH as u64).unwrap();
+    // More than are read at once
+    for offset in 0..10 {
+        let gone = WireRange::new(1, offset, 1000);
+        peer.send(Message::Request(gone)).await;
+    }
+    let there = WireRange::new(0, 0, 1000);
+    peer.send(Message::Request(there)).await;
+    let block = Message::Block {
+        piece: 0,
+        offset: 0,
+        data: alice()[..1000].to_vec().into(),
+    };
+    assert_eq!(peer.received().await, block);
+
+    let stats = client.stop().await;
+    assert_eq!(stats.upload.bytes, 1000);
 }
 
 /// A client with a session and with two unfinished handshakes: one with a peer that
@@ -1555,7 +1659,7 @@ async fn busy_client(folder: &TempDir) -> (RunningLoop<Node>, Peer, [DuplexStrea
     let node = network.join(1);
     let addr = node.addr;
     let mut config = config(folder);
-    config.connections.connect_timeout = NEVER;
+    config.swarm.connecting.connect_timeout = NEVER;
     let mut client = RunningLoop::start(open(&one_file(), config), node);
 
     let (other, silent) = (network.join(2), network.join(3));
@@ -1584,13 +1688,61 @@ async fn stopping_ends_sessions_and_handshakes() {
     assert_hung_up(peer, silent).await;
 }
 
+/// A [`Node`] whose dials never end
+struct Unreachable {
+    node: Node,
+    dialed: UnboundedSender<SocketAddr>,
+}
+
+impl Transport for Unreachable {
+    type Incoming = DuplexStream;
+    type Stream = DuplexStream;
+
+    async fn dial(&self, addr: SocketAddr) -> io::Result<DuplexStream> {
+        self.dialed.send(addr).unwrap();
+        std::future::pending().await
+    }
+
+    async fn accept(&self) -> io::Result<Dialed> {
+        self.node.accept().await
+    }
+
+    async fn complete(&self, incoming: DuplexStream) -> io::Result<DuplexStream> {
+        self.node.complete(incoming).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hang_up_ends_a_dial_and_a_handshake() {
+    let folder = folder();
+    let network = Network::default();
+    let (node, silent) = (network.join(1), network.join(2));
+    let addr = node.addr;
+    let (dialed, mut dials) = mpsc::unbounded_channel();
+    let transport = Unreachable { node, dialed };
+    let client = RunningLoop::start(open(&one_file(), config(&folder)), transport);
+    let mut dialed_us = silent.dial(addr).await.unwrap();
+    client.find(silent.addr).await;
+    assert_eq!(soon(dials.recv()).await, Some(silent.addr));
+    // Until the client has accepted the other one
+    sleep(SECOND).await;
+
+    let stopping = Instant::now();
+    client.stop().await;
+    let mut received = Vec::new();
+    soon(dialed_us.read_to_end(&mut received)).await.unwrap();
+    // Less than what is left of the time to connect
+    let waited = stopping.elapsed();
+    assert!(waited < SECOND, "{waited:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn stopping_dials_nobody_in_the_place_of_a_peer() {
     let folder = folder();
     let network = Network::default();
     let (node, other) = (network.join(1), network.join(2));
     let mut config = config(&folder);
-    config.swarm.max_peers = NonZeroUsize::MIN;
+    config.swarm.connecting.max_peers = NonZeroUsize::MIN;
     let client = RunningLoop::start(open(&one_file(), config), network.join(3));
 
     client.find(node.addr).await;
@@ -1640,7 +1792,7 @@ async fn announces_at_the_start_and_after_the_interval() {
     let folder = folder();
     let [tracker] = trackers();
     let mut config = config(&folder);
-    config.tick_interval = SECOND;
+    config.swarm.tick_interval = SECOND;
     config.swarm.announcing.first_retry = SECOND;
     let node = Network::default().join(1);
     let torrent = open(&one_file(), config);
@@ -1653,12 +1805,98 @@ async fn announces_at_the_start_and_after_the_interval() {
     assert_eq!(first.event, Some(AnnounceEvent::Started));
     assert_eq!(first.progress.left, ALICE_SIZE as u64);
     let answered = Instant::now();
-    first.reply.send(Ok(5 * SECOND)).unwrap();
+    let response = AnnounceResponse {
+        interval: 5 * SECOND,
+        ..AnnounceResponse::default()
+    };
+    first.reply.send(Ok(response)).unwrap();
 
     let second = soon(announces.recv()).await.unwrap();
     assert!(answered.elapsed() >= 5 * SECOND, "it came early");
     assert_eq!((second.tracker, second.event), (tracker, None));
+
+    client.stop.cancel();
+    let last = soon(announces.recv()).await.unwrap();
+    last.reply.send(Ok(answer(None))).unwrap();
     client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_waits_until_the_trackers_are_told() {
+    let log = Log::start();
+    let folder = folder();
+    let [a, b] = trackers();
+    let node = Network::default().join(1);
+    let torrent = open(&one_file(), config(&folder));
+    let groups = vec![vec![a], vec![b]];
+    let (mut client, mut announces) = RunningLoop::with_trackers(torrent, node, groups);
+    let tokens = [b"for a", b"for b"].map(|token| Some(TrackerToken(token.to_vec())));
+    for token in &tokens {
+        let first = soon(announces.recv()).await.unwrap();
+        first.reply.send(Ok(answer(token.clone()))).unwrap();
+    }
+    // Until the client knows the answers
+    sleep(SECOND).await;
+
+    client.stop.cancel();
+    let [last_of_a, last_of_b] = [
+        soon(announces.recv()).await.unwrap(),
+        soon(announces.recv()).await.unwrap(),
+    ];
+    for (last, tracker, token) in [(&last_of_a, a, &tokens[0]), (&last_of_b, b, &tokens[1])] {
+        assert_eq!(last.tracker, tracker);
+        assert_eq!(last.event, Some(AnnounceEvent::Stopped));
+        assert_eq!(last.token, *token);
+    }
+
+    last_of_a.reply.send(Ok(answer(None))).unwrap();
+    let ended = timeout(SECOND, &mut client.running).await;
+    assert!(ended.is_err(), "one tracker has not answered");
+    let failure = "this failure at the end";
+    last_of_b.reply.send(Err(anyhow!(failure))).unwrap();
+    client.stop().await;
+    assert_eq!(log.levels_of(failure), [Level::Error]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_there_when_it_stops_still_counts() {
+    let folder = folder();
+    let [tracker] = trackers();
+    let node = Network::default().join(1);
+    let torrent = open(&one_file(), config(&folder));
+    let (client, mut announces) = RunningLoop::with_trackers(torrent, node, vec![vec![tracker]]);
+    let first = soon(announces.recv()).await.unwrap();
+    let token = Some(TrackerToken(b"abc".to_vec()));
+
+    // No `await` between the two. The loop runs first, and the task of the announce then
+    // finds both the answer and that it has to end.
+    client.stop.cancel();
+    first.reply.send(Ok(answer(token.clone()))).unwrap();
+
+    let last = soon(announces.recv()).await.expect("it was not told");
+    assert_eq!(
+        (last.event, last.token),
+        (Some(AnnounceEvent::Stopped), token)
+    );
+    last.reply.send(Ok(answer(None))).unwrap();
+    client.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_does_not_wait_for_a_tracker_that_never_answers() {
+    let folder = folder();
+    let [tracker] = trackers();
+    let node = Network::default().join(1);
+    let torrent = open(&one_file(), config(&folder));
+    let (client, mut announces) = RunningLoop::with_trackers(torrent, node, vec![vec![tracker]]);
+    let _unanswered = soon(announces.recv()).await.unwrap();
+
+    let stopping = Instant::now();
+    client.stop().await;
+
+    let waited = stopping.elapsed();
+    assert!(waited < SECOND, "{waited:?}");
+    assert!(announces.recv().await.is_none(), "it heard of the end");
 }
 
 #[tokio::test(start_paused = true)]

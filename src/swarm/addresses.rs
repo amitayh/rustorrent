@@ -48,10 +48,15 @@ impl Addresses {
         }
     }
 
+    /// Whether no more addresses are taken
+    pub fn is_full(&self) -> bool {
+        self.known.len() >= self.max_addresses.get()
+    }
+
     /// A peer may be at `addr`, and has no session. Returns whether the address is new
     /// here. If it is not, or if the list is full, nothing changes.
     pub fn insert(&mut self, now: Instant, addr: SocketAddr) -> bool {
-        if self.known.len() >= self.max_addresses.get() {
+        if self.is_full() {
             return false;
         }
         match self.known.entry(addr) {
@@ -103,31 +108,23 @@ impl Addresses {
         self.known.remove(&addr);
     }
 
-    /// Returns the addresses to dial now: those that have been due for the longest, but
-    /// only so many that at most `max_dials` are in progress together. This goes over
-    /// all addresses, so it is not for every event.
-    pub fn dial(&mut self, now: Instant, max_dials: usize) -> Vec<SocketAddr> {
-        let mut in_progress = 0;
+    /// Returns the addresses to dial now: those that have been due for the longest, and
+    /// at most `max` of them. This goes over all addresses, so it is not for every event.
+    pub fn dial(&mut self, now: Instant, max: usize) -> Vec<SocketAddr> {
         let mut waiting = Vec::new();
         for (addr, address) in &mut self.known {
             match address.state {
                 State::Waiting { due } if due <= now => waiting.push((due, *addr, address)),
-                State::Waiting { due: _ } | State::Connected { since: _ } => {}
-                State::Dialing => in_progress += 1,
+                State::Waiting { due: _ } | State::Dialing | State::Connected { since: _ } => {}
             }
         }
         waiting.sort_unstable_by_key(|(due, addr, _)| (*due, *addr));
-        waiting.truncate(max_dials.saturating_sub(in_progress));
+        waiting.truncate(max);
         let mut to_dial = Vec::with_capacity(waiting.len());
         for (_, addr, address) in waiting {
             address.state = State::Dialing;
             to_dial.push(addr);
         }
         to_dial
-    }
-
-    /// Forgets all addresses, so that nobody is dialed any more.
-    pub fn clear(&mut self) {
-        self.known.clear();
     }
 }

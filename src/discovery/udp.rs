@@ -116,7 +116,7 @@ fn read_announce(mut answer: Bytes, tracker: SocketAddr) -> Result<AnnounceRespo
     };
     Ok(AnnounceResponse {
         interval: Duration::from_secs(interval.into()),
-        tracker_id: None,
+        token: None,
         peers,
         skipped_peers: 0,
     })
@@ -223,7 +223,7 @@ mod tests {
             downloaded: 20,
             left: 0x01_0000_0000,
             event: Some(AnnounceEvent::Started),
-            tracker_id: None,
+            token: None,
         }
     }
 
@@ -341,7 +341,7 @@ mod tests {
     fn expected_response(peers: [&str; 2]) -> AnnounceResponse {
         AnnounceResponse {
             interval: Duration::from_secs(600),
-            tracker_id: None,
+            token: None,
             peers: peers.map(|peer| peer.parse().unwrap()).to_vec(),
             skipped_peers: 0,
         }

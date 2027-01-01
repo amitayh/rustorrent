@@ -1,10 +1,8 @@
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::core::{PeerId, Rates};
+use crate::core::PeerId;
 use crate::discovery::config::TrackerConfig;
-use crate::session::config::SessionConfig;
 use crate::storage::config::StorageConfig;
 use crate::swarm::config::SwarmConfig;
 
@@ -21,18 +19,10 @@ pub struct Config {
     /// each takes the other for itself. A clone of a `Config` has the same id, so give it
     /// a new one with [`PeerId::random`].
     pub peer_id: PeerId,
-    /// How often the stats are published. The times in `swarm` are only as exact
-    /// as this. With 0, [`Client::start`](crate::Client::start) returns an error.
-    /// `Duration::MAX` means never, and then we don't serve any peer, ask the trackers and
-    /// the DHT for peers only at the start, may not dial anyone again, and may never finish
-    /// a download that has a limit in `rates`.
-    pub tick_interval: Duration,
     pub tracker: TrackerConfig,
-    pub connections: ConnectionConfig,
-    pub rates: RateConfig,
+    pub network: NetworkConfig,
     pub storage: StorageConfig,
     pub swarm: SwarmConfig,
-    pub session: SessionConfig,
 }
 
 impl Config {
@@ -41,61 +31,33 @@ impl Config {
             folder,
             port: 6881,
             peer_id: PeerId::random(),
-            tick_interval: Duration::from_secs(1),
             tracker: TrackerConfig::default(),
-            connections: ConnectionConfig::default(),
-            rates: RateConfig::default(),
+            network: NetworkConfig::default(),
             storage: StorageConfig::default(),
             swarm: SwarmConfig::default(),
-            session: SessionConfig::default(),
         }
     }
 }
 
-/// How to get connected to peers, whoever dials. `Duration::MAX` means never, and
-/// `NonZeroUsize::MAX` means no limit.
+/// How to use the network.
 #[derive(Debug, Clone)]
-pub struct ConnectionConfig {
-    /// The most connections at once. Those that are not ready yet count too, whoever
-    /// dials. With this many, a peer that dials us is refused, and our own dials wait.
-    /// They get the next free places, so only a number above
-    /// [`max_peers`](crate::SwarmConfig::max_peers) keeps room for peers that dial us.
-    pub max_connections: NonZeroUsize,
-    /// The time to connect to a peer and shake hands, both together
-    pub connect_timeout: Duration,
-    /// The wait after an error while accepting. With 0,
+pub struct NetworkConfig {
+    /// The wait after an error while accepting a connection. With 0,
     /// [`Client::start`](crate::Client::start) returns an error.
     pub accept_retry: Duration,
+    /// The most bytes that one read takes from a connection, unless a message is longer.
+    /// Every session allocates this much when it starts, so `usize::MAX` doesn't work.
+    pub read_buffer_size: usize,
 }
 
-impl Default for ConnectionConfig {
+impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
-            // Leaves room above `max_peers` for peers that dial us, and stays below the
-            // 256 files that macOS lets a program open by default
-            max_connections: const { NonZeroUsize::new(150).unwrap() },
-            connect_timeout: Duration::from_secs(10),
             // Most errors, such as too many open files, would only come back at once
             accept_retry: Duration::from_secs(1),
+            // Several blocks, so that one read takes many at once, rather than a block
+            // in several reads
+            read_buffer_size: 256 * 1024,
         }
     }
-}
-
-/// How fast block data may go. Nothing else counts, as in [`Stats`](crate::Stats). With a
-/// rate below 1 byte per second, [`Client::start`](crate::Client::start) returns an error.
-///
-/// The limits hold on average. After a pause, a second's worth goes at once, and up to a
-/// block more.
-#[derive(Debug, Clone, Default)]
-pub struct RateConfig {
-    /// How fast peers send us blocks. We ask for no more than that.
-    ///
-    /// With a [`tick_interval`](crate::Config::tick_interval) of more than a second,
-    /// downloads can be slower than this.
-    pub download: Rates,
-    /// How fast we send blocks.
-    ///
-    /// With a total of less than about 10 KB/s, a block can take so long that peers stop
-    /// waiting for it.
-    pub upload: Rates,
 }

@@ -6,42 +6,57 @@ mod availability;
 mod backoff;
 mod choker;
 pub mod config;
+mod connections;
 pub mod event;
+mod finding;
 pub mod order;
+mod outbox;
 mod peer;
 mod piece_states;
+mod rate_limit;
 mod search_waits;
+mod serving;
+mod shutdown;
 #[cfg(test)]
 mod simulation;
 pub mod stats;
+mod stores;
 #[cfg(test)]
 mod tests;
 mod tracker_group;
+mod uploads;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::iter;
-use std::net::SocketAddr;
+use std::mem;
 use std::sync::Arc;
+use std::time::Duration;
 
 use log::{info, warn};
 use rand::rngs::StdRng;
 use tokio::time::Instant;
 use tokio_util::bytes::Bytes;
 
-use crate::core::{MaxRate, RateLimit, Rates};
 use crate::geometry::{BlockId, Geometry, PieceIndex, PieceSet};
 use crate::metainfo::Visibility;
 use addresses::Addresses;
 use availability::Availability;
 use choker::Choker;
 use config::SwarmConfig;
-use event::{Command, Event, FromPeer, Progress, SessionId, ToPeer, TrackerId};
-use peer::{InFlight, Interest, Pace, Peer, Service, Supply};
+use connections::Connections;
+use event::{Command, Event, FromPeer, SessionId, ToPeer, TrackerId};
+use peer::{InFlight, Interest, Link, Pace, Peer, Service, Supply};
 use piece_states::{Delivery, PieceStates};
+use rate_limit::RateLimit;
 use search_waits::SearchWaits;
+use shutdown::Shutdown;
 use stats::{Phase, RateMeter, Stats, Traffic};
+use stores::Stores;
 use tracker_group::TrackerGroup;
+
+/// 30 years, which is as good as never. The time of a tick has to fit in an [`Instant`].
+const MAX_TICK_INTERVAL: Duration = Duration::from_hours(30 * 365 * 24);
 
 /// Turns what happens into what to do about it.
 ///
@@ -50,16 +65,27 @@ use tracker_group::TrackerGroup;
 pub struct Swarm {
     geometry: Arc<Geometry>,
     config: SwarmConfig,
+    shutdown: Shutdown,
     states: PieceStates,
+    /// The complete pieces of `states`
+    stores: Stores,
     /// The limit on what we ask all peers for together. A download has no other brake:
     /// whatever we ask for, the peers send as fast as they can.
     ///
-    /// Each peer has a sublimit of it, which has to agree with `states`: a request takes its
-    /// size from there, and gives it back if we stop waiting for the block.
+    /// Each peer has a limit of its own too. Both have to agree with `states`: a request
+    /// takes its size from them, and gives it back if we stop waiting for the block.
     download_limit: RateLimit,
-    download_rate_per_peer: MaxRate,
+    /// The limit on what we read for all peers together. Nothing is given back to it, or
+    /// a peer could make the disk read any amount, by asking for blocks and cancelling.
+    upload_limit: RateLimit,
+    /// How many blocks were read for peers
+    reads: u64,
+    /// When a limit that holds something back has room again
+    room_at: Option<Instant>,
     /// The sum of what all `peers` have
     availability: Availability,
+    /// The connections that are not ready yet
+    connections: Connections,
     /// The sessions that have not ended
     peers: BTreeMap<SessionId, Peer>,
     /// Where peers were found. One that dialed us may have an address that is not here.
@@ -71,7 +97,7 @@ pub struct Swarm {
     rng: StdRng,
     /// When the last choking round was due, or when we started
     last_round: Instant,
-    /// When we last measured the rates, or when we started
+    /// When the last tick was, or when we started
     last_tick: Instant,
     /// The bytes of block data from and to all peers, also those that left
     downloaded: u64,
@@ -86,11 +112,15 @@ pub struct PeerSources {
     pub visibility: Visibility,
 }
 
-/// Whose free request slots to fill after an event. Every event has to answer this,
-/// so that no peer is left idle while there is a block it could send us.
+/// For whom there may be more to do after an event. Every event has to answer this, so
+/// that no peer is left idle while there is a block that it or we could send.
 enum Refill {
     Nobody,
-    Peers(Vec<SessionId>),
+    /// These may have free request slots
+    Requests(Vec<SessionId>),
+    /// A block that this one asked for may be read now
+    Reads(SessionId),
+    /// Both, for all peers
     Everyone,
 }
 
@@ -109,23 +139,32 @@ impl Swarm {
         geometry: Arc<Geometry>,
         config: SwarmConfig,
         have: PieceSet,
-        download_rates: Rates,
         sources: PeerSources,
         rng: StdRng,
         now: Instant,
     ) -> Self {
-        let max_storing = config.max_storing(&geometry);
+        let max_storing = config.downloading.max_storing(&geometry);
         let tracker_groups = sources.tracker_groups.into_iter();
         Self {
-            states: PieceStates::new(Arc::clone(&geometry), have, config.piece_order, max_storing),
-            download_limit: RateLimit::new(download_rates.total),
-            download_rate_per_peer: download_rates.per_peer,
+            shutdown: Shutdown::new(),
+            states: PieceStates::new(
+                Arc::clone(&geometry),
+                have,
+                config.downloading.piece_order,
+                max_storing,
+            ),
+            stores: Stores::new(config.downloading.max_concurrent_stores),
+            download_limit: RateLimit::new(config.downloading.rates.total),
+            upload_limit: RateLimit::new(config.uploading.rates.total),
+            reads: 0,
+            room_at: None,
             availability: Availability::new(&geometry),
+            connections: Connections::new(),
             peers: BTreeMap::new(),
             addresses: Addresses::new(
-                config.first_redial,
-                config.max_failed_dials,
-                config.max_addresses,
+                config.connecting.first_redial,
+                config.connecting.max_failed_dials,
+                config.connecting.max_addresses,
             ),
             tracker_groups: tracker_groups
                 .map(|trackers| TrackerGroup::new(trackers, &config.announcing))
@@ -137,7 +176,7 @@ impl Swarm {
                     None
                 }
             },
-            choker: Choker::new(config.upload_slots, config.rounds_per_rotation),
+            choker: Choker::new(config.uploading.slots, config.uploading.rounds_per_rotation),
             rng,
             last_round: now,
             last_tick: now,
@@ -156,18 +195,21 @@ impl Swarm {
                 self.search(now, &mut commands);
                 Refill::Nobody
             }
-            Event::Announced { tracker, interval } => {
+            Event::Announced {
+                tracker,
+                interval,
+                token,
+                peers,
+            } => {
                 if let Some(group) = self.announcing_to(tracker) {
-                    group.answered(now, interval);
+                    group.answered(now, interval, token);
                 }
+                self.shutdown.answered(tracker);
+                self.found(now, &peers, &mut commands);
                 Refill::Nobody
             }
             Event::AnnounceFailed(tracker) => {
-                if let Some(group) = self.announcing_to(tracker) {
-                    group.failed(now);
-                }
-                // The next tracker may be due at once
-                self.announce(now, &mut commands);
+                self.announce_failed(now, tracker, &mut commands);
                 Refill::Nobody
             }
             Event::SearchEnded => {
@@ -176,30 +218,79 @@ impl Swarm {
                 }
                 Refill::Nobody
             }
-            Event::PeerFound(addr) => self.found(now, addr, &mut commands),
-            Event::DialFailed(addr) => {
-                self.lost(now, addr, &mut commands);
+            Event::PeerFound(addr) => {
+                self.found(now, &[addr], &mut commands);
                 Refill::Nobody
             }
-            Event::Connected(id, addr) => self.connected(now, id, addr, &mut commands),
+            Event::Incoming(addr) => {
+                self.incoming(now, addr, &mut commands);
+                Refill::Nobody
+            }
+            Event::Connected(id) => {
+                self.connected(now, id, &mut commands);
+                Refill::Nobody
+            }
+            Event::ConnectFailed(id) => {
+                self.connect_failed(now, id, &mut commands);
+                Refill::Nobody
+            }
             Event::Disconnected(id) => self.disconnected(now, id, &mut commands),
             Event::Received(id, message) => self.received(now, id, message, &mut commands),
-            Event::Uploaded { to, bytes } => self.sent(to, bytes),
+            Event::Sent(id, messages) => self.sent(now, id, messages),
+            Event::BlockRead { to, range, data } => self.block_read(to, range, data, &mut commands),
+            Event::ReadFailed { to, range, reason } => {
+                self.read_failed(to, range, &reason, &mut commands)
+            }
             Event::PieceStored(piece) => self.stored(piece, &mut commands),
             Event::PieceCorrupt(piece) => {
+                self.stores.ended();
                 self.states.corrupt(piece);
                 Refill::Everyone
             }
-            Event::Tick => self.tick(now, &mut commands),
-            Event::Stopping => {
-                self.tracker_groups.clear();
-                self.search_waits = None;
-                self.addresses.clear();
+            Event::StoreFailed(error) => {
+                self.store_failed(error, &mut commands);
+                Refill::Nobody
+            }
+            Event::WakeUp if now >= self.next_tick() => self.tick(now, &mut commands),
+            // For a limit that has room: the check below is for every event
+            Event::WakeUp => Refill::Nobody,
+            Event::Stop => {
+                self.stop(&mut commands);
                 Refill::Nobody
             }
         };
-        self.refill(now, refill, &mut commands);
+        while let Some((piece, data)) = self.stores.start() {
+            commands.push(Command::Store { piece, data });
+        }
+        // Whatever the event was: no block should wait for `WakeUp` when we are here now
+        let refill = if self.room_at.is_some_and(|time| time <= now) {
+            self.room_at = None;
+            Refill::Everyone
+        } else {
+            refill
+        };
+        match refill {
+            Refill::Nobody => {}
+            Refill::Requests(ids) => self.request_from(now, ids, &mut commands),
+            Refill::Reads(id) => self.read_for(now, vec![id], &mut commands),
+            Refill::Everyone => {
+                self.request_from(now, self.everyone(), &mut commands);
+                self.read_for(now, self.peers.keys().copied().collect(), &mut commands);
+            }
+        }
+        self.told(now, &mut commands);
+        self.go_on_stopping(&mut commands);
         commands
+    }
+
+    /// When [`Event::WakeUp`] has to come: at the next tick, or before that if a speed
+    /// limit holds something back and has room sooner.
+    pub fn next_wakeup(&self) -> Instant {
+        earliest(self.room_at, self.next_tick())
+    }
+
+    fn next_tick(&self) -> Instant {
+        self.last_tick + self.config.tick_interval.min(MAX_TICK_INTERVAL)
     }
 
     /// How things are now, with the rates as of the last tick. This goes over every
@@ -224,99 +315,6 @@ impl Swarm {
         Phase::new(self.states.have().len(), self.geometry.total_pieces())
     }
 
-    /// Announces to the trackers that are due.
-    fn announce(&mut self, now: Instant, commands: &mut Vec<Command>) {
-        let groups = self.tracker_groups.iter_mut();
-        let due: Vec<_> = groups.filter_map(|group| group.announce(now)).collect();
-        if due.is_empty() {
-            return;
-        }
-        let progress = Progress::from(&self.stats());
-        commands.extend(due.into_iter().map(|(tracker, event)| Command::Announce {
-            tracker,
-            event,
-            progress,
-        }));
-    }
-
-    /// The group that waits for `tracker` to answer. If the answer is late, none does.
-    fn announcing_to(&mut self, tracker: TrackerId) -> Option<&mut TrackerGroup> {
-        let mut groups = self.tracker_groups.iter_mut();
-        groups.find(|group| group.is_announcing_to(tracker))
-    }
-
-    /// Searches the DHT if that is due. Has to be called at every tick, because the waits
-    /// go by who is connected meanwhile.
-    fn search(&mut self, now: Instant, commands: &mut Vec<Command>) {
-        let (connected_peers, phase) = (self.peers.len(), self.phase());
-        if let Some(waits) = &mut self.search_waits
-            && waits.is_due(now, connected_peers, phase)
-        {
-            waits.begin(connected_peers);
-            commands.push(Command::SearchDht);
-        }
-    }
-
-    fn found(&mut self, now: Instant, addr: SocketAddr, commands: &mut Vec<Command>) -> Refill {
-        if !self.is_connected(addr) && self.addresses.insert(now, addr) {
-            self.dial(now, commands);
-        }
-        Refill::Nobody
-    }
-
-    fn connected(
-        &mut self,
-        now: Instant,
-        id: SessionId,
-        addr: SocketAddr,
-        commands: &mut Vec<Command>,
-    ) -> Refill {
-        self.addresses.connected(now, addr);
-        let peer = Peer::new(
-            addr,
-            self.geometry.no_pieces(),
-            self.config.rate_window,
-            self.download_limit.sublimit(self.download_rate_per_peer),
-        );
-        self.peers.insert(id, peer);
-        let have = self.states.have();
-        if !have.is_empty() {
-            commands.push(Command::Send(id, ToPeer::Bitfield(have.clone())));
-        }
-        Refill::Nobody
-    }
-
-    fn disconnected(&mut self, now: Instant, id: SessionId, commands: &mut Vec<Command>) -> Refill {
-        // First, because it needs the limit of the peer
-        self.release(id);
-        let Some(peer) = self.peers.remove(&id) else {
-            return Refill::Nobody;
-        };
-        self.availability.remove(&peer.has);
-        self.lost(now, peer.addr, commands);
-        Refill::Everyone
-    }
-
-    /// A dial to `addr` failed, or a session with it ended.
-    fn lost(&mut self, now: Instant, addr: SocketAddr, commands: &mut Vec<Command>) {
-        // There can be another session, if the peer dialed us too
-        if !self.is_connected(addr) {
-            self.addresses.lost(now, addr);
-        }
-        self.dial(now, commands);
-    }
-
-    fn is_connected(&self, addr: SocketAddr) -> bool {
-        self.peers.values().any(|peer| peer.addr == addr)
-    }
-
-    /// Dials the addresses that are due, as far as there is room for more peers.
-    fn dial(&mut self, now: Instant, commands: &mut Vec<Command>) {
-        let max_dials = self.config.max_peers.get().saturating_sub(self.peers.len());
-        let addrs = self.addresses.dial(now, max_dials);
-        commands.extend(addrs.into_iter().map(Command::Dial));
-    }
-
     fn received(
         &mut self,
         now: Instant,
@@ -328,12 +326,13 @@ impl Swarm {
         let Some(peer) = self.peers.get_mut(&id) else {
             return Refill::Nobody;
         };
+        peer.heard_at = now;
         match message {
             FromPeer::Choke => match peer.supply {
                 Supply::ChokesUs => Refill::Nobody,
                 Supply::Serves { .. } => {
                     peer.supply = Supply::ChokesUs;
-                    self.release(id);
+                    self.release(now, id);
                     Refill::Everyone
                 }
             },
@@ -343,7 +342,7 @@ impl Swarm {
                         pace: Pace::Full,
                         in_flight: InFlight::Nothing,
                     };
-                    Refill::Peers(vec![id])
+                    Refill::Requests(vec![id])
                 }
                 Supply::Serves { .. } => Refill::Nobody,
             },
@@ -359,6 +358,21 @@ impl Swarm {
             FromPeer::Have(piece) => self.peer_has(id, iter::once(piece), commands),
             FromPeer::Bitfield(pieces) => self.peer_has(id, pieces.iter(), commands),
             FromPeer::Block { block, data } => self.delivered(now, id, block, data, commands),
+            FromPeer::Request(range) => {
+                match peer.service() {
+                    Service::WeServe if self.states.have().contains(range.piece()) => {
+                        peer.uploads.add(range, self.config.uploading.max_requests);
+                    }
+                    Service::WeServe | Service::WeChoke => {}
+                }
+                Refill::Reads(id)
+            }
+            FromPeer::Cancel(range) => {
+                peer.uploads.cancel(range);
+                peer.send_blocks(id, commands);
+                Refill::Reads(id)
+            }
+            FromPeer::KeepAlive => Refill::Nobody,
         }
     }
 
@@ -374,13 +388,12 @@ impl Swarm {
             if peer.has.insert(piece) {
                 self.availability.add_piece(piece);
                 if !self.states.have().contains(piece) {
-                    let message = peer.set_our_interest(Interest::Interested);
-                    commands.extend(message.map(|message| Command::Send(id, message)));
+                    peer.set_our_interest(id, Interest::Interested, commands);
                 }
             }
         }
         self.hang_up_on_seeders(&[id], commands);
-        Refill::Peers(vec![id])
+        Refill::Requests(vec![id])
     }
 
     fn delivered(
@@ -392,7 +405,7 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> Refill {
         let bytes = data.len();
-        let (others, store) = match self.states.deliver(from, block, data) {
+        let others = match self.states.deliver(from, block, data) {
             // Such as a copy that crossed our cancel. The peer did deliver, but its
             // clock and pace stay as they are: we can't tell this from data that
             // we never asked for.
@@ -400,13 +413,18 @@ impl Swarm {
                 // If anything was taken for it, that was given back
                 let size = self.geometry.wire_range(block).length;
                 let peer = connected_peer(&mut self.peers, from);
-                peer.download_limit.take(now, size);
+                rate_limit::take(
+                    &mut self.download_limit,
+                    &mut peer.download_limit,
+                    now,
+                    size,
+                );
                 return Refill::Nobody;
             }
-            Delivery::Accepted { others } => (others, None),
+            Delivery::Accepted { others } => others,
             Delivery::Completed { others, data } => {
-                let piece = block.piece();
-                (others, Some(Command::Store { piece, data }))
+                self.stores.add(block.piece(), data);
+                others
             }
         };
         self.downloaded += bytes as u64;
@@ -419,28 +437,36 @@ impl Swarm {
         for other in &others {
             let (_, in_flight) = self.serving(*other);
             in_flight.cancelled();
-            self.give_back(*other, block);
-            commands.push(Command::Send(*other, ToPeer::Cancel(block)));
+            self.give_back(now, *other, block);
+            let peer = connected_peer(&mut self.peers, *other);
+            peer.send(*other, ToPeer::Cancel(block), commands);
         }
-        commands.extend(store);
-        Refill::Peers(iter::once(from).chain(others).collect())
+        Refill::Requests(iter::once(from).chain(others).collect())
     }
 
     /// We have `piece` now.
     fn stored(&mut self, piece: PieceIndex, commands: &mut Vec<Command>) -> Refill {
+        self.stores.ended();
         self.states.stored(piece);
         let have = self.states.have();
         commands.reserve(self.peers.len());
         for (id, peer) in &mut self.peers {
-            commands.push(Command::Send(*id, ToPeer::Have(piece)));
+            peer.send(*id, ToPeer::Have(piece), commands);
             // Only its owners can have run out of pieces we need
             if peer.has.contains(piece) && peer.has.is_subset(have) {
-                let message = peer.set_our_interest(Interest::NotInterested);
-                commands.extend(message.map(|message| Command::Send(*id, message)));
+                peer.set_our_interest(*id, Interest::NotInterested, commands);
             }
         }
         let ids: Vec<_> = self.peers.keys().copied().collect();
         self.hang_up_on_seeders(&ids, commands);
+        match self.phase() {
+            Phase::Leeching => {}
+            // This was the last piece, because there is nothing to store afterwards
+            Phase::Seeding => {
+                info!("the download is complete");
+                commands.push(Command::Publish(self.stats()));
+            }
+        }
         Refill::Everyone
     }
 
@@ -454,33 +480,30 @@ impl Swarm {
         for id in ids {
             let peer = connected_peer(&mut self.peers, *id);
             if peer.has.len() == self.geometry.total_pieces() {
-                info!("{id:?} has every piece too, hanging up");
                 // Or we would dial it again
                 self.addresses.forget(peer.addr);
-                commands.push(Command::HangUp(*id));
+                self.hang_up(*id, "has every piece too", commands);
             }
         }
     }
 
-    /// We sent block data to a peer.
-    fn sent(&mut self, to: SessionId, bytes: usize) -> Refill {
-        self.uploaded += bytes as u64;
-        if let Some(peer) = self.peers.get_mut(&to) {
-            peer.upload.transferred(bytes);
-        }
-        Refill::Nobody
-    }
-
-    /// Does what depends on the time.
+    /// Does what waits for the next tick: rates, stats, hanging up on peers that are silent
+    /// or don't read, keep-alives, choking rounds, announcing, searching, dialing again, and
+    /// stalls.
     fn tick(&mut self, now: Instant, commands: &mut Vec<Command>) -> Refill {
-        let elapsed = now - self.last_tick;
-        self.last_tick = now;
+        if self.shutdown.is_finished() {
+            return Refill::Nobody;
+        }
+        let last_tick = mem::replace(&mut self.last_tick, now);
+        let elapsed = now - last_tick;
         for peer in self.peers.values_mut() {
             peer.download.sample(elapsed);
             peer.upload.sample(elapsed);
         }
+        commands.push(Command::Publish(self.stats()));
+        self.check_connections(now, last_tick, commands);
 
-        let interval = self.config.choking_interval;
+        let interval = self.config.uploading.choking_interval;
         if now - self.last_round >= interval {
             // Counted from when this round was due, so that late ticks don't add
             // up. But rounds that were missed altogether are not made up for.
@@ -493,7 +516,6 @@ impl Swarm {
         self.search(now, commands);
         self.dial(now, commands);
         self.release_stalled(now, commands);
-        // Even if nobody stalled: there may be room again under the limits
         Refill::Everyone
     }
 
@@ -503,6 +525,7 @@ impl Swarm {
         let interested = self
             .peers
             .iter()
+            .filter(|(_, peer)| peer.link == Link::Open)
             .filter(|(_, peer)| peer.their_interest == Interest::Interested)
             .map(|(id, peer)| {
                 let meter = match phase {
@@ -520,8 +543,7 @@ impl Swarm {
             } else {
                 Service::WeChoke
             };
-            let message = peer.set_service(service);
-            commands.extend(message.map(|message| Command::Send(*id, message)));
+            peer.set_service(*id, service, commands);
         }
     }
 
@@ -529,13 +551,14 @@ impl Swarm {
     /// others can have them.
     fn release_stalled(&mut self, now: Instant, commands: &mut Vec<Command>) {
         let mut stalled = Vec::new();
-        for (id, peer) in &mut self.peers {
+        let open = self.peers.iter_mut();
+        for (id, peer) in open.filter(|(_, peer)| peer.link == Link::Open) {
             let (pace, in_flight) = match &mut peer.supply {
                 Supply::ChokesUs => continue,
                 Supply::Serves { pace, in_flight } => (pace, in_flight),
             };
             let waiting = in_flight.waiting(now);
-            if waiting.is_none_or(|time| time < self.config.stall_timeout) {
+            if waiting.is_none_or(|time| time < self.config.downloading.stall_timeout) {
                 continue;
             }
             warn!("{id:?} has stalled, taking back its requests");
@@ -544,35 +567,32 @@ impl Swarm {
             stalled.push(*id);
         }
         for id in stalled {
-            let released = self.release(id).into_iter();
+            let released = self.release(now, id).into_iter();
             commands.extend(released.map(|block| Command::Send(id, ToPeer::Cancel(block))));
         }
     }
 
     /// `from` will not deliver what it was asked for. Returns those blocks.
-    fn release(&mut self, from: SessionId) -> Vec<BlockId> {
+    fn release(&mut self, now: Instant, from: SessionId) -> Vec<BlockId> {
         let released = self.states.release(from);
         for block in &released {
-            self.give_back(from, *block);
+            self.give_back(now, from, *block);
         }
         released
     }
 
     /// We no longer wait for `block` from `id`.
-    fn give_back(&mut self, id: SessionId, block: BlockId) {
+    fn give_back(&mut self, now: Instant, id: SessionId, block: BlockId) {
         let size = self.geometry.wire_range(block).length;
         let peer = connected_peer(&mut self.peers, id);
-        peer.download_limit.give_back(size);
+        rate_limit::give_back(&mut self.download_limit, &mut peer.download_limit, size);
+        // What is held back may go now
+        self.room_at = self.room_at.map(|_| now);
     }
 
-    /// Asks the peers in `refill` for as many blocks as they have free slots, and as the
+    /// Asks the peers in `ids` for as many blocks as they have free slots, and as the
     /// limits allow.
-    fn refill(&mut self, now: Instant, refill: Refill, commands: &mut Vec<Command>) {
-        let mut ids = match refill {
-            Refill::Nobody => return,
-            Refill::Peers(ids) => ids,
-            Refill::Everyone => self.everyone(),
-        };
+    fn request_from(&mut self, now: Instant, mut ids: Vec<SessionId>, commands: &mut Vec<Command>) {
         let mut requested = 0;
         for id in &ids {
             requested += self.request(now, *id, Wanted::Unrequested, commands);
@@ -599,16 +619,22 @@ impl Swarm {
         commands: &mut Vec<Command>,
     ) -> usize {
         let peer = connected_peer(&mut self.peers, id);
-        let (pace, in_flight) = match &mut peer.supply {
-            Supply::ChokesUs => return 0,
-            Supply::Serves { pace, in_flight } => (pace, in_flight),
+        let (pace, in_flight) = match (peer.link, &mut peer.supply) {
+            (Link::HungUp, _) | (Link::Open, Supply::ChokesUs) => return 0,
+            (Link::Open, Supply::Serves { pace, in_flight }) => (pace, in_flight),
         };
         let max_requests = match pace {
-            Pace::Full => self.config.requests_per_peer.get(),
+            Pace::Full => self.config.downloading.requests_per_peer.get(),
             Pace::Probe { stalled: _ } => 1,
         };
         let free_slots = max_requests.saturating_sub(in_flight.count());
         if free_slots == 0 {
+            return 0;
+        }
+        // Only to save time: finding copies is costly. The loop below asks again, because
+        // every request takes some of the room.
+        if let Some(time) = rate_limit::room_at(&self.download_limit, &peer.download_limit, now) {
+            self.room_at = Some(earliest(self.room_at, time));
             return 0;
         }
         let blocks: &mut dyn Iterator<Item = BlockId> = match wanted {
@@ -616,17 +642,27 @@ impl Swarm {
                 &mut iter::from_fn(|| self.states.request_new(id, &peer.has, &self.availability))
             }
             Wanted::Copies => {
-                let max_requesters = self.config.end_game_requesters;
+                let max_requesters = self.config.downloading.end_game_requesters;
                 &mut self.states.request_copies(id, &peer.has, max_requesters)
             }
         };
         let mut requested = 0;
-        while requested < free_slots
-            && peer.download_limit.has_room(now)
-            && let Some(block) = blocks.next()
-        {
+        while requested < free_slots {
+            if let Some(time) = rate_limit::room_at(&self.download_limit, &peer.download_limit, now)
+            {
+                self.room_at = Some(earliest(self.room_at, time));
+                break;
+            }
+            let Some(block) = blocks.next() else {
+                break;
+            };
             let size = self.geometry.wire_range(block).length;
-            peer.download_limit.take(now, size);
+            rate_limit::take(
+                &mut self.download_limit,
+                &mut peer.download_limit,
+                now,
+                size,
+            );
             commands.push(Command::Send(id, ToPeer::Request(block)));
             requested += 1;
         }
@@ -659,6 +695,10 @@ impl Swarm {
             Supply::Serves { pace, in_flight } => (pace, in_flight),
         }
     }
+}
+
+fn earliest(room_at: Option<Instant>, time: Instant) -> Instant {
+    room_at.map_or(time, |room_at| room_at.min(time))
 }
 
 /// For a session that we know has not ended. One that an event names may have.

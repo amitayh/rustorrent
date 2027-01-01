@@ -5,47 +5,43 @@ mod tests;
 
 use std::collections::HashMap;
 use std::io;
+use std::mem;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use futures::FutureExt;
 use log::{debug, error, info, warn};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::{JoinError, JoinSet, spawn_blocking};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
+use tokio::sync::watch;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::config::Config;
-use crate::core::{RateLimit, Stream};
-use crate::discovery::Discovery;
-use crate::geometry::{Geometry, PieceIndex, PieceSet};
+use crate::core::Stream;
+use crate::discovery::{AnnounceResponse, Discovery};
+use crate::geometry::{ByteRange, Geometry, PieceIndex, PieceSet};
 use crate::message::Handshake;
 use crate::metainfo::Metainfo;
 use crate::piece_data::PieceData;
 use crate::session::handshake::{Handshaken, initiate, respond};
 use crate::session::{self, SessionContext};
 use crate::storage::{PieceStore, Verdict};
-use crate::swarm::event::{
-    AnnounceEvent, Command, Event, Progress, SessionId, SessionIds, ToPeer, TrackerId,
-};
-use crate::swarm::stats::{Phase, Stats};
+use crate::swarm::event::{Announce, AnnounceEvent, Command, Event, SessionId, StoreError, ToPeer};
+use crate::swarm::stats::Stats;
 use crate::swarm::{PeerSources, Swarm};
 use crate::transport::Transport;
 
-/// How many events of the sessions can wait for the loop. When there are more, the
-/// sessions wait, and then the peers.
+/// How many events can wait for the loop. When there are more, all tasks wait, and then
+/// the peers.
 const EVENTS_BUFFER: usize = 128;
-
-/// 30 years, which is as good as never. The time of a tick has to fit in an [`Instant`].
-const MAX_TICK_INTERVAL: Duration = Duration::from_hours(30 * 365 * 24);
 
 /// A torrent whose files are open and checked, ready to [`run`].
 pub struct OpenTorrent {
@@ -87,18 +83,18 @@ impl OpenTorrent {
 }
 
 /// Downloads and uploads `torrent` until `stop`, or until a piece can't be written
-/// to disk, which is an error. `found` are addresses where a peer may be. Those that
-/// `discovery` finds come through there too, when it asks the `sources`.
+/// to disk, which is an error. `discovery` finds the peers, by asking the `sources`.
 ///
 /// Publishes the stats on every tick and when the phase changes. When this returns,
 /// the last stats are published, and all the tasks it started have ended. Dropping it
-/// ends them too.
+/// ends them too, and then no tracker hears of it.
 ///
-/// After `stop`, this first writes the pieces that are complete. If some can't be
-/// written, it still tries the others, and returns the first error. But when a write
-/// fails before `stop`, this returns the error at once, because the disk may take
-/// forever for the rest. The pieces that wait for it are lost then, and so they are
-/// after a drop. They are downloaded again the next time.
+/// After `stop`, this first writes the pieces that are complete, and then tells the
+/// trackers. If some pieces can't be written, it still tries the others, and returns the
+/// first error. But when a write fails before `stop`, this only tells the trackers and
+/// returns the error, because the disk may take forever for the rest. The pieces that wait
+/// for it are lost then, and so they are after a drop. They are downloaded again the next
+/// time.
 ///
 /// Reading and writing files can't be stopped halfway. So after this has returned,
 /// a block for a peer may still be read. After an error or a drop, pieces may still be
@@ -108,67 +104,56 @@ pub async fn run<T: Transport, D: Discovery>(
     transport: Arc<T>,
     discovery: Arc<D>,
     sources: PeerSources,
-    found: mpsc::Receiver<SocketAddr>,
     stats: watch::Sender<Stats>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let mut event_loop = EventLoop::start(torrent, transport, discovery, sources, stats);
-    let result = match event_loop.serve(found, stop).await {
-        Ok(()) => event_loop.finish().await,
-        Err(err) => {
-            event_loop.give_up().await;
-            Err(err)
-        }
-    };
-    event_loop.publish();
-    result
+    EventLoop::start(torrent, transport, discovery, sources, stats)
+        .run(stop)
+        .await
 }
 
-/// Dropping this aborts all the tasks in it.
 struct EventLoop<T: Transport, D> {
     swarm: Swarm,
+    /// What the swarm says at the end
+    result: Option<Result<(), StoreError>>,
     stats: watch::Sender<Stats>,
 
-    discovery: Arc<D>,
-    /// The announces and the search in progress. They may wait for room in `found`, which
-    /// only the loop makes, so it never waits for them except after aborting them.
-    discovering: JoinSet<Event>,
-
-    transport: Arc<T>,
-    handshake: Handshake,
-    connect_timeout: Duration,
-    tick_interval: Duration,
-
-    /// The task that waits for peers to dial us. Accepting may take more than one
-    /// step, and in the loop it would start again at every other event.
-    accepting: JoinSet<()>,
-    accepted: mpsc::Receiver<(T::Incoming, SocketAddr)>,
-    handshakes: JoinSet<Attempt<T::Stream>>,
-    /// One for each connection that may be open now, from before its handshake until
-    /// its session ends
-    connection_permits: Arc<Semaphore>,
-
-    session_ids: SessionIds,
-    session_context: SessionContext,
-    sessions: JoinSet<()>,
-    /// Where to send messages for a peer. Removing one ends its session.
-    to_peers: HashMap<SessionId, UnboundedSender<ToPeer>>,
-    /// For the sessions
+    /// All that goes on beside the loop. Dropping this aborts it.
+    tasks: JoinSet<()>,
+    /// For all tasks but the one that accepts peers
     events_tx: mpsc::Sender<Event>,
     events: mpsc::Receiver<Event>,
 
-    stores: JoinSet<Result<Event>>,
-    /// One for each store that may run now
-    store_permits: Arc<Semaphore>,
+    discovery: Arc<D>,
+    /// Ends the announces and the search in progress
+    stop_discovery: CancellationToken,
+
+    transport: Arc<T>,
+    handshake: Handshake,
+    accepted: mpsc::Receiver<(T::Incoming, SocketAddr)>,
+    /// From a peer that dialed us, until the swarm says what to do about it
+    incoming: Option<T::Incoming>,
+
+    session_context: SessionContext,
+    /// Of the connections that have not ended
+    handles: HashMap<SessionId, ConnectionHandle>,
+
+    store: Arc<PieceStore>,
 }
 
-/// How it went to connect to a peer and shake hands.
-enum Attempt<S> {
-    Connected(SocketAddr, Handshaken<S>, OwnedSemaphorePermit),
-    /// We dialed this address
-    DialFailed(SocketAddr),
-    /// The peer dialed us, and nobody waits for it
-    AcceptFailed,
+/// The loop's end of a connection, ready or not.
+struct ConnectionHandle {
+    to_peer: UnboundedSender<ToPeer>,
+    hang_up: CancellationToken,
+}
+
+/// The other end, for the task of the connection.
+struct Connection {
+    id: SessionId,
+    to_peer: UnboundedReceiver<ToPeer>,
+    hang_up: CancellationToken,
+    events: mpsc::Sender<Event>,
+    context: SessionContext,
 }
 
 impl<T: Transport, D: Discovery> EventLoop<T, D> {
@@ -187,324 +172,306 @@ impl<T: Transport, D: Discovery> EventLoop<T, D> {
             config,
         } = torrent;
         let (accepted_tx, accepted) = mpsc::channel(1);
-        let mut accepting = JoinSet::new();
-        accepting.spawn(accept(
+        let mut tasks = JoinSet::new();
+        // In the loop, accepting would start again at every other event, and it may take
+        // more than one step
+        tasks.spawn(accept_all(
             Arc::clone(&transport),
             accepted_tx,
-            config.connections.accept_retry,
+            config.network.accept_retry,
         ));
         let (events_tx, events) = mpsc::channel(EVENTS_BUFFER);
-        let max_connections = config.connections.max_connections.get();
-        let max_stores = config.storage.max_concurrent_stores.get();
         Self {
             swarm: Swarm::new(
                 Arc::clone(&geometry),
                 config.swarm,
                 have,
-                config.rates.download,
                 sources,
                 StdRng::from_os_rng(),
                 Instant::now(),
             ),
+            result: None,
             stats,
-            discovery,
-            discovering: JoinSet::new(),
-            transport,
-            handshake,
-            connect_timeout: config.connections.connect_timeout,
-            tick_interval: config.tick_interval,
-            accepting,
-            accepted,
-            handshakes: JoinSet::new(),
-            connection_permits: Arc::new(Semaphore::new(
-                max_connections.min(Semaphore::MAX_PERMITS),
-            )),
-            session_ids: SessionIds::default(),
-            session_context: SessionContext {
-                geometry,
-                store,
-                config: config.session,
-                upload_limit: RateLimit::new(config.rates.upload.total),
-                upload_rate_per_peer: config.rates.upload.per_peer,
-            },
-            sessions: JoinSet::new(),
-            to_peers: HashMap::new(),
+            tasks,
             events_tx,
             events,
-            stores: JoinSet::new(),
-            store_permits: Arc::new(Semaphore::new(max_stores.min(Semaphore::MAX_PERMITS))),
+            discovery,
+            stop_discovery: CancellationToken::new(),
+            transport,
+            handshake,
+            accepted,
+            incoming: None,
+            session_context: SessionContext {
+                geometry,
+                read_buffer_size: config.network.read_buffer_size,
+            },
+            handles: HashMap::new(),
+            store,
         }
     }
 
-    /// Handles whatever happens, until `stop` or an error.
-    async fn serve(
-        &mut self,
-        mut found: mpsc::Receiver<SocketAddr>,
-        stop: CancellationToken,
-    ) -> Result<()> {
+    /// Handles whatever happens, until the swarm has finished.
+    async fn run(mut self, stop: CancellationToken) -> Result<()> {
         self.handle(Event::Started);
-        let tick_interval = self.tick_interval.min(MAX_TICK_INTERVAL);
-        let mut ticks = interval_at(Instant::now() + tick_interval, tick_interval);
-        // Without this, all the ticks that we missed come at once
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut stopped = pin!(stop.cancelled());
-        loop {
+        // Ready only once, or the loop would never wait again
+        let mut stopped = pin!(stop.cancelled().fuse());
+        let result = loop {
+            if let Some(result) = self.result.take() {
+                break result;
+            }
             // In random order, so nothing that happens all the time holds up the rest
             tokio::select! {
-                () = &mut stopped => return Ok(()),
-                _ = ticks.tick() => self.tick(),
-                Some(addr) = found.recv() => self.handle(Event::PeerFound(addr)),
-                Some(event) = self.discovering.join_next() => self.discovered(event),
-                Some((incoming, addr)) = self.accepted.recv() => self.respond(incoming, addr),
-                Some(attempt) = self.handshakes.join_next() => self.attempted(attempt),
+                () = &mut stopped => self.handle(Event::Stop),
+                () = sleep_until(self.swarm.next_wakeup()) => self.wake_up(),
+                Some((incoming, addr)) = self.accepted.recv() => {
+                    self.incoming = Some(incoming);
+                    self.handle(Event::Incoming(addr));
+                }
                 Some(event) = self.events.recv() => self.handle(event),
-                Some(stored) = self.stores.join_next() => self.stored(stored)?,
             }
-        }
+        };
+        self.tasks.shutdown().await;
+        Ok(result?)
     }
 
-    /// Ends everything after `stop`, and writes the pieces that are complete. Returns
-    /// the error of the first that can't be written.
-    async fn finish(&mut self) -> Result<()> {
-        self.hang_up().await;
-        // Only now, because the last events can complete a piece
-        let mut result = Ok(());
-        while let Some(stored) = self.stores.join_next().await {
-            result = result.and(self.stored(stored));
-        }
-        result
-    }
-
-    /// Ends everything after a write failed, without waiting for the disk.
-    async fn give_up(&mut self) {
-        self.stores.shutdown().await;
-        self.hang_up().await;
-        // The last events can have completed a piece
-        self.stores.shutdown().await;
-    }
-
-    /// Ends all announces, searches and connections, and handles the last events of the
-    /// sessions.
-    async fn hang_up(&mut self) {
-        self.handle(Event::Stopping);
-        self.discovering.shutdown().await;
-        self.accepting.shutdown().await;
-        self.handshakes.shutdown().await;
-        // The sessions end now, but may first need room in `events`
-        self.to_peers.clear();
-        while !self.sessions.is_empty() {
-            tokio::select! {
-                Some(event) = self.events.recv() => self.handle(event),
-                Some(_) = self.sessions.join_next() => {}
-            }
-        }
-        while let Ok(event) = self.events.try_recv() {
-            self.handle(event);
-        }
-    }
-
-    fn tick(&mut self) {
-        // If this tick is late, blocks may have arrived in time and still be waiting
-        // here. Their peers have not stalled. No more than are here now, because new
-        // ones may never stop coming.
+    fn wake_up(&mut self) {
+        // If this is late, blocks may have arrived in time and still be waiting here. Their
+        // peers have not stalled. No more than are here now, because new ones may never
+        // stop coming.
         for _ in 0..self.events.len() {
             if let Ok(event) = self.events.try_recv() {
                 self.handle(event);
             }
         }
-        self.handle(Event::Tick);
-        self.publish();
-    }
-
-    fn publish(&self) {
-        self.stats.send_replace(self.swarm.stats());
+        self.handle(Event::WakeUp);
     }
 
     fn handle(&mut self, event: Event) {
-        if let Event::Disconnected(id) = event {
-            self.to_peers.remove(&id);
-            // Forgets the tasks that ended. If this session's is not quite there, it
-            // is forgotten after the next one.
-            while self.sessions.try_join_next().is_some() {}
+        // The set keeps the tasks that have ended until this
+        while self.tasks.try_join_next().is_some() {}
+        if let Event::Disconnected(id) | Event::ConnectFailed(id) = event {
+            self.handles.remove(&id);
         }
         for command in self.swarm.handle(Instant::now(), event) {
             match command {
-                Command::Announce {
-                    tracker,
-                    event,
-                    progress,
-                } => self.announce(tracker, event, progress),
+                Command::Announce(announce) => self.announce(announce),
                 Command::SearchDht => self.search_dht(),
-                Command::Dial(addr) => self.dial(addr),
+                Command::Dial { id, addr, timeout } => self.dial(id, addr, timeout),
+                Command::Accept { id, addr, timeout } => self.accept(id, addr, timeout),
+                Command::Refuse(addr) => {
+                    debug!("refused the connection from {addr}: we take no more now");
+                    self.incoming = None;
+                }
                 Command::Send(id, message) => {
                     // The session may have ended without the swarm knowing it yet
-                    if let Some(to_peer) = self.to_peers.get(&id) {
-                        let _ = to_peer.send(message);
+                    if let Some(handle) = self.handles.get(&id) {
+                        let _ = handle.to_peer.send(message);
                     }
                 }
+                Command::Read { to, range } => self.read(to, range),
                 Command::Store { piece, data } => self.store(piece, data),
                 Command::HangUp(id) => {
-                    self.to_peers.remove(&id);
+                    if let Some(handle) = self.handles.get(&id) {
+                        handle.hang_up.cancel();
+                    }
                 }
+                // The announces that come later get a new token
+                Command::StopDiscovery => mem::take(&mut self.stop_discovery).cancel(),
+                Command::Publish(stats) => {
+                    self.stats.send_replace(stats);
+                }
+                Command::Finish(result) => self.result = Some(result),
             }
         }
     }
 
-    /// Announces us to `tracker`. An error is in the log at once.
-    fn announce(&mut self, tracker: TrackerId, event: Option<AnnounceEvent>, progress: Progress) {
+    /// Announces us to one tracker. An error is in the log at once.
+    fn announce(&mut self, announce: Announce) {
         let discovery = Arc::clone(&self.discovery);
-        self.discovering.spawn(async move {
-            let announcing = async { discovery.announce(tracker, event, progress).await };
-            match catch_panic(announcing).await {
-                Ok(Ok(interval)) => Event::Announced { tracker, interval },
-                Ok(Err(err)) => {
-                    warn!("{err:#}");
+        let stop = self.stop_discovery.clone();
+        let events = self.events_tx.clone();
+        self.tasks.spawn(async move {
+            let (tracker, about) = (announce.tracker, announce.event);
+            let announcing = async { discovery.announce(announce).await };
+            let event = match catch_panic(stop.run_until_cancelled(announcing)).await {
+                Ok(Some(Ok(AnnounceResponse {
+                    interval,
+                    token,
+                    peers,
+                    skipped_peers: _,
+                }))) => Event::Announced {
+                    tracker,
+                    interval,
+                    token,
+                    peers,
+                },
+                Ok(Some(Err(err))) => {
+                    match about {
+                        Some(AnnounceEvent::Stopped) => error!("{err:#}"),
+                        Some(AnnounceEvent::Started) | None => warn!("{err:#}"),
+                    }
                     Event::AnnounceFailed(tracker)
                 }
+                Ok(None) => Event::AnnounceFailed(tracker),
                 // A bug of our own, unlike a tracker that fails
                 Err(panic) => {
                     error!("an announce to {tracker:?} failed: {panic:#}");
                     Event::AnnounceFailed(tracker)
                 }
-            }
+            };
+            // Without a loop there is nobody to tell
+            let _ = events.send(event).await;
         });
     }
 
     /// Searches the DHT. An error is in the log at once.
     fn search_dht(&mut self) {
         let discovery = Arc::clone(&self.discovery);
-        self.discovering.spawn(async move {
-            let searching = async { discovery.search_dht().await };
-            if let Err(err) = catch_panic(searching).await.unwrap_or_else(Err) {
-                error!("DHT search failed: {err:#}");
+        let stop = self.stop_discovery.clone();
+        let events = self.events_tx.clone();
+        self.tasks.spawn(async move {
+            let searching = async { discovery.search_dht(&events).await };
+            match catch_panic(stop.run_until_cancelled(searching)).await {
+                Ok(None | Some(Ok(()))) => {}
+                Ok(Some(Err(err))) | Err(err) => error!("DHT search failed: {err:#}"),
             }
-            Event::SearchEnded
+            // Without a loop there is nobody to tell
+            let _ = events.send(Event::SearchEnded).await;
         });
     }
 
-    /// A task in `discovering` is done.
-    fn discovered(&mut self, event: Result<Event, JoinError>) {
-        self.handle(event.expect("panics are caught, and nothing aborts it before the end"));
-    }
-
-    /// Connects to `addr`, once there is room for one more. Waits for that rather than
-    /// fail, because a failed dial counts against the address.
-    fn dial(&mut self, addr: SocketAddr) {
-        let permits = Arc::clone(&self.connection_permits);
+    fn dial(&mut self, id: SessionId, addr: SocketAddr, limit: Duration) {
+        info!("connecting to {addr}...");
         let transport = Arc::clone(&self.transport);
         let ours = self.handshake.clone();
-        let shaking_hands = attempt(self.connect_timeout, async move {
-            initiate(transport.dial(addr).await?, &ours).await
-        });
-        self.handshakes.spawn(async move {
-            let permit = permits.acquire_owned().await.expect("nobody closes this");
-            info!("connecting to {addr}...");
-            match shaking_hands.await {
-                Ok(peer) => Attempt::Connected(addr, peer, permit),
-                Err(err) => {
-                    debug!("failed to connect to {addr}: {err:#}");
-                    Attempt::DialFailed(addr)
-                }
-            }
+        let connection = self.open(id);
+        self.tasks.spawn(async move {
+            let connecting = async move { initiate(transport.dial(addr).await?, &ours).await };
+            let peer = attempt(limit, &connection.hang_up, connecting)
+                .await
+                .inspect_err(|err| debug!("failed to connect to {addr}: {err:#}"));
+            connection.run(addr, peer).await;
         });
     }
 
-    /// A peer dialed us from `addr`.
-    fn respond(&mut self, incoming: T::Incoming, addr: SocketAddr) {
-        let Ok(permit) = Arc::clone(&self.connection_permits).try_acquire_owned() else {
-            debug!("refused the connection from {addr}: there are too many");
-            return;
+    /// Lets the peer in that has just dialed us from `addr`.
+    fn accept(&mut self, id: SessionId, addr: SocketAddr, limit: Duration) {
+        let incoming = self.incoming.take().expect("nobody has dialed us");
+        let transport = Arc::clone(&self.transport);
+        let ours = self.handshake.clone();
+        let connection = self.open(id);
+        self.tasks.spawn(async move {
+            let connecting =
+                async move { respond(transport.complete(incoming).await?, &ours).await };
+            let peer = attempt(limit, &connection.hang_up, connecting)
+                .await
+                .inspect_err(|err| debug!("refused the connection from {addr}: {err:#}"));
+            connection.run(addr, peer).await;
+        });
+    }
+
+    /// Makes both ends of a new connection, and keeps the loop's.
+    fn open(&mut self, id: SessionId) -> Connection {
+        let (to_peer, to_peer_rx) = mpsc::unbounded_channel();
+        let hang_up = CancellationToken::new();
+        let handle = ConnectionHandle {
+            to_peer,
+            hang_up: hang_up.clone(),
         };
-        let transport = Arc::clone(&self.transport);
-        let ours = self.handshake.clone();
-        let shaking_hands = attempt(self.connect_timeout, async move {
-            respond(transport.complete(incoming).await?, &ours).await
-        });
-        self.handshakes.spawn(async move {
-            match shaking_hands.await {
-                Ok(peer) => Attempt::Connected(addr, peer, permit),
-                Err(err) => {
-                    debug!("refused the connection from {addr}: {err:#}");
-                    Attempt::AcceptFailed
-                }
-            }
-        });
-    }
-
-    /// A task in `handshakes` is done.
-    fn attempted(&mut self, attempt: Result<Attempt<T::Stream>, JoinError>) {
-        match attempt.expect("panics are caught, and nothing aborts it before the end") {
-            Attempt::Connected(addr, peer, permit) => self.connected(addr, peer, permit),
-            Attempt::DialFailed(addr) => self.handle(Event::DialFailed(addr)),
-            Attempt::AcceptFailed => {}
+        self.handles.insert(id, handle);
+        Connection {
+            id,
+            to_peer: to_peer_rx,
+            hang_up,
+            events: self.events_tx.clone(),
+            context: self.session_context.clone(),
         }
     }
 
-    fn connected(
-        &mut self,
-        addr: SocketAddr,
-        peer: Handshaken<T::Stream>,
-        permit: OwnedSemaphorePermit,
-    ) {
-        let id = self.session_ids.next_id();
-        info!("{id:?} connected to {addr}");
-        let (to_peer, to_peer_rx) = mpsc::unbounded_channel();
-        self.to_peers.insert(id, to_peer);
-        // The swarm has to know the session before it hears from it
-        self.handle(Event::Connected(id, addr));
-        self.sessions.spawn(run_session(
-            id,
-            peer,
-            permit,
-            to_peer_rx,
-            self.events_tx.clone(),
-            self.session_context.clone(),
-        ));
+    /// Reads a block for a peer. If it can't be read, the swarm says so in the log.
+    fn read(&mut self, to: SessionId, range: ByteRange) {
+        let store = Arc::clone(&self.store);
+        let events = self.events_tx.clone();
+        self.tasks.spawn(async move {
+            let reading = spawn_blocking(move || store.read(range));
+            // If the loop is dropped while this waits for a thread, it never starts
+            let read = AbortOnDropHandle::new(reading).await;
+            // The outer error is a panic
+            let event = match read.unwrap_or_else(|err| Err(err.into())) {
+                Ok(data) => Event::BlockRead { to, range, data },
+                Err(err) => Event::ReadFailed {
+                    to,
+                    range,
+                    reason: err.to_string(),
+                },
+            };
+            // Without a loop there is nobody to tell
+            let _ = events.send(event).await;
+        });
     }
 
-    /// Verifies a piece and writes it to disk, when it is its turn. An error is in the
-    /// log at once.
+    /// Verifies a piece and writes it to disk. An error is in the log at once.
     fn store(&mut self, piece: PieceIndex, data: PieceData) {
-        let store = Arc::clone(&self.session_context.store);
-        let permits = Arc::clone(&self.store_permits);
-        self.stores.spawn(async move {
-            let _permit = permits.acquire().await.expect("nobody closes this");
+        let store = Arc::clone(&self.store);
+        let events = self.events_tx.clone();
+        self.tasks.spawn(async move {
             let storing = spawn_blocking(move || store.store(piece, &data));
             // If the loop is dropped while this waits for a thread, it never starts
-            let verdict = AbortOnDropHandle::new(storing)
-                .await
-                // A panic is an error like any other
-                .unwrap_or_else(|err| Err(io::Error::other(err)))
-                .with_context(|| format!("failed to store piece {piece}"))
-                .inspect_err(|err| error!("{err:#}"))?;
-            Ok(match verdict {
-                Verdict::Stored => Event::PieceStored(piece),
-                Verdict::Corrupt => {
+            let verdict = AbortOnDropHandle::new(storing).await;
+            // A panic is an error like any other
+            let event = match verdict.unwrap_or_else(|err| Err(io::Error::other(err))) {
+                Ok(Verdict::Stored) => Event::PieceStored(piece),
+                Ok(Verdict::Corrupt) => {
                     warn!("piece {piece} is corrupt");
                     Event::PieceCorrupt(piece)
                 }
-            })
+                Err(err) => {
+                    let reason = err.to_string();
+                    let failure = StoreError { piece, reason };
+                    error!("{failure}");
+                    Event::StoreFailed(failure)
+                }
+            };
+            // Without a loop there is nobody to tell
+            let _ = events.send(event).await;
         });
     }
+}
 
-    /// A task in `stores` is done.
-    fn stored(&mut self, event: Result<Result<Event>, JoinError>) -> Result<()> {
-        self.handle(event??);
-        match self.swarm.phase() {
-            Phase::Leeching => {}
-            // This was the last piece, because there is nothing to store afterwards
-            Phase::Seeding => {
-                info!("the download is complete");
-                self.publish();
+impl Connection {
+    /// Runs the session, unless we failed to connect. Always reports the end, and that
+    /// only once.
+    async fn run<S: Stream>(self, addr: SocketAddr, peer: Result<Handshaken<S>>) {
+        let Self {
+            id,
+            to_peer,
+            hang_up,
+            events,
+            context,
+        } = self;
+        let end = match peer {
+            Ok(peer) => {
+                info!("{id:?} connected to {addr}");
+                // The swarm has to know the session before it hears from it. Without a loop
+                // there is nobody to tell.
+                let _ = events.send(Event::Connected(id)).await;
+                let session = session::run(id, peer, to_peer, hang_up, events.clone(), context);
+                match catch_panic(session).await {
+                    Ok(end) => info!("{id:?} ended: {end}"),
+                    Err(err) => error!("{id:?} ended: {err}"),
+                }
+                Event::Disconnected(id)
             }
-        }
-        Ok(())
+            Err(_) => Event::ConnectFailed(id),
+        };
+        // Through the same channel as the peer's last blocks, so it can't overtake them
+        let _ = events.send(end).await;
     }
 }
 
 /// Sends every peer that dials us to `accepted`, until nobody wants them. Waits for
 /// `retry` after an error.
-async fn accept<T: Transport>(
+async fn accept_all<T: Transport>(
     transport: Arc<T>,
     accepted: mpsc::Sender<(T::Incoming, SocketAddr)>,
     retry: Duration,
@@ -526,13 +493,20 @@ async fn accept<T: Transport>(
     }
 }
 
-/// Fails if `connecting` takes longer than `limit`, or panics.
-async fn attempt<P>(limit: Duration, connecting: impl Future<Output = Result<P>>) -> Result<P> {
+/// Fails if `connecting` takes longer than `limit`, or panics, or at `hang_up`.
+async fn attempt<P>(
+    limit: Duration,
+    hang_up: &CancellationToken,
+    connecting: impl Future<Output = Result<P>>,
+) -> Result<P> {
     // Drops `connecting` inside, because that can panic too
     let limited = async move {
-        timeout(limit, connecting)
-            .await
-            .unwrap_or_else(|_| Err(anyhow!("it took longer than {limit:?}")))
+        tokio::select! {
+            connected = timeout(limit, connecting) => {
+                connected.unwrap_or_else(|_| Err(anyhow!("it took longer than {limit:?}")))
+            }
+            () = hang_up.cancelled() => Err(anyhow!("we closed the connection")),
+        }
     };
     catch_panic(limited).await?
 }
@@ -545,24 +519,4 @@ pub async fn catch_panic<R>(task: impl Future<Output = R>) -> Result<R> {
         let message = literal.or(panic.downcast_ref::<String>().map(String::as_str));
         anyhow!("it panicked: {}", message.unwrap_or("(no message)"))
     })
-}
-
-/// Runs a session, and always reports its end. By then, `permit` is free again.
-async fn run_session<S: Stream>(
-    id: SessionId,
-    peer: Handshaken<S>,
-    permit: OwnedSemaphorePermit,
-    to_peer: UnboundedReceiver<ToPeer>,
-    events: mpsc::Sender<Event>,
-    context: SessionContext,
-) {
-    let session = session::run(id, peer, to_peer, events.clone(), context);
-    match catch_panic(session).await {
-        Ok(end) => info!("{id:?} ended: {end}"),
-        Err(err) => error!("{id:?} ended: {err}"),
-    }
-    drop(permit);
-    // Through the same channel as the peer's last blocks, so it can't overtake them.
-    // Without a loop there is nobody to tell.
-    let _ = events.send(Event::Disconnected(id)).await;
 }

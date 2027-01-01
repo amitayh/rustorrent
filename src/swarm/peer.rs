@@ -2,16 +2,24 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use log::Level;
 use tokio::time::Instant;
 
-use crate::core::RateLimit;
 use crate::geometry::PieceSet;
-use crate::swarm::event::ToPeer;
+use crate::swarm::config::SwarmConfig;
+use crate::swarm::event::{Command, SessionId, ToPeer};
+use crate::swarm::outbox::Outbox;
+use crate::swarm::rate_limit::RateLimit;
 use crate::swarm::stats::RateMeter;
+use crate::swarm::uploads::Uploads;
 
 /// What we know about the peer of one session.
 pub struct Peer {
     pub addr: SocketAddr,
+    pub link: Link,
+    /// When its last message arrived, or when it connected
+    pub heard_at: Instant,
+    pub outbox: Outbox,
     /// The pieces it has told us about
     pub has: PieceSet,
     /// What we last told it
@@ -25,8 +33,24 @@ pub struct Peer {
     pub their_interest: Interest,
     /// What we last told it
     service: Service,
+    pub uploads: Uploads,
     /// Of the block data we sent it
     pub upload: RateMeter,
+    /// The limit on what we read for it
+    pub upload_limit: RateLimit,
+    /// Which of all the reads was the last one for it. 0 if there was none.
+    pub last_read: u64,
+    /// For the log. The peer could fill it by asking for a block again and again.
+    pub failed_read_level: Level,
+}
+
+/// Whether the session goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Open,
+    /// We hung up, and the session is about to end. The blocks that the peer had sent
+    /// before that still count.
+    HungUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,47 +104,85 @@ pub enum InFlight {
 
 impl Peer {
     /// A peer that just connected. `has` is empty: it tells us later.
-    pub fn new(
-        addr: SocketAddr,
-        has: PieceSet,
-        rate_window: Duration,
-        download_limit: RateLimit,
-    ) -> Self {
+    pub fn new(now: Instant, addr: SocketAddr, has: PieceSet, config: &SwarmConfig) -> Self {
         Self {
             addr,
+            link: Link::Open,
+            heard_at: now,
+            outbox: Outbox::new(now),
             has,
             our_interest: Interest::NotInterested,
             supply: Supply::ChokesUs,
-            download: RateMeter::new(rate_window),
-            download_limit,
+            download: RateMeter::new(config.rate_window),
+            download_limit: RateLimit::new(config.downloading.rates.per_peer),
             their_interest: Interest::NotInterested,
             service: Service::WeChoke,
-            upload: RateMeter::new(rate_window),
+            uploads: Uploads::new(),
+            upload: RateMeter::new(config.rate_window),
+            upload_limit: RateLimit::new(config.uploading.rates.per_peer),
+            last_read: 0,
+            failed_read_level: Level::Warn,
         }
     }
 
-    /// Returns the message that tells the peer, if this is a change.
-    pub fn set_our_interest(&mut self, interest: Interest) -> Option<ToPeer> {
+    /// Nothing goes to a peer that we hung up on.
+    pub fn send(&self, id: SessionId, message: ToPeer, commands: &mut Vec<Command>) {
+        match self.link {
+            Link::Open => commands.push(Command::Send(id, message)),
+            Link::HungUp => {}
+        }
+    }
+
+    /// Sends the blocks whose turn it is.
+    pub fn send_blocks(&mut self, id: SessionId, commands: &mut Vec<Command>) {
+        while let Some((range, data)) = self.uploads.next_block() {
+            self.send(id, ToPeer::Block { range, data }, commands);
+        }
+    }
+
+    pub fn service(&self) -> Service {
+        self.service
+    }
+
+    /// Tells the peer if this is a change.
+    pub fn set_our_interest(
+        &mut self,
+        id: SessionId,
+        interest: Interest,
+        commands: &mut Vec<Command>,
+    ) {
         if self.our_interest == interest {
-            return None;
+            return;
         }
         self.our_interest = interest;
-        Some(match interest {
+        let message = match interest {
             Interest::NotInterested => ToPeer::NotInterested,
             Interest::Interested => ToPeer::Interested,
-        })
+        };
+        self.send(id, message, commands);
     }
 
-    /// Returns the message that tells the peer, if this is a change.
-    pub fn set_service(&mut self, service: Service) -> Option<ToPeer> {
+    /// Tells the peer if this is a change. When we choke it, what it asked for is dropped.
+    pub fn set_service(&mut self, id: SessionId, service: Service, commands: &mut Vec<Command>) {
         if self.service == service {
-            return None;
+            return;
         }
         self.service = service;
-        Some(match service {
-            Service::WeChoke => ToPeer::Choke,
+        let message = match service {
+            Service::WeChoke => {
+                self.uploads.clear();
+                ToPeer::Choke
+            }
             Service::WeServe => ToPeer::Unchoke,
-        })
+        };
+        self.send(id, message, commands);
+    }
+
+    /// From here on, nothing is sent to the peer, and nothing is read for it.
+    pub fn hang_up(&mut self) {
+        self.link = Link::HungUp;
+        self.service = Service::WeChoke;
+        self.uploads.clear();
     }
 }
 

@@ -12,7 +12,7 @@ use log::{error, info};
 use mainline::{Dht, DhtBuilder};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -22,15 +22,10 @@ use crate::discovery::tracker::{self, Trackers};
 use crate::discovery::{Sources, dht, tiers};
 use crate::metainfo::Metainfo;
 use crate::swarm::PeerSources;
-use crate::swarm::event::Progress;
 use crate::swarm::stats::Stats;
 use crate::transport::Tcp;
 use config::Config;
 use event_loop::{OpenTorrent, catch_panic};
-
-/// How many addresses can wait for the event loop. When there are more, the trackers
-/// and the DHT wait.
-const FOUND_BUFFER: usize = 128;
 
 /// Downloads a torrent and uploads it to others, until [`Self::stop`] or until it
 /// fails.
@@ -50,8 +45,7 @@ impl Client {
     /// starts to look for peers. Returns after all the files are checked, which can
     /// take long.
     ///
-    /// Later, a piece that can't be written ends the client at once: see
-    /// [`Self::stats`].
+    /// Later, a piece that can't be written ends the client: see [`Self::stats`].
     ///
     /// Reading files can't be stopped halfway. So if this is dropped before it
     /// returns, a check that has started goes on in the background. Nothing comes
@@ -63,22 +57,26 @@ impl Client {
     /// [`Self::start`] with `dht` to build the node, in the place of the one on the real
     /// DHT
     async fn start_with(metainfo: Metainfo, config: Config, dht: DhtBuilder) -> Result<Self> {
-        ensure!(!config.tick_interval.is_zero(), "the tick interval is 0");
+        ensure!(
+            !config.swarm.tick_interval.is_zero(),
+            "the tick interval is 0"
+        );
         for (wait, what) in [
             (config.swarm.announcing.first_retry, "retry announcing"),
             (config.tracker.first_resend, "send a request again"),
             (config.swarm.searching.first_retry, "retry the DHT search"),
-            (config.connections.accept_retry, "retry accepting"),
-            (config.swarm.first_redial, "dial again"),
+            (config.network.accept_retry, "retry accepting"),
+            (config.swarm.connecting.first_redial, "dial again"),
         ] {
             ensure!(!wait.is_zero(), "the wait to {what} is 0");
         }
-        let rates = &config.rates;
+        let swarm = &config.swarm;
+        let (download, upload) = (&swarm.downloading.rates, &swarm.uploading.rates);
         for (limit, rate) in [
-            ("total download", rates.download.total),
-            ("total upload", rates.upload.total),
-            ("download per peer", rates.download.per_peer),
-            ("upload per peer", rates.upload.per_peer),
+            ("total download", download.total),
+            ("total upload", upload.total),
+            ("download per peer", download.per_peer),
+            ("upload per peer", upload.per_peer),
         ] {
             match rate {
                 MaxRate::Unlimited => (),
@@ -112,45 +110,31 @@ impl Client {
             port,
             config: config.tracker.clone(),
         };
-        let (found_tx, found) = mpsc::channel(FOUND_BUFFER);
-        let node = dht::Node::new(dht, info_hash, port, found_tx.clone());
+        let node = dht::Node::new(dht, info_hash, port);
         let opening = spawn_blocking(move || OpenTorrent::open(metainfo, config));
         // If this is dropped while the check waits for a thread, it never starts
         let torrent = AbortOnDropHandle::new(opening).await??;
 
         let (stats_tx, stats) = watch::channel(torrent.stats());
         let stop = CancellationToken::new();
-        let (trackers, tracker_groups) = Trackers::new(tracker_groups, to_trackers, http, found_tx);
-        let trackers = Arc::new(trackers);
-        let discovery = Sources {
-            trackers: Arc::clone(&trackers),
-            node,
-        };
+        let (trackers, tracker_groups) = Trackers::new(tracker_groups, to_trackers, http);
         let event_loop = event_loop::run(
             torrent,
             Arc::new(transport),
-            Arc::new(discovery),
+            Arc::new(Sources { trackers, node }),
             PeerSources {
                 tracker_groups,
                 visibility,
             },
-            found,
             stats_tx,
             stop.clone(),
         );
-        let last_stats = stats.clone();
         let running = tokio::spawn(async move {
             // A panic is an error like any other
-            let result = catch_panic(event_loop).await.unwrap_or_else(|err| {
+            catch_panic(event_loop).await.unwrap_or_else(|err| {
                 error!("the event loop failed: {err:#}");
                 Err(err.context("the event loop failed"))
-            });
-            // Only now, so that the trackers get the last stats
-            let progress = Progress::from(&*last_stats.borrow());
-            if let Err(err) = catch_panic(trackers.announce_stopped(progress)).await {
-                error!("failed to tell the trackers we stopped: {err:#}");
-            }
-            result
+            })
         });
         Ok(Self {
             stats,
@@ -159,8 +143,10 @@ impl Client {
         })
     }
 
-    /// How the torrent is doing, starting with the pieces that were on disk. When
-    /// the client fails, `changed` does too, and [`Self::stop`] says why.
+    /// How the torrent is doing, starting with the pieces that were on disk. When the
+    /// client fails, `changed` fails too, and [`Self::stop`] says why. If it was a piece
+    /// that can't be written, the trackers are told before that, which can take up to
+    /// [`stop_timeout`](crate::AnnounceConfig::stop_timeout).
     pub fn stats(&self) -> watch::Receiver<Stats> {
         self.stats.clone()
     }
@@ -168,9 +154,12 @@ impl Client {
     /// Stops everything. Returns when the trackers are told, or didn't answer in time.
     ///
     /// Before that, the pieces that are complete are written, however long the disk
-    /// takes. If one can't be written, returns the error, after trying the others. If
-    /// the client failed before this, returns why. The pieces that waited for the disk
-    /// then are lost, and will be downloaded again.
+    /// takes. If one can't be written, returns the error, after trying the others.
+    ///
+    /// A piece that can't be written before this ends the client by itself: it tells the
+    /// trackers, and then the [`Self::stats`] end. This returns why the client failed,
+    /// after waiting for the trackers if they are still being told. The pieces that waited
+    /// for the disk are lost, and will be downloaded again.
     pub async fn stop(self) -> Result<()> {
         self.stop.cancel();
         self.running.await?

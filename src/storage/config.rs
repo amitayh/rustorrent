@@ -4,9 +4,6 @@ use std::thread::available_parallelism;
 /// How to use the disk.
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
-    /// The most pieces that are verified and written to disk at the same time.
-    /// `NonZeroUsize::MAX` means no limit.
-    pub max_concurrent_stores: NonZeroUsize,
     /// The most bytes one write takes, but at least a block. `usize::MAX` means one
     /// write for each piece.
     pub write_size: usize,
@@ -20,15 +17,13 @@ pub struct StorageConfig {
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        // Hashing keeps a core busy, so more at a time gains nothing
-        let cores = available_parallelism().unwrap_or(NonZeroUsize::MIN);
         Self {
-            max_concurrent_stores: cores,
             // One write per block is several times slower when many threads write at
             // once, and one per piece copies the whole piece
             write_size: 512 * 1024,
             read_size: const { NonZeroUsize::new(256 * 1024).unwrap() },
-            check_threads: cores,
+            // Hashing keeps a core busy, so more gain nothing
+            check_threads: available_parallelism().unwrap_or(NonZeroUsize::MIN),
         }
     }
 }

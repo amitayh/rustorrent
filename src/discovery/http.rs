@@ -10,7 +10,7 @@ use super::config::TrackerConfig;
 use super::request::AnnounceRequest;
 use super::response::{AnnounceResponse, compact_addresses, one_line};
 use crate::bencoding::Value;
-use crate::swarm::event::AnnounceEvent;
+use crate::swarm::event::{AnnounceEvent, TrackerToken};
 
 /// Announces to `tracker`, and returns what it says. The errors leave out its URL,
 /// which may hold a passkey. The caller limits the time.
@@ -78,9 +78,9 @@ fn announce_url(tracker: &Url, request: &AnnounceRequest) -> Url {
         query.push_str("&event=");
         query.push_str(event.into());
     }
-    if let Some(id) = &request.tracker_id {
+    if let Some(TrackerToken(token)) = &request.token {
         query.push_str("&trackerid=");
-        query.push_str(&url_encode(id));
+        query.push_str(&url_encode(token));
     }
     url.set_query(Some(&query));
     url
@@ -119,8 +119,8 @@ impl TryFrom<Value> for AnnounceResponse {
 
     fn try_from(mut value: Value) -> Result<Self> {
         let interval = value.remove_entry("interval")?.try_into()?;
-        let tracker_id = match value.try_remove_entry("tracker id")? {
-            Some(value) => Some(value.try_into()?),
+        let token = match value.try_remove_entry("tracker id")? {
+            Some(value) => Some(TrackerToken(value.try_into()?)),
             None => None,
         };
         let peers6 = value.try_remove_entry("peers6")?;
@@ -147,7 +147,7 @@ impl TryFrom<Value> for AnnounceResponse {
         }
         Ok(AnnounceResponse {
             interval,
-            tracker_id,
+            token,
             peers,
             skipped_peers,
         })
@@ -205,7 +205,7 @@ mod tests {
             response,
             AnnounceResponse {
                 interval: Duration::from_secs(1800),
-                tracker_id: Some(b"foo".to_vec()),
+                token: Some(TrackerToken(b"foo".to_vec())),
                 peers: vec!["12.34.56.78:51413".parse().unwrap()],
                 skipped_peers: 0,
             }
@@ -369,7 +369,7 @@ mod tests {
             downloaded: 20,
             left: 100,
             event: None,
-            tracker_id: None,
+            token: None,
         }
     }
 

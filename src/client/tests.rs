@@ -24,14 +24,13 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::bencoding::Value;
-use crate::client::config::RateConfig;
 use crate::core::{MaxRate, Rates, Sha1, TransferRate};
 use crate::fixtures::{
     ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, node_of, soon, test_metainfo,
     testnet, three_files, udp_port_is_free, unused_udp_port, with_one_blocking_thread,
 };
 use crate::metainfo::{FileEntry, Info, Visibility};
-use crate::swarm::config::SwarmConfig;
+use crate::swarm::config::{SwarmConfig, UploadConfig};
 use crate::swarm::stats::Phase;
 use crate::transport::Tcp;
 
@@ -48,9 +47,12 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
     Log::start();
     Config {
         port: 0,
-        tick_interval,
         swarm: SwarmConfig {
-            choking_interval: tick_interval,
+            tick_interval,
+            uploading: UploadConfig {
+                choking_interval: tick_interval,
+                ..UploadConfig::default()
+            },
             ..SwarmConfig::default()
         },
         ..Config::new(folder.path().into())
@@ -195,9 +197,9 @@ async fn retrying_without_a_pause_is_refused() {
     let mut searching = config(&folder, TICK);
     searching.swarm.searching.first_retry = Duration::ZERO;
     let mut accepting = config(&folder, TICK);
-    accepting.connections.accept_retry = Duration::ZERO;
+    accepting.network.accept_retry = Duration::ZERO;
     let mut dialing = config(&folder, TICK);
-    dialing.swarm.first_redial = Duration::ZERO;
+    dialing.swarm.connecting.first_redial = Duration::ZERO;
 
     for (config, reason) in [
         (announcing, "retry announcing"),
@@ -216,13 +218,13 @@ async fn retrying_without_a_pause_is_refused() {
 async fn a_rate_limit_below_1_byte_per_second_is_refused() {
     let folder = TempDir::new("client");
     let mut total_download = config(&folder, TICK);
-    total_download.rates.download.total = MaxRate::AtMost(TransferRate::EMPTY);
+    total_download.swarm.downloading.rates.total = MaxRate::AtMost(TransferRate::EMPTY);
     let mut total_upload = config(&folder, TICK);
-    total_upload.rates.upload.total = MaxRate::AtMost(TransferRate::EMPTY);
+    total_upload.swarm.uploading.rates.total = MaxRate::AtMost(TransferRate::EMPTY);
     let mut peer_download = config(&folder, TICK);
-    peer_download.rates.download.per_peer = MaxRate::AtMost(TransferRate::EMPTY);
+    peer_download.swarm.downloading.rates.per_peer = MaxRate::AtMost(TransferRate::EMPTY);
     let mut peer_upload = config(&folder, TICK);
-    peer_upload.rates.upload.per_peer =
+    peer_upload.swarm.uploading.rates.per_peer =
         MaxRate::AtMost(TransferRate::new(1, Duration::from_secs(2)));
 
     for (config, limit) in [
@@ -272,19 +274,17 @@ async fn downloads_from_a_peer_that_the_tracker_knows() {
     assert!(std::fs::read(folder.path().join(ALICE)).unwrap() == alice());
 }
 
-/// How long a download from a seeder takes, if both have these limits
-async fn download_time(seeder_rates: RateConfig, leecher_rates: RateConfig) -> Duration {
+/// How long a download takes with these limits on the seeder and on the leecher
+async fn download_time(upload: Rates, download: Rates) -> Duration {
     let tracker = Tracker::start(LOOPBACK).await;
     let (seeder_folder, folder) = (TempDir::with_alice("client"), TempDir::new("client"));
-    let config = |folder, rates| Config {
-        rates,
-        ..config(folder, TICK)
-    };
-    let seeder_config = config(&seeder_folder, seeder_rates);
+    let mut seeder_config = config(&seeder_folder, TICK);
+    seeder_config.swarm.uploading.rates = upload;
     let seeder = tracker.seeder(test_metainfo(), seeder_config).await;
 
     let started = Instant::now();
-    let leecher_config = config(&folder, leecher_rates);
+    let mut leecher_config = config(&folder, TICK);
+    leecher_config.swarm.downloading.rates = download;
     let leecher = start(tracker.track(test_metainfo()), leecher_config).await;
     let leecher = leecher.unwrap();
     completes(&leecher).await;
@@ -312,35 +312,24 @@ fn limits() -> [Rates; 2] {
     ]
 }
 
-async fn assert_takes_a_second(seeder: RateConfig, leecher: RateConfig) {
-    let elapsed = download_time(seeder.clone(), leecher.clone()).await;
+async fn assert_takes_a_second(upload: Rates, download: Rates) {
+    let elapsed = download_time(upload, download).await;
     assert!(
         elapsed >= Duration::from_secs(1),
-        "{elapsed:?} with the seeder at {seeder:?} and the leecher at {leecher:?}"
+        "{elapsed:?} with uploads at {upload:?} and downloads at {download:?}"
     );
 }
 
 #[tokio::test]
 async fn a_seeder_keeps_to_its_upload_limits() {
-    let [total, per_peer] = limits().map(|upload| {
-        let limited = RateConfig {
-            upload,
-            ..RateConfig::default()
-        };
-        assert_takes_a_second(limited, RateConfig::default())
-    });
+    let [total, per_peer] = limits().map(|upload| assert_takes_a_second(upload, Rates::default()));
     tokio::join!(total, per_peer);
 }
 
 #[tokio::test]
 async fn a_leecher_keeps_to_its_download_limits() {
-    let [total, per_peer] = limits().map(|download| {
-        let limited = RateConfig {
-            download,
-            ..RateConfig::default()
-        };
-        assert_takes_a_second(RateConfig::default(), limited)
-    });
+    let [total, per_peer] =
+        limits().map(|download| assert_takes_a_second(Rates::default(), download));
     tokio::join!(total, per_peer);
 }
 
@@ -473,7 +462,23 @@ async fn stop_returns_once_the_tracker_got_stopped_and_the_last_stats() {
     soon(seeder.stop()).await.unwrap();
 }
 
-/// It hears of the failure at once, whatever the disk does next.
+#[tokio::test]
+async fn the_port_is_free_after_the_stop() {
+    let folder = TempDir::new("client");
+    let port = Tcp::bind(0).await.unwrap().port().unwrap();
+    let config = Config {
+        port,
+        ..config(&folder, TICK)
+    };
+    let client = start(test_metainfo(), config).await.unwrap();
+    assert!(Tcp::bind(port).await.is_err(), "nobody listens");
+
+    soon(client.stop()).await.unwrap();
+
+    Tcp::bind(port).await.expect("it still listens");
+}
+
+/// It ends whatever the disk does next.
 #[tokio::test]
 async fn a_client_that_fails_ends_by_itself_and_stop_says_why() {
     let tracker = Tracker::start(LOOPBACK).await;
@@ -487,7 +492,7 @@ async fn a_client_that_fails_ends_by_itself_and_stop_says_why() {
         with_one_blocking_thread(async move {
             let folder = TempDir::with_read_only_part("client");
             let mut config = config(&folder, TICK);
-            config.storage.max_concurrent_stores = NonZeroUsize::MIN;
+            config.swarm.downloading.max_concurrent_stores = NonZeroUsize::MIN;
             let leecher = start(metainfo, config).await.unwrap();
             let disk = SlowDisk::occupy().await;
             let mut stats = leecher.stats();
@@ -506,10 +511,11 @@ async fn a_client_that_fails_ends_by_itself_and_stop_says_why() {
             let error = format!("{error:#}");
             assert!(error.contains("failed to store piece 0"), "{error}");
             assert!(error.contains("part1.txt"), "{error}");
+            // While the tracker is still ours: other tests use its server after that
+            soon(seeder.stop()).await.unwrap();
         })
     });
     leeching.await.unwrap();
-    soon(seeder.stop()).await.unwrap();
 }
 
 /// Whoever wakes this panics.
@@ -543,14 +549,20 @@ async fn a_panic_in_the_loop_is_a_failure_like_any_other() {
 
     // Nobody else waits for the stats meanwhile. The panic keeps tokio from waking the
     // others too.
-    tracker.has_heard(3).await;
-    assert_eq!(tracker.announces().await[2]["event"], "stopped");
+    let words = "this alarm is part of the test";
+    soon(async {
+        while log.levels_of(words).is_empty() {
+            sleep(TICK).await;
+        }
+    })
+    .await;
     ends(leecher.stats()).await;
     let error = soon(leecher.stop()).await.expect_err("it did not fail");
 
-    let words = "this alarm is part of the test";
     assert!(format!("{error:#}").contains(words), "{error:#}");
     assert_eq!(log.levels_of(words), [Level::Error]);
+    // Nobody told the tracker. It knows that both have started.
+    assert_eq!(tracker.announces().await.len(), 2);
     soon(seeder.stop()).await.unwrap();
 }
 

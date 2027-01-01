@@ -3,13 +3,16 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
+use crate::swarm::event::TrackerToken;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct AnnounceResponse {
     /// Interval that the client should wait between sending regular requests to the tracker.
     pub interval: Duration,
-    /// A string that the client should send back on its next announcements. If absent and a
-    /// previous announce sent a tracker id, do not discard the old value; keep using it.
-    pub tracker_id: Option<Vec<u8>>,
+    /// The "tracker id" of the protocol: a string that the client should send back on its next
+    /// announcements. If absent and a previous announce sent a tracker id, do not discard the
+    /// old value; keep using it.
+    pub token: Option<TrackerToken>,
     pub peers: Vec<SocketAddr>,
     /// Entries of the peer list that could not be read
     pub skipped_peers: usize,

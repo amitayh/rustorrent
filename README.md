@@ -14,41 +14,40 @@ flowchart TB
     discovery["Discovery<br/>trackers and DHT"]
     transport["Transport<br/>dials and accepts peers"]
     session["Sessions<br/>one for each peer"]
-    store["PieceStore<br/>checks and writes pieces"]
+    store["PieceStore<br/>checks, writes and reads pieces"]
     network(["Network"])
     disk[("Disk")]
 
     app <-- "↓ start, stop<br/>↑ Stats" --> client
     client --> loop
-    client -- "Stopped" --> discovery
-    loop <-- "↓ Announce, SearchDht<br/>↑ Announced, AnnounceFailed<br/>↑ SearchEnded, PeerFound" --> discovery
-    loop <-- "↓ Dial<br/>↑ Connected<br/>↑ DialFailed" --> transport
-    loop <-- "↓ Send, HangUp<br/>↑ Received, Uploaded<br/>↑ Disconnected" --> session
-    loop <-- "↓ Store<br/>↑ PieceStored<br/>↑ PieceCorrupt" --> store
+    loop <-- "↓ Announce, SearchDht, StopDiscovery<br/>↑ Announced, AnnounceFailed<br/>↑ SearchEnded, PeerFound" --> discovery
+    loop <-- "↓ Dial, Accept, Refuse<br/>↑ Incoming<br/>↑ Connected, ConnectFailed" --> transport
+    loop <-- "↓ Send, HangUp<br/>↑ Received, Sent<br/>↑ Disconnected" --> session
+    loop <-- "↓ Read, Store<br/>↑ BlockRead, ReadFailed<br/>↑ PieceStored, PieceCorrupt, StoreFailed" --> store
     discovery <--> network
     transport <--> network
     session <--> network
     store <--> disk
 ```
 
-One state machine, the `Swarm`, makes all the decisions: when to look for peers, which blocks to ask for, from whom, and whom to serve. It does no I/O. It is told what happened, and returns what to do:
+One state machine, the `Swarm`, makes all the decisions: when to look for peers, whom to connect to and when to hang up, which blocks to ask for and from whom, whom to serve, how fast, and how to stop. It does no I/O. It is told what happened, and returns what to do:
 
 ```rust
 fn handle(&mut self, now: Instant, event: Event) -> Vec<Command>
 ```
 
-The event loop carries out the commands (↓ in the diagram). It doesn't wait for peers, trackers, the DHT or the disk. Tasks do that, and what comes of it is the next event (↑). The event loop also publishes the `Stats` for the app. When the event loop has ended, the client tells the trackers that we stopped.
+The event loop carries out the commands (↓ in the diagram). It doesn't wait for peers, trackers, the DHT or the disk. Tasks do that, and what comes of it is the next event (↑). The event loop also tells the swarm about the time and the app's `stop`, and publishes the `Stats` for the app.
 
 | Part | Where | What it does |
 | --- | --- | --- |
 | App | `src/main.rs`, `src/ui/` | The binary. It shows the progress, and uses only the public API of the library, which is everything below |
-| Client | `src/client/` | Finds the pieces that are on disk already, then starts the event loop, and stops it |
+| Client | `src/client/` | Finds the pieces that are on disk already, then starts the event loop, and tells it to stop |
 | Discovery | `src/discovery/` | Announces us and finds peers, through HTTP(S) and UDP trackers and the DHT, when the swarm asks for it. A private torrent uses only its trackers |
-| Event loop | `src/client/event_loop.rs` | Turns whatever happens into events, and owns the tasks that announce, search, dial, talk to peers and store pieces |
-| Swarm | `src/swarm/` | Knows every peer and every piece. `TrackerGroup` and `SearchWaits` say when to look for peers, `PieceOrder` ranks the pieces, and `Choker` chooses whom to serve |
+| Event loop | `src/client/event_loop.rs` | Turns whatever happens into events, and owns the tasks that announce, search, connect, talk to peers, and read and store pieces |
+| Swarm | `src/swarm/` | Knows every peer and every piece. `TrackerGroup` and `SearchWaits` say when to look for peers, `PieceOrder` ranks the pieces, `Choker` chooses whom to serve, and `RateLimit` keeps to the speed limits |
 | Transport | `src/transport.rs` | A trait that hands out byte streams to peers. `Tcp` is the only one so far |
-| Session | `src/session/` | Checks what the peer sends, and passes it on to the swarm. It answers upload requests by itself, straight from the `PieceStore` |
-| PieceStore | `src/storage/` | Writes a piece only if it matches its hash. It sees the torrent's files as one range of bytes |
+| Session | `src/session/` | Checks what the peer sends and passes it on to the swarm, and writes what the swarm sends. It has no clock and no disk |
+| PieceStore | `src/storage/` | Writes a piece only if it matches its hash, and reads the blocks to upload. It sees the torrent's files as one range of bytes |
 
 ### Design
 
@@ -56,9 +55,10 @@ The event loop carries out the commands (↓ in the diagram). It doesn't wait fo
 - **Policy apart from bookkeeping**: `PieceOrder` and `Choker` only rank or choose. A bad one can slow a download down, but can't lose a block.
 - **Checked once**: Numbers from a peer or a `.torrent` file are checked where they come in, and become types that can't be wrong, such as `PieceIndex` and `BlockId`.
 - **Bounded queues**: When the event loop falls behind, sessions stop reading, and their peers have to wait. When the disk does, no new piece is started.
-- **Limits at two levels**: Downloads and uploads can each have a limit for all peers together, and one for each peer. A block goes only when both have room. The swarm asks for fewer blocks to keep to them, and uploads wait.
+- **Limits at two levels**: Downloads and uploads can each have a limit for all peers together, and one for each peer. A block goes only when both have room. To keep to them, the swarm waits before it asks a peer for a block, or reads one for a peer.
+- **Stopping in steps**: The swarm ends the connections, waits for the complete pieces to be written, and then tells the trackers that we stopped. A `Client` that is dropped, or whose event loop panics, tells nobody.
 - **Tasks have owners**: Dropping a `Client` ends all its tasks.
-- **Dependencies point one way**: `core` ← `bencoding`, `message` ← `metainfo` ← `geometry` ← `storage`, `swarm` ← `session`, `discovery` ← `client`. A module uses only those to its left, and gets only its own config, such as `SwarmConfig`.
+- **Dependencies point one way**: `core` ← `bencoding`, `message` ← `metainfo` ← `geometry` ← `storage`, `swarm` ← `session`, `discovery` ← `client`. A module uses only those to its left, and gets only its own config, such as `SwarmConfig`, or the values it needs.
 
 ## Contributing
 
