@@ -291,3 +291,59 @@ fn without_a_limit_only_ticks_wake_us() {
     client.wait(1);
     assert_eq!(client.swarm.next_wakeup(), started + 2 * SECOND);
 }
+
+// Both directions
+
+#[test]
+fn each_direction_goes_on_at_its_own_time() {
+    let config = SwarmConfig {
+        downloading: DownloadConfig {
+            rates: total(blocks_per_second(1)),
+            ..patient().downloading
+        },
+        uploading: UploadConfig {
+            rates: total(block_every(3)),
+            ..patient().uploading
+        },
+        // Rare enough that the limits have to wake us up
+        tick_interval: non_zero_duration(10 * SECOND),
+        ..patient()
+    };
+    let mut client = Client::new((2, 20), &[1], config);
+    let leecher = client.connect(&[]);
+    client.interested(leecher);
+    assert_eq!(client.wait(10), [unchoke(leecher)]);
+    client.all_sent(leecher);
+    let seeder = client.connect(&[0]);
+
+    let started = client.now;
+    let mut commands = VecDeque::from(client.unchoke(seeder));
+    for index in 0..8 {
+        let range = WireRange::new(1, index * BLOCK_SIZE, BLOCK_SIZE);
+        commands.extend(client.ask(leecher, range));
+    }
+    let (mut requests, mut reads) = (Vec::new(), Vec::new());
+    loop {
+        let seconds = (client.now - started).as_secs();
+        match commands.pop_front() {
+            Some(Command::Send(_, ToPeer::Request(_))) => requests.push(seconds),
+            Some(Command::Read { to, range }) => {
+                reads.push(seconds);
+                let length = range.length() as u32;
+                let range = WireRange::new(range.piece().into(), range.offset(), length);
+                commands.extend(client.was_read(to, range));
+            }
+            Some(Command::Send(to, ToPeer::Block { .. })) => commands.extend(client.sent(to, 1)),
+            Some(other) => panic!("unexpected {other:?}"),
+            None if client.swarm.next_wakeup() <= started + 12 * SECOND => {
+                commands.extend(client.wake_up_once());
+            }
+            None => break,
+        }
+    }
+
+    // A second's worth at once, and a block more
+    let every_second: Vec<_> = std::iter::once(0).chain(0..12).collect();
+    assert_eq!(requests, every_second);
+    assert_eq!(reads, [0, 2, 5, 8, 11]);
+}

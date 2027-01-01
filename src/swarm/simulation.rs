@@ -31,7 +31,6 @@ use tokio_util::bytes::Bytes;
 use super::config::{
     AnnounceConfig, ConnectConfig, DownloadConfig, SearchConfig, SwarmConfig, UploadConfig,
 };
-use super::connections::Origin;
 use super::event::{
     Announce, AnnounceEvent, Command, Event, FromPeer, SessionId, StoreError, ToPeer, TrackerId,
     TrackerIds, TrackerToken,
@@ -50,7 +49,7 @@ use crate::piece_data::PieceData;
 use customers::{Customers, contents};
 use disk::Disk;
 use peers::{Activity, Appetite, Dialer, Peer, Role, random_dialer, random_roles};
-use places::Places;
+use places::{Origin, Places};
 use rules::{Budget, Limits, Publishing, Rules, Search, Turn};
 use stopping::{STOP_TIMEOUT, Stopping};
 

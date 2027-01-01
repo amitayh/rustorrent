@@ -1,25 +1,18 @@
-use std::net::SocketAddr;
-
-use log::Level;
 use tokio::time::Instant;
 
-use crate::geometry::PieceSet;
 use crate::swarm::config::SwarmConfig;
+use crate::swarm::customer::{Customer, Service};
 use crate::swarm::event::{Command, SessionId, ToPeer};
 use crate::swarm::outbox::Outbox;
 use crate::swarm::rate_limit::RateLimit;
 use crate::swarm::stats::RateMeter;
-use crate::swarm::uploads::Uploads;
 
 /// What we know about the peer of one session.
 pub struct Peer {
-    pub addr: SocketAddr,
     pub link: Link,
     /// When its last message arrived, or when it connected
     pub heard_at: Instant,
     pub outbox: Outbox,
-    /// The pieces it has told us about
-    pub has: PieceSet,
     /// What we last told it
     our_interest: Interest,
     pub supply: Supply,
@@ -27,19 +20,7 @@ pub struct Peer {
     pub download: RateMeter,
     /// The limit on what we ask it for
     pub download_limit: RateLimit,
-    /// What it last told us
-    pub their_interest: Interest,
-    /// What we last told it
-    service: Service,
-    pub uploads: Uploads,
-    /// Of the block data we sent it
-    pub upload: RateMeter,
-    /// The limit on what we read for it
-    pub upload_limit: RateLimit,
-    /// Which of all the reads was the last one for it. 0 if there was none.
-    pub last_read: u64,
-    /// For the log. The peer could fill it by asking for a block again and again.
-    pub failed_read_level: Level,
+    pub customer: Customer,
 }
 
 /// Whether the session goes on.
@@ -79,35 +60,18 @@ pub enum Pace {
     },
 }
 
-/// What we give a peer, whether or not it is interested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Service {
-    /// Nothing: we ignore its upload requests
-    WeChoke,
-    /// The blocks it asks for
-    WeServe,
-}
-
 impl Peer {
-    /// A peer that just connected. `has` is empty: it tells us later.
-    pub fn new(now: Instant, addr: SocketAddr, has: PieceSet, config: &SwarmConfig) -> Self {
+    /// A peer that just connected.
+    pub fn new(now: Instant, config: &SwarmConfig) -> Self {
         Self {
-            addr,
             link: Link::Open,
             heard_at: now,
             outbox: Outbox::new(now),
-            has,
             our_interest: Interest::NotInterested,
             supply: Supply::ChokesUs,
             download: RateMeter::new(config.rate_window),
             download_limit: RateLimit::new(config.downloading.rates.per_peer),
-            their_interest: Interest::NotInterested,
-            service: Service::WeChoke,
-            uploads: Uploads::new(),
-            upload: RateMeter::new(config.rate_window),
-            upload_limit: RateLimit::new(config.uploading.rates.per_peer),
-            last_read: 0,
-            failed_read_level: Level::Warn,
+            customer: Customer::new(config),
         }
     }
 
@@ -121,13 +85,9 @@ impl Peer {
 
     /// Sends the blocks whose turn it is.
     pub fn send_blocks(&mut self, id: SessionId, commands: &mut Vec<Command>) {
-        while let Some((range, data)) = self.uploads.next_block() {
+        while let Some((range, data)) = self.customer.uploads.next_block() {
             self.send(id, ToPeer::Block { range, data }, commands);
         }
-    }
-
-    pub fn service(&self) -> Service {
-        self.service
     }
 
     /// Tells the peer if this is a change.
@@ -150,16 +110,18 @@ impl Peer {
 
     /// Tells the peer if this is a change. When we choke it, what it asked for is dropped.
     pub fn set_service(&mut self, id: SessionId, service: Service, commands: &mut Vec<Command>) {
-        if self.service == service {
+        if self.customer.service() == service {
             return;
         }
-        self.service = service;
         let message = match service {
             Service::WeChoke => {
-                self.uploads.clear();
+                self.customer.choke();
                 ToPeer::Choke
             }
-            Service::WeServe => ToPeer::Unchoke,
+            Service::WeServe => {
+                self.customer.serve();
+                ToPeer::Unchoke
+            }
         };
         self.send(id, message, commands);
     }
@@ -167,7 +129,6 @@ impl Peer {
     /// From here on, nothing is sent to the peer, and nothing is read for it.
     pub fn hang_up(&mut self) {
         self.link = Link::HungUp;
-        self.service = Service::WeChoke;
-        self.uploads.clear();
+        self.customer.choke();
     }
 }

@@ -58,23 +58,58 @@ impl RateLimit {
     }
 }
 
-// A block goes when two limits have room, and counts for both: the `total` of all peers
-// together, and the one of its `peer`. So nothing outside uses one of them alone.
-
-/// When both limits have room again. `None` if they do now.
-pub fn room_at(total: &RateLimit, peer: &RateLimit, now: Instant) -> Option<Instant> {
-    total.room_at(now).max(peer.room_at(now))
+/// The limit for all peers together. Each peer has a [`RateLimit`] of its own too: a block
+/// goes when both have room, and counts for both.
+pub struct SharedLimit {
+    total: RateLimit,
+    /// When something that was held back may go. `None` if nothing was.
+    room_at: Option<Instant>,
 }
 
-pub fn take(total: &mut RateLimit, peer: &mut RateLimit, now: Instant, bytes: usize) {
-    total.take(now, bytes);
-    peer.take(now, bytes);
-}
+impl SharedLimit {
+    pub fn new(rate: MaxRate) -> Self {
+        Self {
+            total: RateLimit::new(rate),
+            room_at: None,
+        }
+    }
 
-/// Undoes a [`take`] of as many bytes.
-pub fn give_back(total: &mut RateLimit, peer: &mut RateLimit, bytes: usize) {
-    total.give_back(bytes);
-    peer.give_back(bytes);
+    /// Whether a block may go now, by this limit and the one of its `peer`. If not,
+    /// [`Self::room_at`] says when to ask again.
+    pub fn has_room(&mut self, peer: &RateLimit, now: Instant) -> bool {
+        let Some(time) = self.total.room_at(now).max(peer.room_at(now)) else {
+            return true;
+        };
+        self.room_at = Some(self.room_at.map_or(time, |room_at| room_at.min(time)));
+        false
+    }
+
+    pub fn take(&mut self, peer: &mut RateLimit, now: Instant, bytes: usize) {
+        self.total.take(now, bytes);
+        peer.take(now, bytes);
+    }
+
+    /// Undoes a [`Self::take`] of as many bytes. What is held back may go now.
+    pub fn give_back(&mut self, peer: &mut RateLimit, now: Instant, bytes: usize) {
+        self.total.give_back(bytes);
+        peer.give_back(bytes);
+        self.room_at = self.room_at.map(|_| now);
+    }
+
+    /// The first time at which something that was held back may go
+    pub fn room_at(&self) -> Option<Instant> {
+        self.room_at
+    }
+
+    /// Whether that time has come. If so, nothing counts as held back any more, until
+    /// [`Self::has_room`] says no again.
+    pub fn has_reopened(&mut self, now: Instant) -> bool {
+        let has_reopened = self.room_at.is_some_and(|time| time <= now);
+        if has_reopened {
+            self.room_at = None;
+        }
+        has_reopened
+    }
 }
 
 #[cfg(test)]
@@ -187,36 +222,98 @@ mod tests {
         }
     }
 
+    /// A limit for all peers, of which so many bytes are taken
+    fn shared(now: Instant, bytes: usize) -> SharedLimit {
+        let mut limit = SharedLimit::new(rate(1000));
+        limit.take(&mut RateLimit::new(rate(1000)), now, bytes);
+        limit
+    }
+
+    /// The limit of a peer that took so many bytes
+    fn used_up(now: Instant, bytes: usize) -> RateLimit {
+        let mut limit = RateLimit::new(rate(1000));
+        limit.take(now, bytes);
+        limit
+    }
+
     #[test]
     fn there_is_room_when_both_levels_have_some() {
         let now = Instant::now();
-        let used_up = |bytes| {
-            let mut limit = RateLimit::new(rate(1000));
-            limit.take(now, bytes);
-            limit
-        };
-        let (sooner, later) = (used_up(2000), used_up(3000));
+        let (sooner, later) = (used_up(now, 2000), used_up(now, 3000));
         let at = later.room_at(now);
         assert!(sooner.room_at(now).is_some() && sooner.room_at(now) < at);
-        assert_eq!(room_at(&sooner, &later, now), at);
-        assert_eq!(room_at(&later, &sooner, now), at);
 
-        let empty = RateLimit::new(rate(1000));
-        assert_eq!(room_at(&empty, &later, now), at);
-        assert_eq!(room_at(&later, &empty, now), at);
-        assert_eq!(room_at(&empty, &empty, now), None);
+        for (total, peer, expected) in [
+            (2000, 3000, at),
+            (3000, 2000, at),
+            (0, 3000, at),
+            (3000, 0, at),
+            (0, 0, None),
+        ] {
+            let mut limit = shared(now, total);
+            let has_room = limit.has_room(&used_up(now, peer), now);
+            assert_eq!(has_room, expected.is_none(), "{total} and {peer}");
+            assert_eq!(limit.room_at(), expected, "{total} and {peer}");
+        }
     }
 
     #[test]
     fn bytes_count_for_both_levels() {
         let now = Instant::now();
-        let mut total = RateLimit::new(rate(1000));
+        let mut limit = SharedLimit::new(rate(1000));
         let mut peer = RateLimit::new(rate(2000));
-        take(&mut total, &mut peer, now, 5000);
-        assert!(total.room_at(now).is_some(), "it doesn't count for all");
+        let unlimited = RateLimit::new(MaxRate::Unlimited);
+        limit.take(&mut peer, now, 5000);
+        assert!(!limit.has_room(&unlimited, now), "it doesn't count for all");
         assert!(peer.room_at(now).is_some(), "it doesn't count for the peer");
-        give_back(&mut total, &mut peer, 5000);
-        assert_eq!(total.room_at(now), None);
+        limit.give_back(&mut peer, now, 5000);
+        assert!(limit.has_room(&unlimited, now));
         assert_eq!(peer.room_at(now), None);
+    }
+
+    #[test]
+    fn remembers_the_first_time_at_which_something_may_go() {
+        let now = Instant::now();
+        let mut limit = SharedLimit::new(MaxRate::Unlimited);
+        let (later, sooner) = (used_up(now, 3000), used_up(now, 2000));
+        assert!(!limit.has_room(&later, now));
+        assert!(!limit.has_room(&sooner, now));
+        assert_eq!(limit.room_at(), sooner.room_at(now));
+
+        // The same in the other order
+        let mut limit = SharedLimit::new(MaxRate::Unlimited);
+        assert!(!limit.has_room(&sooner, now));
+        assert!(!limit.has_room(&later, now));
+        assert_eq!(limit.room_at(), sooner.room_at(now));
+    }
+
+    #[test]
+    fn it_reopens_once() {
+        let now = Instant::now();
+        let mut limit = shared(now, 1500);
+        assert!(!limit.has_room(&RateLimit::new(MaxRate::Unlimited), now));
+        let at = limit.room_at().expect("nothing is held back");
+        assert!(!limit.has_reopened(at - Duration::from_nanos(1)));
+        assert_eq!(limit.room_at(), Some(at));
+        assert!(limit.has_reopened(at));
+        assert_eq!(limit.room_at(), None);
+        assert!(!limit.has_reopened(at));
+    }
+
+    #[test]
+    fn what_is_given_back_lets_others_go_now() {
+        let now = Instant::now();
+        let mut peer = RateLimit::new(MaxRate::Unlimited);
+        let mut limit = SharedLimit::new(rate(1000));
+        limit.take(&mut peer, now, 5000);
+        assert!(!limit.has_room(&peer, now));
+        limit.give_back(&mut peer, now, 5000);
+        assert_eq!(limit.room_at(), Some(now));
+
+        // The same without anything that was held back
+        let mut limit = SharedLimit::new(rate(1000));
+        limit.take(&mut peer, now, 5000);
+        limit.give_back(&mut peer, now, 5000);
+        assert_eq!(limit.room_at(), None);
     }
 }

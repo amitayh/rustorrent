@@ -460,6 +460,8 @@ pub mod tests {
         geometry: Arc<Geometry>,
         states: PieceStates,
         rarity: Availability,
+        /// Of the peers in `rarity`
+        ids: SessionIds,
         now: Instant,
     }
 
@@ -484,7 +486,8 @@ pub mod tests {
                     order,
                     NonZeroUsize::new(max_storing).unwrap(),
                 ),
-                rarity: Availability::new(&geometry),
+                rarity: Availability::new(Arc::clone(&geometry)),
+                ids: SessionIds::default(),
                 geometry,
                 now: Instant::now(),
             }
@@ -563,8 +566,10 @@ pub mod tests {
 
         /// A peer that has `pieces` connects
         fn announce(&mut self, pieces: &[usize]) {
+            let id = self.ids.next_id();
+            self.rarity.add_peer(id);
             for piece in pieces {
-                self.rarity.add_piece(self.piece(*piece));
+                self.rarity.insert(id, self.piece(*piece));
             }
         }
     }

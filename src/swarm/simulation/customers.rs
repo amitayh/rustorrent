@@ -11,8 +11,9 @@ use tokio_util::bytes::Bytes;
 use super::{Budget, Case, ROUNDING, list};
 use crate::geometry::{ByteRange, PieceSet};
 use crate::swarm::config::{ConnectConfig, UploadConfig};
+use crate::swarm::customer::Service;
 use crate::swarm::event::{Event, FromPeer, SessionId, ToPeer};
-use crate::swarm::peer::{Link, Service};
+use crate::swarm::peer::Link;
 
 /// What the disk has at `range`
 pub fn contents(range: ByteRange) -> Bytes {

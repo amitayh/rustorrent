@@ -7,8 +7,22 @@ use std::net::SocketAddr;
 use tokio::time::Instant;
 
 use super::{Case, FIRST_REDIAL, Limits};
-use crate::swarm::connections::{Connecting, Origin};
 use crate::swarm::event::{Event, SessionId};
+
+/// A connection that is not ready yet, as the simulation keeps track of it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connecting {
+    pub addr: SocketAddr,
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// We dialed the peer
+    Dialed,
+    /// The peer dialed us
+    Accepted,
+}
 
 /// The connections and the addresses, as the swarm has to see them.
 pub struct Places {

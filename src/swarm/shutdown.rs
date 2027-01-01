@@ -4,9 +4,7 @@ use std::collections::BTreeSet;
 use std::mem;
 
 use super::Swarm;
-use super::event::{AnnounceEvent, Command, StoreError, TrackerId};
-use super::search_waits::SearchWaits;
-use super::tracker_group::{DueAnnounce, TrackerGroup};
+use super::event::{Command, StoreError, TrackerId};
 
 /// How far we are with stopping. What a step waits for has to be over before the next
 /// one starts.
@@ -72,11 +70,11 @@ impl Swarm {
 
     /// Ends the client, if it isn't stopping already.
     pub(super) fn store_failed(&mut self, error: StoreError, commands: &mut Vec<Command>) {
-        self.stores.ended();
+        self.downloading.store_failed();
         match &mut self.shutdown {
             Shutdown::Running => {
                 // The disk may take forever for the other pieces
-                self.stores.give_up();
+                self.downloading.give_up_stores();
                 self.begin_stopping(Err(error), commands);
             }
             Shutdown::Ending { result, .. }
@@ -92,10 +90,10 @@ impl Swarm {
 
     /// Takes the first step, from [`Shutdown::Running`].
     fn begin_stopping(&mut self, result: Result<(), StoreError>, commands: &mut Vec<Command>) {
-        let groups = self.tracker_groups.iter();
-        let unanswered = groups.filter_map(TrackerGroup::announcing).collect();
+        let unanswered = self.finder.announcing();
         self.shutdown = Shutdown::Ending { result, unanswered };
-        self.hang_up_on_all(commands);
+        self.connections.close(commands);
+        self.peers.hang_up_on_all(commands);
         commands.push(Command::StopDiscovery);
     }
 
@@ -110,7 +108,7 @@ impl Swarm {
                 {
                     Shutdown::Storing { result }
                 }
-                Shutdown::Storing { result } if !self.stores.is_busy() => {
+                Shutdown::Storing { result } if !self.downloading.is_storing() => {
                     let unanswered = self.tell_trackers(commands);
                     Shutdown::Telling { result, unanswered }
                 }
@@ -134,23 +132,12 @@ impl Swarm {
     /// Whether every connection and the search are over, which [`Shutdown::Ending`] waits
     /// for besides the announces
     fn has_ended(&self) -> bool {
-        let searching = self.search_waits.as_ref();
-        self.connections.len() == 0
-            && self.peers.is_empty()
-            && !searching.is_some_and(SearchWaits::is_searching)
+        self.connections.is_empty() && !self.finder.is_searching()
     }
 
     /// Tells all trackers that know us, at once, and returns them.
     fn tell_trackers(&mut self, commands: &mut Vec<Command>) -> BTreeSet<TrackerId> {
-        let groups = self.tracker_groups.iter();
-        let registered = groups.flat_map(TrackerGroup::registered);
-        let due: Vec<_> = registered
-            .map(|(tracker, token)| DueAnnounce {
-                tracker,
-                event: Some(AnnounceEvent::Stopped),
-                token: token.cloned(),
-            })
-            .collect();
+        let due = self.finder.last_announces();
         let told = due.iter().map(|due| due.tracker).collect();
         self.announce_to(due, self.config.announcing.stop_timeout, commands);
         told

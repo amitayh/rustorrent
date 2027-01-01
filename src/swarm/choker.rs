@@ -1,11 +1,14 @@
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::time::Duration;
 
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
+use tokio::time::Instant;
 
 use crate::core::TransferRate;
+use crate::swarm::config::UploadConfig;
 use crate::swarm::event::SessionId;
 
 /// Chooses which peers to serve.
@@ -16,38 +19,56 @@ use crate::swarm::event::SessionId;
 pub struct Choker {
     /// Without the optimistic one
     slots: NonZeroUsize,
+    /// The time from one round to the next
+    interval: Duration,
     rounds_per_rotation: NonZeroU32,
     /// Rounds since the last rotation, or since the start
     rounds: u32,
     /// Who has the optimistic slot. Nobody has it before the first rotation, and
     /// when its peer is gone it stays empty until the next.
     optimistic: Option<SessionId>,
+    rng: StdRng,
+    /// When the last round was due, or when we started
+    last_round: Instant,
 }
 
 impl Choker {
-    pub fn new(slots: NonZeroUsize, rounds_per_rotation: NonZeroU32) -> Self {
+    /// The first round is due `choking_interval` after `now`.
+    pub fn new(config: &UploadConfig, rng: StdRng, now: Instant) -> Self {
         Self {
-            slots,
-            rounds_per_rotation,
+            slots: config.slots,
+            interval: config.choking_interval,
+            rounds_per_rotation: config.rounds_per_rotation,
             rounds: 0,
             optimistic: None,
+            rng,
+            last_round: now,
         }
     }
 
-    /// Starts a round. `interested` are all peers that want something from us, and
-    /// how fast each one is. Returns the ones to serve until the next round.
+    pub fn is_due(&self, now: Instant) -> bool {
+        now - self.last_round >= self.interval
+    }
+
+    /// Starts a round, which is due. `interested` are all peers that want something from
+    /// us, and how fast each one is. Returns the ones to serve until the next round.
     pub fn rechoke(
         &mut self,
+        now: Instant,
         mut interested: Vec<(SessionId, TransferRate)>,
-        rng: &mut StdRng,
     ) -> BTreeSet<SessionId> {
+        // Counted from when this round was due, so that late ticks don't add
+        // up. But rounds that were missed altogether are not made up for.
+        let due = self.last_round + self.interval;
+        self.last_round = if now - due < self.interval { due } else { now };
+
         interested.sort_unstable_by_key(|(id, rate)| (Reverse(*rate), *id));
         let (fastest, others) = interested.split_at(interested.len().min(self.slots.get()));
 
         self.rounds += 1;
         if self.rounds == self.rounds_per_rotation.get() {
             self.rounds = 0;
-            self.optimistic = others.choose(rng).map(|(id, _)| *id);
+            self.optimistic = others.choose(&mut self.rng).map(|(id, _)| *id);
         } else {
             let still_interested = |id: &SessionId| interested.iter().any(|(other, _)| other == id);
             self.optimistic = self.optimistic.filter(still_interested);
@@ -64,20 +85,32 @@ mod tests {
     use super::*;
     use crate::swarm::piece_states::tests::sessions;
 
-    /// A [`Choker`] with three slots besides the optimistic one
+    const SECOND: Duration = Duration::from_secs(1);
+    const NANOSECOND: Duration = Duration::from_nanos(1);
+
+    /// With three slots besides the optimistic one
+    fn choker(rounds_per_rotation: u32, now: Instant) -> Choker {
+        let config = UploadConfig {
+            slots: NonZeroUsize::new(3).unwrap(),
+            choking_interval: 10 * SECOND,
+            rounds_per_rotation: NonZeroU32::new(rounds_per_rotation).unwrap(),
+            ..UploadConfig::default()
+        };
+        Choker::new(&config, StdRng::seed_from_u64(0), now)
+    }
+
+    /// A [`Choker`] and the time of its rounds
     struct Rounds {
         choker: Choker,
-        rng: StdRng,
+        now: Instant,
     }
 
     impl Rounds {
         fn new(rounds_per_rotation: u32) -> Self {
+            let now = Instant::now();
             Self {
-                choker: Choker::new(
-                    NonZeroUsize::new(3).unwrap(),
-                    NonZeroU32::new(rounds_per_rotation).unwrap(),
-                ),
-                rng: StdRng::seed_from_u64(0),
+                choker: choker(rounds_per_rotation, now),
+                now,
             }
         }
 
@@ -87,8 +120,25 @@ mod tests {
                 .iter()
                 .map(|(id, rate)| (*id, TransferRate::from_bytes_per_second(*rate)))
                 .collect();
-            self.choker.rechoke(interested, &mut self.rng)
+            self.now += 10 * SECOND;
+            self.choker.rechoke(self.now, interested)
         }
+    }
+
+    #[test]
+    fn rounds_are_due_an_interval_apart() {
+        let now = Instant::now();
+        let mut choker = choker(3, now);
+        assert!(!choker.is_due(now + 10 * SECOND - NANOSECOND));
+        assert!(choker.is_due(now + 10 * SECOND));
+        // A round that is late doesn't put off the next one
+        choker.rechoke(now + 13 * SECOND, Vec::new());
+        assert!(!choker.is_due(now + 20 * SECOND - NANOSECOND));
+        assert!(choker.is_due(now + 20 * SECOND));
+        // Rounds that were missed altogether are not made up for
+        choker.rechoke(now + 95 * SECOND, Vec::new());
+        assert!(!choker.is_due(now + 105 * SECOND - NANOSECOND));
+        assert!(choker.is_due(now + 105 * SECOND));
     }
 
     #[test]
