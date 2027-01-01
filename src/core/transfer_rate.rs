@@ -62,12 +62,27 @@ impl Ord for TransferRate {
     }
 }
 
+/// A rate that is high enough for a limit: at least 1 byte per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateCap(TransferRate);
+
+impl RateCap {
+    /// `None` if `rate` is below 1 byte per second.
+    pub fn new(rate: TransferRate) -> Option<Self> {
+        (rate.bytes_per_second() >= 1.0).then_some(Self(rate))
+    }
+
+    pub fn rate(self) -> TransferRate {
+        self.0
+    }
+}
+
 /// The highest rate at which bytes may go.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum MaxRate {
     #[default]
     Unlimited,
-    AtMost(TransferRate),
+    AtMost(RateCap),
 }
 
 /// The highest rates in one direction: down or up.
@@ -192,6 +207,20 @@ mod tests {
         }
 
         assert_eq!(rate.rate().bytes_per_second(), 0.0);
+    }
+
+    #[test]
+    fn a_cap_is_at_least_1_byte_per_second() {
+        for rate in [TransferRate::EMPTY, TransferRate::new(1, 2 * SEC)] {
+            assert_eq!(RateCap::new(rate), None);
+        }
+        for rate in [
+            TransferRate::from_bytes_per_second(1),
+            TransferRate::new(u64::MAX, Duration::from_nanos(1)),
+        ] {
+            let cap = RateCap::new(rate).unwrap();
+            assert_eq!(cap.rate(), rate);
+        }
     }
 
     #[test]

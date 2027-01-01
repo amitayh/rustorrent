@@ -19,7 +19,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use url::Url;
 
-use crate::core::{Md5, Sha1};
+use crate::core::{MaxRate, Md5, NonZeroDuration, RateCap, Sha1, TransferRate};
 use crate::metainfo::{FileEntry, Info, Metainfo, Visibility};
 
 /// Where a test dials another client that listens on all addresses.
@@ -34,6 +34,14 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 /// Waits for `what`, but not for longer than [`PATIENCE`].
 pub async fn soon<R>(what: impl Future<Output = R>) -> R {
     timeout(PATIENCE, what).await.expect("it takes too long")
+}
+
+pub const fn non_zero_duration(duration: Duration) -> NonZeroDuration {
+    NonZeroDuration::new(duration).unwrap()
+}
+
+pub fn at_most(rate: TransferRate) -> MaxRate {
+    MaxRate::AtMost(RateCap::new(rate).unwrap())
 }
 
 /// The file with the text of "Alice in Wonderland"

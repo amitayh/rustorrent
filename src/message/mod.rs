@@ -47,7 +47,7 @@ pub enum Message {
     ///
     /// The **have** message is fixed length. The payload is the zero-based index of a piece that
     /// has just been successfully downloaded and verified via the hash.
-    Have(usize),
+    Have(u32),
 
     /// # bitfield: <len=0001+X><id=5><bitfield>
     ///
@@ -89,8 +89,8 @@ pub enum Message {
     /// * **begin**: integer specifying the zero-based byte offset within the piece
     /// * **block**: block of data, which is a subset of the piece specified by index.
     Block {
-        piece: usize,
-        offset: usize,
+        piece: u32,
+        offset: u32,
         data: Bytes,
     },
 

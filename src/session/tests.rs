@@ -180,7 +180,7 @@ impl Session {
 
     /// The swarm sends the block at `range`
     fn send_block(&self, range: WireRange) {
-        let data = vec![0; range.length].into();
+        let data = vec![0; range.length as usize].into();
         let range = self.range(range);
         self.send(ToPeer::Block { range, data });
     }
@@ -193,18 +193,18 @@ impl Session {
 }
 
 /// This many different ranges of 100 bytes
-fn small_ranges(count: usize) -> Vec<WireRange> {
+fn small_ranges(count: u32) -> Vec<WireRange> {
     (0..count)
         .map(|index| WireRange::new(index % 5, index, 100))
         .collect()
 }
 
 /// A block message with zeros
-fn block_message(piece: usize, offset: usize, length: usize) -> Message {
+fn block_message(piece: u32, offset: u32, length: u32) -> Message {
     Message::Block {
         piece,
         offset,
-        data: vec![0; length].into(),
+        data: vec![0; length as usize].into(),
     }
 }
 
@@ -263,11 +263,7 @@ async fn what_we_have_no_use_for_shows_that_the_peer_is_there() {
         Message::Request(WireRange::new(6, 0, 1)),
         Message::Request(WireRange::new(0, 0, 0)),
         Message::Request(WireRange::new(0, 32_767, 2)),
-        Message::Request(WireRange::new(
-            u32::MAX as usize,
-            u32::MAX as usize,
-            u32::MAX as usize,
-        )),
+        Message::Request(WireRange::new(u32::MAX, u32::MAX, u32::MAX)),
         Message::Cancel(WireRange::new(6, 0, 1)),
         Message::Cancel(WireRange::new(0, 32_768, 1)),
     ] {
@@ -414,7 +410,7 @@ async fn a_block_in_many_parts_survives_our_own_messages() {
     for (index, part) in wire.chunks(1000).enumerate() {
         session.peer.get_mut().write_all(part).await.unwrap();
         session.send(ToPeer::Have(session.piece(index % 6)));
-        assert_eq!(session.sent().await, Message::Have(index % 6));
+        assert_eq!(session.sent().await, Message::Have(index as u32 % 6));
     }
 
     let block = session.block(0, 0);
@@ -572,7 +568,7 @@ async fn the_last_blocks_of_a_peer_that_hangs_up_arrive() {
 async fn a_message_that_cannot_be_about_the_torrent_ends_the_session() {
     for message in [
         Message::Have(6),
-        Message::Have(u32::MAX as usize),
+        Message::Have(u32::MAX),
         // A spare bit, and a byte too many or too few
         Message::Bitfield(BitSet::from_bytes(&[0b0000_0010])),
         Message::Bitfield(BitSet::from_bytes(&[0, 0])),
@@ -798,7 +794,7 @@ async fn the_session_goes_on_reading_when_it_cannot_write() {
     for index in 0..5 {
         // The swarm doesn't know
         let _ = session.to_peer.send(ToPeer::Interested);
-        session.peer_sends(Message::Have(index)).await;
+        session.peer_sends(Message::Have(index as u32)).await;
         let piece = session.piece(index);
         assert_eq!(session.received().await, FromPeer::Have(piece));
         // When it ends is not up to the session

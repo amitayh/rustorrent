@@ -8,6 +8,7 @@ use log::info;
 use tokio::time::Instant;
 
 use super::event::{Command, SessionId, SessionIds, ToPeer};
+use super::outbox::Silence;
 use super::peer::{Link, Peer};
 use super::{Refill, Swarm, connected_peer};
 
@@ -273,12 +274,16 @@ impl Swarm {
         for (id, peer) in &self.peers {
             if is_over(peer.heard_at) {
                 gone.push((*id, "was silent for too long"));
-            } else if peer.outbox.stuck_since().is_some_and(is_over) {
-                gone.push((*id, "doesn't read what we send"));
-            } else if let Some(since) = peer.outbox.quiet_since()
-                && now - since >= keep_alive_interval
-            {
-                peer.send(*id, ToPeer::KeepAlive, commands);
+            } else {
+                match peer.outbox.silence() {
+                    Silence::Stuck { since } if is_over(since) => {
+                        gone.push((*id, "doesn't read what we send"));
+                    }
+                    Silence::Idle { since } if now - since >= keep_alive_interval => {
+                        peer.send(*id, ToPeer::KeepAlive, commands);
+                    }
+                    Silence::Stuck { since: _ } | Silence::Idle { since: _ } => {}
+                }
             }
         }
         for (id, reason) in gone {

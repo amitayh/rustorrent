@@ -16,7 +16,7 @@ use crate::metainfo::Info;
 pub const BLOCK_SIZE: u32 = 16 * 1024;
 
 /// The longest range a peer may ask for. Clients normally ask for one block.
-const MAX_RANGE_LENGTH: usize = 128 * 1024;
+const MAX_RANGE_LENGTH: u32 = 128 * 1024;
 
 /// A piece of the torrent. Only [`Geometry`] makes these, so it always exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -25,6 +25,12 @@ pub struct PieceIndex(u32);
 impl From<PieceIndex> for usize {
     fn from(piece: PieceIndex) -> Self {
         piece.0 as usize
+    }
+}
+
+impl From<PieceIndex> for u32 {
+    fn from(piece: PieceIndex) -> Self {
+        piece.0
     }
 }
 
@@ -67,8 +73,8 @@ impl ByteRange {
 
     /// Where the range starts in its piece. [`Geometry::position`] is where it
     /// starts in the torrent.
-    pub fn offset(self) -> usize {
-        self.offset as usize
+    pub fn offset(self) -> u32 {
+        self.offset
     }
 
     pub fn length(self) -> usize {
@@ -213,6 +219,12 @@ impl Geometry {
         left.min(self.piece_length.get().into()) as usize
     }
 
+    /// The real size of `block`: [`BLOCK_SIZE`], or less for the last block of a piece.
+    pub fn block_size(&self, block: BlockId) -> usize {
+        let left = self.piece_size(block.piece) - block.index() * BLOCK_SIZE as usize;
+        left.min(BLOCK_SIZE as usize)
+    }
+
     /// The blocks of `piece`, in order.
     pub fn blocks(&self, piece: PieceIndex) -> impl Iterator<Item = BlockId> {
         (0..self.total_blocks(piece)).map(move |index| BlockId { piece, index })
@@ -220,10 +232,11 @@ impl Geometry {
 
     /// The block at `range`. `None` unless the range is exactly one block.
     pub fn block_at(&self, range: WireRange) -> Option<BlockId> {
-        let piece = self.piece(range.piece)?;
-        let index = u32::try_from(range.offset / BLOCK_SIZE as usize)
-            .ok()
-            .filter(|index| *index < self.total_blocks(piece))?;
+        let piece = self.piece(range.piece as usize)?;
+        let index = range.offset / BLOCK_SIZE;
+        if index >= self.total_blocks(piece) {
+            return None;
+        }
         let block = BlockId { piece, index };
         (self.wire_range(block) == range).then_some(block)
     }
@@ -231,23 +244,24 @@ impl Geometry {
     /// The range of bytes a peer asks for. `None` if it is empty, longer than
     /// 128 KiB, or not inside one piece.
     pub fn check_range(&self, range: WireRange) -> Option<ByteRange> {
-        let piece = self.piece(range.piece)?;
+        let piece = self.piece(range.piece as usize)?;
         let end = range.offset.checked_add(range.length)?;
-        if range.length > MAX_RANGE_LENGTH || end > self.piece_size(piece) {
+        if range.length > MAX_RANGE_LENGTH || end as usize > self.piece_size(piece) {
             return None;
         }
         Some(ByteRange {
             piece,
-            offset: u32::try_from(range.offset).ok()?,
-            length: u32::try_from(range.length).ok().and_then(NonZeroU32::new)?,
+            offset: range.offset,
+            length: NonZeroU32::new(range.length)?,
         })
     }
 
     /// Where `block` is, as sent to a peer.
     pub fn wire_range(&self, block: BlockId) -> WireRange {
-        let offset = block.index() * BLOCK_SIZE as usize;
-        let left = self.piece_size(block.piece) - offset;
-        WireRange::new(block.piece.into(), offset, left.min(BLOCK_SIZE as usize))
+        let offset = block.index * BLOCK_SIZE;
+        // At most `BLOCK_SIZE`
+        let length = self.block_size(block) as u32;
+        WireRange::new(block.piece.into(), offset, length)
     }
 
     /// Where `range` starts in the whole torrent.
@@ -341,6 +355,17 @@ pub mod tests {
     }
 
     #[test]
+    fn block_size_is_16_kib_but_for_the_last_block_of_a_piece() {
+        let geometry = alice();
+        let first = geometry.blocks(geometry.piece(0).unwrap()).next().unwrap();
+        assert_eq!(geometry.block_size(first), 16_384);
+
+        let last = geometry.blocks(geometry.piece(5).unwrap());
+        let sizes: Vec<_> = last.map(|block| geometry.block_size(block)).collect();
+        assert_eq!(sizes, [6757]);
+    }
+
+    #[test]
     fn pieces_and_their_blocks_cover_the_torrent() {
         let geometry = alice();
         assert_eq!(indices(geometry.pieces()), [0, 1, 2, 3, 4, 5]);
@@ -401,10 +426,9 @@ pub mod tests {
         assert_eq!(sizes, [u32::MAX as usize, 1]);
 
         let last = geometry.blocks(geometry.piece(0).unwrap()).last().unwrap();
-        let block_size = BLOCK_SIZE as usize;
         assert_eq!(
             geometry.wire_range(last),
-            WireRange::new(0, (1 << 32) - block_size, block_size - 1)
+            WireRange::new(0, u32::MAX - BLOCK_SIZE + 1, BLOCK_SIZE - 1)
         );
     }
 
@@ -444,10 +468,10 @@ pub mod tests {
             (0, 32_768, 16_384),
             // The last block is shorter
             (5, 0, 16_384),
-            (usize::MAX, 0, 16_384),
-            (0, usize::MAX, 16_384),
-            (0, 0, usize::MAX),
-            (0, usize::MAX, usize::MAX),
+            (u32::MAX, 0, 16_384),
+            (0, u32::MAX, 16_384),
+            (0, 0, u32::MAX),
+            (0, u32::MAX, u32::MAX),
         ] {
             let range = WireRange::new(piece, offset, length);
             assert_eq!(geometry.block_at(range), None, "accepted {range:?}");
@@ -461,10 +485,10 @@ pub mod tests {
             let range = geometry
                 .check_range(WireRange::new(piece, offset, length))
                 .unwrap();
-            assert_eq!(usize::from(range.piece()), piece);
+            assert_eq!(u32::from(range.piece()), piece);
             assert_eq!(range.offset(), offset);
-            assert_eq!(range.length(), length);
-            assert_eq!(geometry.position(range), (piece * 32_768 + offset) as u64);
+            assert_eq!(range.length(), length as usize);
+            assert_eq!(geometry.position(range), u64::from(piece * 32_768 + offset));
         }
     }
 
@@ -477,10 +501,10 @@ pub mod tests {
             (0, 32_768, 1),
             (0, 32_767, 2),
             (5, 6756, 2),
-            (usize::MAX, 0, 1),
-            (0, usize::MAX, 1),
-            (0, 0, usize::MAX),
-            (0, usize::MAX, usize::MAX),
+            (u32::MAX, 0, 1),
+            (0, u32::MAX, 1),
+            (0, 0, u32::MAX),
+            (0, u32::MAX, u32::MAX),
         ] {
             let range = WireRange::new(piece, offset, length);
             assert_eq!(geometry.check_range(range), None, "accepted {range:?}");

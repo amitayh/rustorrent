@@ -47,18 +47,19 @@ fn check(message: Message, geometry: &Geometry) -> Result<FromPeer, Message> {
         Message::Unchoke => FromPeer::Unchoke,
         Message::Interested => FromPeer::Interested,
         Message::NotInterested => FromPeer::NotInterested,
-        Message::Have(index) => match geometry.piece(index) {
+        Message::Have(index) => match geometry.piece(index as usize) {
             Some(piece) => FromPeer::Have(piece),
             None => return Err(message),
         },
         Message::Bitfield(bits) => {
             FromPeer::Bitfield(geometry.piece_set(bits).map_err(Message::Bitfield)?)
         }
+        // The length of a whole message is a `u32`, so that of its data fits
         Message::Block {
             piece,
             offset,
             data,
-        } => match geometry.block_at(WireRange::new(piece, offset, data.len())) {
+        } => match geometry.block_at(WireRange::new(piece, offset, data.len() as u32)) {
             Some(block) => FromPeer::Block { block, data },
             None => {
                 return Err(Message::Block {

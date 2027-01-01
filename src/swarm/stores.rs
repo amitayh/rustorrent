@@ -7,53 +7,79 @@ use crate::piece_data::PieceData;
 /// Complete pieces on their way to the disk.
 pub struct Stores {
     max_at_once: NonZeroUsize,
-    /// `None` once we gave up
-    waiting: Option<VecDeque<(PieceIndex, PieceData)>>,
-    /// How many the disk has now
-    at_disk: usize,
+    state: State,
+}
+
+enum State {
+    Open {
+        waiting: VecDeque<(PieceIndex, PieceData)>,
+        /// How many the disk has now
+        at_disk: usize,
+    },
+    /// Nobody waits for the disk any more, though it may still answer
+    GivenUp,
 }
 
 impl Stores {
     pub fn new(max_at_once: NonZeroUsize) -> Self {
         Self {
             max_at_once,
-            waiting: Some(VecDeque::new()),
-            at_disk: 0,
+            state: State::Open {
+                waiting: VecDeque::new(),
+                at_disk: 0,
+            },
         }
     }
 
     pub fn add(&mut self, piece: PieceIndex, data: PieceData) {
-        if let Some(waiting) = &mut self.waiting {
-            waiting.push_back((piece, data));
+        match &mut self.state {
+            State::Open {
+                waiting,
+                at_disk: _,
+            } => waiting.push_back((piece, data)),
+            State::GivenUp => {}
         }
     }
 
     /// The next piece for the disk, if it has room for one more. It is there until
     /// `ended`.
     pub fn start(&mut self) -> Option<(PieceIndex, PieceData)> {
-        if self.at_disk >= self.max_at_once.get() {
-            return None;
+        match &mut self.state {
+            State::Open { waiting, at_disk } => {
+                if *at_disk >= self.max_at_once.get() {
+                    return None;
+                }
+                let next = waiting.pop_front()?;
+                *at_disk += 1;
+                Some(next)
+            }
+            State::GivenUp => None,
         }
-        let next = self.waiting.as_mut()?.pop_front()?;
-        self.at_disk += 1;
-        Some(next)
     }
 
     /// The disk has answered for one piece.
     pub fn ended(&mut self) {
-        self.at_disk -= 1;
+        match &mut self.state {
+            State::Open {
+                waiting: _,
+                at_disk,
+            } => *at_disk -= 1,
+            State::GivenUp => {}
+        }
     }
 
     /// Drops the ones that wait, and all that come later. The disk still answers for the
     /// ones that it has.
     pub fn give_up(&mut self) {
-        self.waiting = None;
+        self.state = State::GivenUp;
     }
 
     /// Whether we still wait for a piece to be written
     pub fn is_busy(&self) -> bool {
-        let waiting = self.waiting.as_ref();
-        waiting.is_some_and(|waiting| !waiting.is_empty() || self.at_disk > 0)
+        match &self.state {
+            State::Open { waiting, at_disk } => !waiting.is_empty() || *at_disk > 0,
+            State::GivenUp => false,
+        }
     }
 }
 

@@ -2,7 +2,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::thread::available_parallelism;
 use std::time::Duration;
 
-use crate::core::Rates;
+use crate::core::{NonZeroDuration, Rates};
 use crate::geometry::Geometry;
 use crate::swarm::order::PieceOrder;
 
@@ -23,14 +23,13 @@ pub struct SwarmConfig {
     pub rate_window: Duration,
     /// How often the stats are published. The times in the groups above are only as exact
     /// as this, but for those that a task keeps by itself: `connect_timeout`, and the
-    /// timeouts of announces. With 0, [`Client::start`](crate::Client::start) returns an
-    /// error.
+    /// timeouts of announces.
     ///
-    /// `Duration::MAX` means never, and then we don't serve any peer, ask the trackers and
-    /// the DHT for peers only at the start, and may not dial anyone again. We also send no
-    /// keep-alives, and don't hang up on a peer that is silent or doesn't read. The limits
-    /// on the rates don't wait for this.
-    pub tick_interval: Duration,
+    /// `NonZeroDuration::MAX` means never, and then we don't serve any peer, ask the
+    /// trackers and the DHT for peers only at the start, and may not dial anyone again. We
+    /// also send no keep-alives, and don't hang up on a peer that is silent or doesn't
+    /// read. The limits on the rates don't wait for this.
+    pub tick_interval: NonZeroDuration,
 }
 
 impl Default for SwarmConfig {
@@ -43,19 +42,19 @@ impl Default for SwarmConfig {
             uploading: UploadConfig::default(),
             // Follows a peer's speed, but not every pause
             rate_window: Duration::from_secs(10),
-            tick_interval: Duration::from_secs(1),
+            tick_interval: const { NonZeroDuration::new(Duration::from_secs(1)).unwrap() },
         }
     }
 }
 
-/// When to announce to a tracker. `Duration::MAX` means never.
+/// When to announce to a tracker. `Duration::MAX` and `NonZeroDuration::MAX` mean never.
 #[derive(Debug, Clone)]
 pub struct AnnounceConfig {
     /// The first wait after all trackers of a tier have failed, or all trackers of a
     /// private torrent. As long as there is another one to try, there is no wait. No
     /// other wait is shorter than this, whatever the tracker asks for and the limits
-    /// below say. With 0, [`Client::start`](crate::Client::start) returns an error.
-    pub first_retry: Duration,
+    /// below say.
+    pub first_retry: NonZeroDuration,
     /// The wait doubles each time that all of them fail again, up to this
     pub max_retry: Duration,
     /// The longest wait a tracker can ask for
@@ -70,7 +69,7 @@ pub struct AnnounceConfig {
 impl Default for AnnounceConfig {
     fn default() -> Self {
         Self {
-            first_retry: Duration::from_secs(15),
+            first_retry: const { NonZeroDuration::new(Duration::from_secs(15)).unwrap() },
             max_retry: Duration::from_mins(30),
             max_interval: Duration::from_hours(3),
             timeout: Duration::from_secs(15),
@@ -79,29 +78,29 @@ impl Default for AnnounceConfig {
     }
 }
 
-/// When to search the DHT again. `Duration::MAX` means never.
+/// When to search the DHT again. `Duration::MAX` and `NonZeroDuration::MAX` mean never.
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
     /// The time from one search to the next, while a peer is connected
     pub interval: Duration,
     /// The first wait while no peer is connected. Each one after it is twice as long,
     /// up to `interval`. A peer that connects starts the waits over, but not while we
-    /// seed. No two searches are closer than this, whatever `interval` says. With 0,
-    /// [`Client::start`](crate::Client::start) returns an error.
-    pub first_retry: Duration,
+    /// seed. No two searches are closer than this, whatever `interval` says.
+    pub first_retry: NonZeroDuration,
 }
 
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             interval: Duration::from_mins(15),
-            first_retry: Duration::from_mins(1),
+            first_retry: const { NonZeroDuration::new(Duration::from_mins(1)).unwrap() },
         }
     }
 }
 
 /// How to get connected to peers, whoever dials, and when to hang up on them.
-/// `Duration::MAX` means never, and `NonZeroUsize::MAX` means no limit.
+/// `Duration::MAX` and `NonZeroDuration::MAX` mean never, and `NonZeroUsize::MAX` means no
+/// limit.
 #[derive(Debug, Clone)]
 pub struct ConnectConfig {
     /// The most connections at once. Those that are not ready yet count too, whoever
@@ -119,9 +118,8 @@ pub struct ConnectConfig {
     /// be reached. It doubles with every failure after the first in a row. A
     /// connection that is lost sooner than this is a failure too.
     ///
-    /// With 0, [`Client::start`](crate::Client::start) returns an error. `Duration::MAX`
-    /// means never, and then the address is forgotten at once.
-    pub first_redial: Duration,
+    /// `NonZeroDuration::MAX` means never, and then the address is forgotten at once.
+    pub first_redial: NonZeroDuration,
     /// After this many failures in a row, an address is forgotten until it is found again
     pub max_failed_dials: NonZeroU32,
     /// The most addresses to remember, also those of peers that are connected. While
@@ -151,7 +149,7 @@ impl Default for ConnectConfig {
             // Well below the 256 files that macOS lets a program open by default
             max_peers: const { NonZeroUsize::new(100).unwrap() },
             connect_timeout: Duration::from_secs(10),
-            first_redial: Duration::from_mins(1),
+            first_redial: const { NonZeroDuration::new(Duration::from_mins(1)).unwrap() },
             max_failed_dials: const { NonZeroU32::new(5).unwrap() },
             max_addresses: const { NonZeroUsize::new(1000).unwrap() },
             // Twice the time after which peers usually send a keep-alive
@@ -169,9 +167,6 @@ pub struct DownloadConfig {
     /// How fast peers send us blocks. We ask for no more than that. Only block data
     /// counts, as in [`Stats`](crate::Stats), and the limits hold on average: after a
     /// pause, a second's worth goes at once, and up to a block more.
-    ///
-    /// With a rate below 1 byte per second, [`Client::start`](crate::Client::start)
-    /// returns an error.
     pub rates: Rates,
     /// The most blocks one peer is asked for at a time. Every request is a message, and
     /// we hang up when more than
@@ -229,8 +224,7 @@ pub struct UploadConfig {
     /// a block more.
     ///
     /// With a total of less than about 10 KB/s, a block can take so long that peers stop
-    /// waiting for it. With a rate below 1 byte per second,
-    /// [`Client::start`](crate::Client::start) returns an error.
+    /// waiting for it.
     pub rates: Rates,
     /// How many peers we serve because they are the fastest. One more is served
     /// at random.

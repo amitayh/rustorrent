@@ -169,6 +169,7 @@ mod tests {
 
     use super::*;
     use crate::bencoding::Value;
+    use crate::core::NonZeroDuration;
     use crate::fixtures::{LOOPBACK, UdpTracker, soon};
     use crate::swarm::event::{Progress, TrackerToken};
 
@@ -509,7 +510,7 @@ mod tests {
     /// So that a slow machine sends nothing twice
     fn without_resending() -> TrackerConfig {
         TrackerConfig {
-            first_resend: Duration::MAX,
+            first_resend: NonZeroDuration::MAX,
             ..TrackerConfig::default()
         }
     }

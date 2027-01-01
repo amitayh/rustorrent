@@ -63,7 +63,7 @@ cargo check --all
 
 ### Crate Layout
 
-- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `NetworkConfig`, `StorageConfig` and `SwarmConfig`, `AnnounceConfig`, `SearchConfig`, `ConnectConfig`, `DownloadConfig` and `UploadConfig` of `SwarmConfig`, `Rates`, `PieceOrder`, `PeerId`, `Metainfo`, `Stats`, `Traffic`, `Phase`, `TransferRate` and `MaxRate`.
+- **Library** (`src/lib.rs`): the core. Its modules are private; it exports only what an application needs: `Client`, `Config` with its `TrackerConfig`, `NetworkConfig`, `StorageConfig` and `SwarmConfig`, `AnnounceConfig`, `SearchConfig`, `ConnectConfig`, `DownloadConfig` and `UploadConfig` of `SwarmConfig`, `Rates`, `PieceOrder`, `PeerId`, `NonZeroDuration`, `Metainfo`, `Stats`, `Traffic`, `Phase`, `TransferRate`, `MaxRate` and `RateCap`.
 - **Binary** (`src/main.rs`, `src/ui/`): parses arguments, sets up logging, runs the client and shows its progress. It uses only the library's public API, so the core knows nothing of the UI.
 
 ### High-Level Design
@@ -75,7 +75,7 @@ The client runs one torrent. All decisions about peers, pieces and trackers are 
 ### Key Components
 
 #### 1. **Client** (`src/client/`)
-- **Client** (`client/mod.rs`): `start` checks the config, binds the port, checks the files, and spawns the event loop; `stats` is a `watch` channel of `Stats`; `stop` ends everything and returns why the client failed, if it did
+- **Client** (`client/mod.rs`): `start` binds the port, checks the files, and spawns the event loop; `stats` is a `watch` channel of `Stats`; `stop` ends everything and returns why the client failed, if it did
   - A client that is dropped, or whose event loop panics, tells no tracker that it stopped
 - **Event loop** (`client/event_loop.rs`): Turns whatever happens into an `Event` for the swarm, and carries out its commands, until the swarm says `Finish`
   - Waits for events (one bounded channel for all tasks), incoming connections (a channel of their own, because they carry the socket), the time of `next_wakeup` and `stop`
@@ -169,7 +169,7 @@ The client runs one torrent. All decisions about peers, pieces and trackers are 
 - **Value** (`bencoding/value.rs`): Bencoded data, in `.torrent` files and the answers of HTTP trackers
 
 #### 10. **Core Utilities** (`src/core/`)
-- The `Sha1` and `Md5` hash types, `PeerId`, `TransferRate` / `RollingRate` (averaged over a sliding window), and the limits of a config: `MaxRate` (`Unlimited`, or `AtMost` some `TransferRate`) and `Rates`
+- The `Sha1` and `Md5` hash types, `PeerId`, `TransferRate` / `RollingRate` (averaged over a sliding window), `NonZeroDuration` for the waits of a config that can't be 0, and the limits of a config: `MaxRate` (`Unlimited`, or `AtMost` a `RateCap`, a `TransferRate` of at least 1 byte per second) and `Rates`
 - **Stream** (`core/stream.rs`): What a connection to a peer is: a byte stream both ways that a task can own. Transports hand these out, and sessions and handshakes run over them
 
 #### 11. **Terminal UI** (`src/ui/`, binary only)
@@ -280,13 +280,13 @@ An order that follows something that changes, such as a playback position, also 
 
 The app uses the defaults for everything but the folder. `Config` has a config for each part of the client, and `SwarmConfig` groups what the swarm needs by what it decides. A new value goes into one of those, unless several parts need it, like `port` and `peer_id`.
 
-`Duration::MAX` means never, and `NonZeroUsize::MAX` or `usize::MAX` means no limit, as `MaxRate::Unlimited` does for a rate. The exceptions:
+`Duration::MAX` and `NonZeroDuration::MAX` mean never, and `NonZeroUsize::MAX` or `usize::MAX` means no limit, as `MaxRate::Unlimited` does for a rate. The exceptions:
 - `requests_per_peer`: Every request is a message, and with more than `max_unsent_messages` (10,000) waiting the swarm hangs up
 - `read_buffer_size`: Every session allocates this much when it starts
 - `rate_window`: Without a limit, it takes more and more memory
 - `check_threads`: Without a limit, there is a thread for each piece
 
-`Client::start` returns an error for a `tick_interval`, `first_retry`, `first_resend`, `accept_retry` or `first_redial` of 0, and for a rate below 1 byte per second.
+The waits that can't be 0 are `NonZeroDuration`s, and the rate in `MaxRate::AtMost` is a `RateCap` of at least 1 byte per second.
 
 `Config` in `client/config.rs`:
 - `folder`: Folder the files are saved in (`<folder>/<name>`, or `<folder>/<name>/...` for many files)
@@ -296,10 +296,10 @@ The app uses the defaults for everything but the folder. `Config` has a config f
 `SwarmConfig` in `swarm/config.rs`, as `Config::swarm`:
 - `announcing`, `searching`, `connecting`, `downloading`, `uploading`: The groups below
 - `rate_window`: Transfer rates are averages over this long (default: 10 s)
-- `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s; 0 is an error). The times in those groups are only as exact as this, but for `connect_timeout` and the timeouts of announces. With `Duration::MAX`, silent peers are never hung up on and no keep-alive goes out. The speed limits don't wait for ticks
+- `tick_interval`: How often the stats are published, and time-based decisions are made (default: 1 s). The times in those groups are only as exact as this, but for `connect_timeout` and the timeouts of announces. With `NonZeroDuration::MAX`, silent peers are never hung up on and no keep-alive goes out. The speed limits don't wait for ticks
 
 `AnnounceConfig` in `swarm/config.rs`, as `SwarmConfig::announcing`:
-- `first_retry`: The wait after all trackers of a group failed for the first time, and the shortest wait after an announce that was answered (default: 15 s; 0 is an error)
+- `first_retry`: The wait after all trackers of a group failed for the first time, and the shortest wait after an announce that was answered (default: 15 s)
 - `max_retry`: The wait doubles each time that all of them fail again, up to this (default: 30 min)
 - `max_interval`: The longest wait a tracker can ask for (default: 3 h)
 - `timeout`: Time allowed for each announce but the last (default: 15 s)
@@ -307,13 +307,13 @@ The app uses the defaults for everything but the folder. `Config` has a config f
 
 `SearchConfig` in `swarm/config.rs`, as `SwarmConfig::searching`:
 - `interval`: The time from one search to the next, while a peer is connected (default: 15 min)
-- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter. A peer that connects starts the waits over, but not while we seed (default: 1 min; 0 is an error)
+- `first_retry`: The first wait while no peer is connected. It doubles up to `interval`, and no other wait is shorter. A peer that connects starts the waits over, but not while we seed (default: 1 min)
 
 `ConnectConfig` in `swarm/config.rs`, as `SwarmConfig::connecting`:
 - `max_connections`: The most connections at once, with those that are not ready yet. With this many, a peer that dials us is refused, and our own dials wait for the next free place. Keep it above `max_peers`, or there may be no room for peers that dial us (default: 150)
 - `max_peers`: Nobody is dialed while this many peers are connected or being dialed. Peers that dial us count, but are refused only when there are `max_connections` (default: 100)
 - `connect_timeout`: Time allowed to connect and complete the handshake (default: 10 s)
-- `first_redial`: The wait before a lost or failed address is dialed again. It doubles with every failure in a row, and a connection that is lost sooner than this is one too (default: 1 min; 0 is an error)
+- `first_redial`: The wait before a lost or failed address is dialed again. It doubles with every failure in a row, and a connection that is lost sooner than this is one too (default: 1 min)
 - `max_failed_dials`: After this many failures in a row, an address is forgotten until it is found again (default: 5)
 - `max_addresses`: The most addresses to remember; more are ignored (default: 1000)
 - `idle_timeout`: Hang up on a peer that sends nothing, or takes no whole message of what we send, for this long. So a peer has to take each block within it (default: 4 min)
@@ -337,16 +337,16 @@ The app uses the defaults for everything but the folder. `Config` has a config f
 - `max_requests`: The most upload requests of one peer that wait to be read; more are ignored (default: 250)
 - `reads_ahead`: The most blocks read from disk for a peer and not sent yet (default: 4)
 
-`Rates` in `core/transfer_rate.rs`. Only block data counts, and the limits hold on average: after a pause, a second's worth goes at once, and up to a block more. Less than 1 byte per second is an error:
+`Rates` in `core/transfer_rate.rs`. Only block data counts, and the limits hold on average: after a pause, a second's worth goes at once, and up to a block more:
 - `total`: The limit for all peers together (default: no limit)
 - `per_peer`: The limit for each peer by itself (default: no limit)
 
 `TrackerConfig` in `discovery/config.rs`, as `Config::tracker`:
-- `first_resend`: The first wait for an answer over UDP, before the request is sent again. It doubles each time (default: 3 s; 0 is an error)
+- `first_resend`: The first wait for an answer over UDP, before the request is sent again. It doubles each time (default: 3 s)
 - `max_answer_bytes`: The longest answer we read from a tracker over HTTP (default: 1 MiB)
 
 `NetworkConfig` in `client/config.rs`, as `Config::network`:
-- `accept_retry`: The wait after an error while accepting (default: 1 s; 0 is an error)
+- `accept_retry`: The wait after an error while accepting (default: 1 s)
 - `read_buffer_size`: The most bytes one read takes from a connection, unless a message is longer (default: 256 KiB)
 
 `StorageConfig` in `storage/config.rs`, as `Config::storage`:

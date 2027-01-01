@@ -51,8 +51,8 @@ impl RateLimit {
     fn time(&self, bytes: usize) -> Option<Duration> {
         match self.rate {
             MaxRate::Unlimited => None,
-            MaxRate::AtMost(rate) => Some(Duration::from_secs_f64(
-                bytes as f64 / rate.bytes_per_second(),
+            MaxRate::AtMost(cap) => Some(Duration::from_secs_f64(
+                bytes as f64 / cap.rate().bytes_per_second(),
             )),
         }
     }
@@ -81,12 +81,13 @@ pub fn give_back(total: &mut RateLimit, peer: &mut RateLimit, bytes: usize) {
 mod tests {
     use super::*;
     use crate::core::TransferRate;
+    use crate::fixtures::at_most;
 
     const MILLISECOND: Duration = Duration::from_millis(1);
     const HOUR: Duration = Duration::from_hours(1);
 
     fn rate(bytes_per_second: u64) -> MaxRate {
-        MaxRate::AtMost(TransferRate::from_bytes_per_second(bytes_per_second))
+        at_most(TransferRate::from_bytes_per_second(bytes_per_second))
     }
 
     /// Fails unless blocks of so many `bytes` go at the `expected` times, in seconds from
@@ -126,7 +127,7 @@ mod tests {
             (rate(1), 4, &[0.0, 3.0, 7.0, 11.0]),
             // Not a whole number of bytes per second
             (
-                MaxRate::AtMost(TransferRate::new(3, Duration::from_secs(2))),
+                at_most(TransferRate::new(3, Duration::from_secs(2))),
                 30,
                 &[0.0, 19.0, 39.0, 59.0],
             ),
@@ -179,7 +180,7 @@ mod tests {
     fn the_highest_rates_never_wait() {
         for rate in [
             rate(u64::MAX),
-            MaxRate::AtMost(TransferRate::new(u64::MAX, Duration::from_nanos(1))),
+            at_most(TransferRate::new(u64::MAX, Duration::from_nanos(1))),
             MaxRate::Unlimited,
         ] {
             assert_times(RateLimit::new(rate), Instant::now(), 1 << 40, &[0.0; 5]);

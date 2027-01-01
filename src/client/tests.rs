@@ -24,10 +24,11 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::bencoding::Value;
-use crate::core::{MaxRate, Rates, Sha1, TransferRate};
+use crate::core::{NonZeroDuration, Rates, Sha1, TransferRate};
 use crate::fixtures::{
-    ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, node_of, soon, test_metainfo,
-    testnet, three_files, udp_port_is_free, unused_udp_port, with_one_blocking_thread,
+    ALICE, LOOPBACK, Log, SlowDisk, TempDir, UdpTracker, alice, at_most, node_of,
+    non_zero_duration, soon, test_metainfo, testnet, three_files, udp_port_is_free,
+    unused_udp_port, with_one_blocking_thread,
 };
 use crate::metainfo::{FileEntry, Info, Visibility};
 use crate::swarm::config::{SwarmConfig, UploadConfig};
@@ -48,7 +49,7 @@ fn config(folder: &TempDir, tick_interval: Duration) -> Config {
     Config {
         port: 0,
         swarm: SwarmConfig {
-            tick_interval,
+            tick_interval: non_zero_duration(tick_interval),
             uploading: UploadConfig {
                 choking_interval: tick_interval,
                 ..UploadConfig::default()
@@ -178,67 +179,6 @@ async fn a_wrong_number_of_pieces_is_refused() {
     assert_untouched(&folder);
 }
 
-#[tokio::test]
-async fn a_tick_interval_of_0_is_refused() {
-    let folder = TempDir::new("client");
-
-    let error = refusal(test_metainfo(), config(&folder, Duration::ZERO)).await;
-
-    assert!(error.contains("tick interval"), "{error}");
-}
-
-#[tokio::test]
-async fn retrying_without_a_pause_is_refused() {
-    let folder = TempDir::new("client");
-    let mut announcing = config(&folder, TICK);
-    announcing.swarm.announcing.first_retry = Duration::ZERO;
-    let mut resending = config(&folder, TICK);
-    resending.tracker.first_resend = Duration::ZERO;
-    let mut searching = config(&folder, TICK);
-    searching.swarm.searching.first_retry = Duration::ZERO;
-    let mut accepting = config(&folder, TICK);
-    accepting.network.accept_retry = Duration::ZERO;
-    let mut dialing = config(&folder, TICK);
-    dialing.swarm.connecting.first_redial = Duration::ZERO;
-
-    for (config, reason) in [
-        (announcing, "retry announcing"),
-        (resending, "send a request again"),
-        (searching, "retry the DHT search"),
-        (accepting, "retry accepting"),
-        (dialing, "dial again"),
-    ] {
-        let error = refusal(test_metainfo(), config).await;
-        assert!(error.contains(reason), "{error}");
-    }
-    assert_untouched(&folder);
-}
-
-#[tokio::test]
-async fn a_rate_limit_below_1_byte_per_second_is_refused() {
-    let folder = TempDir::new("client");
-    let mut total_download = config(&folder, TICK);
-    total_download.swarm.downloading.rates.total = MaxRate::AtMost(TransferRate::EMPTY);
-    let mut total_upload = config(&folder, TICK);
-    total_upload.swarm.uploading.rates.total = MaxRate::AtMost(TransferRate::EMPTY);
-    let mut peer_download = config(&folder, TICK);
-    peer_download.swarm.downloading.rates.per_peer = MaxRate::AtMost(TransferRate::EMPTY);
-    let mut peer_upload = config(&folder, TICK);
-    peer_upload.swarm.uploading.rates.per_peer =
-        MaxRate::AtMost(TransferRate::new(1, Duration::from_secs(2)));
-
-    for (config, limit) in [
-        (total_download, "total download"),
-        (total_upload, "total upload"),
-        (peer_download, "download per peer"),
-        (peer_upload, "upload per peer"),
-    ] {
-        let error = refusal(test_metainfo(), config).await;
-        assert!(error.contains(limit), "{error}");
-    }
-    assert_untouched(&folder);
-}
-
 /// Before the files are checked, which can take long
 #[tokio::test]
 async fn a_port_that_is_taken_is_refused_before_anything_else() {
@@ -299,7 +239,7 @@ async fn download_time(upload: Rates, download: Rates) -> Duration {
 fn limits() -> [Rates; 2] {
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
-    let limit = MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
+    let limit = at_most(TransferRate::from_bytes_per_second(70_000));
     [
         Rates {
             total: limit,
@@ -340,7 +280,7 @@ async fn downloads_from_a_peer_that_a_udp_tracker_knows() {
     let config = |folder| {
         let mut config = config(folder, TICK);
         // So that a slow machine sends nothing twice
-        config.tracker.first_resend = Duration::MAX;
+        config.tracker.first_resend = NonZeroDuration::MAX;
         config
     };
     let mut metainfo = test_metainfo();
@@ -369,7 +309,7 @@ async fn downloads_from_a_peer_that_the_dht_knows() {
     let start = |folder| {
         let mut config = config(folder, TICK);
         // The first search may come before the other client is on the DHT
-        config.swarm.searching.first_retry = TICK;
+        config.swarm.searching.first_retry = non_zero_duration(TICK);
         Client::start_with(test_metainfo(), config, node_of(&testnet))
     };
     let seeder = start(&seeder_folder).await.unwrap();

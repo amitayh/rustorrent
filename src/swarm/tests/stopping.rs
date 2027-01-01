@@ -336,6 +336,17 @@ fn a_failed_store_ends_the_client_without_waiting_for_the_disk() {
 }
 
 #[test]
+fn a_failed_store_while_a_connection_ends_is_the_result_too() {
+    let (mut client, a) = Client::with_complete_pieces(2, 1, &[0, 1], no_sources());
+    assert_eq!(client.stop(), [hang_up(a), Command::StopDiscovery]);
+
+    assert_eq!(client.fail_store(0), [client.store(1)]);
+    assert_eq!(client.disconnect(a), []);
+    let error = client.store_error(0);
+    assert_eq!(client.stored(1), [Command::Finish(Err(error))]);
+}
+
+#[test]
 fn a_stop_during_a_failure_changes_nothing() {
     let (mut client, a) = Client::with_complete_pieces(3, 1, &[0, 1], no_sources());
     assert_eq!(client.fail_store(0), [hang_up(a), Command::StopDiscovery]);

@@ -20,10 +20,10 @@ use tokio_util::codec::Framed;
 
 use super::*;
 use crate::client::config::NetworkConfig;
-use crate::core::{MaxRate, PeerId, Sha1, TransferRate};
+use crate::core::{NonZeroDuration, PeerId, Sha1, TransferRate};
 use crate::fixtures::{
-    ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, soon, test_metainfo as one_file,
-    three_files, with_one_blocking_thread,
+    ALICE, LOOPBACK, Log, PARTS, SlowDisk, TempDir, alice, at_most, non_zero_duration, soon,
+    test_metainfo as one_file, three_files, with_one_blocking_thread,
 };
 use crate::message::{Message, MessageCodec, WireRange};
 use crate::metainfo::{FileEntry, Visibility};
@@ -59,7 +59,7 @@ fn folder_with_alice() -> TempDir {
 fn config(folder: &TempDir) -> Config {
     Config {
         swarm: SwarmConfig {
-            tick_interval: TICK,
+            tick_interval: non_zero_duration(TICK),
             uploading: UploadConfig {
                 choking_interval: TICK,
                 ..UploadConfig::default()
@@ -467,11 +467,11 @@ impl Peer {
     async fn deliver(&mut self, ranges: &[WireRange]) {
         let text = alice();
         for range in ranges {
-            let start = range.piece * PIECE_LENGTH + range.offset;
+            let start = range.piece as usize * PIECE_LENGTH + range.offset as usize;
             let block = Message::Block {
                 piece: range.piece,
                 offset: range.offset,
-                data: text[start..start + range.length].to_vec().into(),
+                data: text[start..start + range.length as usize].to_vec().into(),
             };
             soon(self.messages.feed(block)).await.unwrap();
         }
@@ -597,8 +597,7 @@ async fn two_seeders_together_keep_to_the_total_download_limit() {
     let mut config = config(&folder);
     // The first 70,000 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 84,213 take 1.2 seconds.
-    config.swarm.downloading.rates.total =
-        MaxRate::AtMost(TransferRate::from_bytes_per_second(70_000));
+    config.swarm.downloading.rates.total = at_most(TransferRate::from_bytes_per_second(70_000));
     let time = time_with_two_others(config, [folder_with_alice(), folder_with_alice()]).await;
     assert!(time >= SECOND, "{time:?}");
 }
@@ -609,8 +608,7 @@ async fn two_leechers_together_keep_to_the_total_upload_limit() {
     let mut config = config(&seeder_folder);
     // They take the text twice. The first 150,000 bytes are free, and so is the last
     // block, which has 16,384 at most. The other 174,810 take 1.2 seconds.
-    config.swarm.uploading.rates.total =
-        MaxRate::AtMost(TransferRate::from_bytes_per_second(150_000));
+    config.swarm.uploading.rates.total = at_most(TransferRate::from_bytes_per_second(150_000));
     let time = time_with_two_others(config, [folder(), folder()]).await;
     assert!(time >= SECOND, "{time:?}");
 }
@@ -623,11 +621,10 @@ async fn a_limited_download_needs_no_tick() {
     let addr = seeder.addr;
     let seeder = RunningLoop::start(open(&one_file(), config(&seeder_folder)), seeder);
     let mut limited = config(&leecher_folder);
-    limited.swarm.tick_interval = NEVER;
+    limited.swarm.tick_interval = non_zero_duration(NEVER);
     // The first 65,536 bytes are free, and so is the last block, which has 16,384 at
     // most. The other 88,677 take 1.3 seconds.
-    limited.swarm.downloading.rates.total =
-        MaxRate::AtMost(TransferRate::from_bytes_per_second(64 * 1024));
+    limited.swarm.downloading.rates.total = at_most(TransferRate::from_bytes_per_second(64 * 1024));
     let leecher = RunningLoop::start(open(&one_file(), limited), node);
 
     let started = Instant::now();
@@ -642,7 +639,7 @@ async fn a_lost_peer_that_still_listens_is_dialed_again() {
     let network = Network::default();
     let node = network.join(1);
     let mut config = config(&folder);
-    config.swarm.connecting.first_redial = TICK;
+    config.swarm.connecting.first_redial = non_zero_duration(TICK);
     let mut client = RunningLoop::start(open(&one_file(), config), network.join(2));
 
     client.find(node.addr).await;
@@ -721,7 +718,7 @@ async fn downloads_from_a_peer(config: Config) {
 async fn seeding_is_published_without_a_tick() {
     let folder = folder();
     let mut config = config(&folder);
-    config.swarm.tick_interval = Duration::MAX;
+    config.swarm.tick_interval = NonZeroDuration::MAX;
     downloads_from_a_peer(config).await;
 }
 
@@ -773,7 +770,7 @@ async fn a_corrupt_piece_is_downloaded_again() {
     peer.send(Message::Block {
         piece: first.piece,
         offset: first.offset,
-        data: vec![0; first.length].into(),
+        data: vec![0; first.length as usize].into(),
     })
     .await;
     peer.deliver(others).await;
@@ -1000,7 +997,7 @@ async fn is_dialed_again(dial: Dial, time: Duration) {
     let folder = folder();
     let (dialed, mut dials) = mpsc::unbounded_channel();
     let config = config(&folder);
-    let first_redial = config.swarm.connecting.first_redial;
+    let first_redial = config.swarm.connecting.first_redial.get();
     let client = RunningLoop::start(open(&one_file(), config), Dialer { dial, dialed });
     let addr = SocketAddr::from(([10, 0, 0, 1], 6881));
 
@@ -1098,7 +1095,7 @@ async fn accepts_after(fail: Failure) {
         calls: Arc::clone(&calls),
     };
     let mut config = config(&folder);
-    config.network.accept_retry = 2 * SECOND;
+    config.network.accept_retry = non_zero_duration(2 * SECOND);
     let client = RunningLoop::start(open(&one_file(), config), transport);
 
     let mut peer = Peer::dial(&network.join(2), addr).await;
@@ -1225,7 +1222,7 @@ async fn ends_only_its_connection(byte: u8) {
     let mut stream = greeter.dial().await;
     stream.write_u8(byte).await.unwrap();
 
-    let accept_retry = NetworkConfig::default().accept_retry;
+    let accept_retry = NetworkConfig::default().accept_retry.get();
     greeter.serves_others_within(accept_retry).await;
 
     let mut received = Vec::new();
@@ -1509,7 +1506,7 @@ async fn blocks_that_wait_when_it_stops_are_stored() {
     let node = network.join(1);
     let mut config = config(&folder);
     // A tick would handle all that waits, before the client looks at `stop`
-    config.swarm.tick_interval = NEVER;
+    config.swarm.tick_interval = non_zero_duration(NEVER);
     let torrent = open(&one_file(), config);
     let (stats, published) = watch::channel(torrent.stats());
     let (found, found_rx) = mpsc::channel(1);
@@ -1584,7 +1581,7 @@ async fn stopping_doesnt_wait_for_busy_peers() {
     }
     // The connections to these have room for 8 of the blocks, and their sessions have the
     // other 4
-    const BLOCK: usize = 30 * 1024;
+    const BLOCK: u32 = 30 * 1024;
     let (busy, uploading) = peers.split_first_mut().unwrap();
     for peer in &mut *uploading {
         for index in 0..12 {
@@ -1792,8 +1789,8 @@ async fn announces_at_the_start_and_after_the_interval() {
     let folder = folder();
     let [tracker] = trackers();
     let mut config = config(&folder);
-    config.swarm.tick_interval = SECOND;
-    config.swarm.announcing.first_retry = SECOND;
+    config.swarm.tick_interval = non_zero_duration(SECOND);
+    config.swarm.announcing.first_retry = non_zero_duration(SECOND);
     let node = Network::default().join(1);
     let torrent = open(&one_file(), config);
     let started = Instant::now();
@@ -1972,7 +1969,7 @@ async fn a_search_that_fails_and_one_that_panics_are_tried_again() {
     let log = Log::start();
     let folder = folder();
     let mut config = config(&folder);
-    config.swarm.searching.first_retry = SECOND;
+    config.swarm.searching.first_retry = non_zero_duration(SECOND);
     let node = Network::default().join(1);
     let torrent = open(&one_file(), config);
     let (client, mut searches) = RunningLoop::with_dht(torrent, node);

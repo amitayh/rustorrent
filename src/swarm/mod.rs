@@ -146,7 +146,7 @@ impl Swarm {
         let max_storing = config.downloading.max_storing(&geometry);
         let tracker_groups = sources.tracker_groups.into_iter();
         Self {
-            shutdown: Shutdown::new(),
+            shutdown: Shutdown::Running,
             states: PieceStates::new(
                 Arc::clone(&geometry),
                 have,
@@ -290,7 +290,7 @@ impl Swarm {
     }
 
     fn next_tick(&self) -> Instant {
-        self.last_tick + self.config.tick_interval.min(MAX_TICK_INTERVAL)
+        self.last_tick + self.config.tick_interval.get().min(MAX_TICK_INTERVAL)
     }
 
     /// How things are now, with the rates as of the last tick. This goes over every
@@ -411,7 +411,7 @@ impl Swarm {
             // we never asked for.
             Delivery::Unexpected => {
                 // If anything was taken for it, that was given back
-                let size = self.geometry.wire_range(block).length;
+                let size = self.geometry.block_size(block);
                 let peer = connected_peer(&mut self.peers, from);
                 rate_limit::take(
                     &mut self.download_limit,
@@ -583,7 +583,7 @@ impl Swarm {
 
     /// We no longer wait for `block` from `id`.
     fn give_back(&mut self, now: Instant, id: SessionId, block: BlockId) {
-        let size = self.geometry.wire_range(block).length;
+        let size = self.geometry.block_size(block);
         let peer = connected_peer(&mut self.peers, id);
         rate_limit::give_back(&mut self.download_limit, &mut peer.download_limit, size);
         // What is held back may go now
@@ -656,7 +656,7 @@ impl Swarm {
             let Some(block) = blocks.next() else {
                 break;
             };
-            let size = self.geometry.wire_range(block).length;
+            let size = self.geometry.block_size(block);
             rate_limit::take(
                 &mut self.download_limit,
                 &mut peer.download_limit,

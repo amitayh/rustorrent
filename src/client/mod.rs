@@ -7,7 +7,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use log::{error, info};
 use mainline::{Dht, DhtBuilder};
 use rand::SeedableRng;
@@ -17,7 +17,6 @@ use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::core::MaxRate;
 use crate::discovery::tracker::{self, Trackers};
 use crate::discovery::{Sources, dht, tiers};
 use crate::metainfo::Metainfo;
@@ -57,35 +56,6 @@ impl Client {
     /// [`Self::start`] with `dht` to build the node, in the place of the one on the real
     /// DHT
     async fn start_with(metainfo: Metainfo, config: Config, dht: DhtBuilder) -> Result<Self> {
-        ensure!(
-            !config.swarm.tick_interval.is_zero(),
-            "the tick interval is 0"
-        );
-        for (wait, what) in [
-            (config.swarm.announcing.first_retry, "retry announcing"),
-            (config.tracker.first_resend, "send a request again"),
-            (config.swarm.searching.first_retry, "retry the DHT search"),
-            (config.network.accept_retry, "retry accepting"),
-            (config.swarm.connecting.first_redial, "dial again"),
-        ] {
-            ensure!(!wait.is_zero(), "the wait to {what} is 0");
-        }
-        let swarm = &config.swarm;
-        let (download, upload) = (&swarm.downloading.rates, &swarm.uploading.rates);
-        for (limit, rate) in [
-            ("total download", download.total),
-            ("total upload", upload.total),
-            ("download per peer", download.per_peer),
-            ("upload per peer", upload.per_peer),
-        ] {
-            match rate {
-                MaxRate::Unlimited => (),
-                MaxRate::AtMost(rate) => ensure!(
-                    rate.bytes_per_second() >= 1.0,
-                    "the limit on the {limit} is below 1 byte per second"
-                ),
-            }
-        }
         // Before the files, so that nobody waits for the check to hear of a port
         // that is taken
         let transport = Tcp::bind(config.port)

@@ -8,118 +8,140 @@ use super::event::{AnnounceEvent, Command, StoreError, TrackerId};
 use super::search_waits::SearchWaits;
 use super::tracker_group::{DueAnnounce, TrackerGroup};
 
-/// How far we are with stopping.
-pub struct Shutdown {
-    step: Step,
-    /// What the client ends with
-    result: Result<(), StoreError>,
-    /// The trackers whose answer this step waits for
-    unanswered: BTreeSet<TrackerId>,
-}
-
-/// What a step waits for has to be over before the next one starts.
-enum Step {
+/// How far we are with stopping. What a step waits for has to be over before the next
+/// one starts.
+pub enum Shutdown {
+    /// We have not begun to stop
     Running,
-    /// The end of every connection, every announce and the search. Before that, blocks and
-    /// answers that were on their way can still arrive.
-    Ending,
-    /// The disk, which has complete pieces to write
-    Storing,
-    /// The trackers, which hear that we stopped
-    Telling,
+    /// Waits for the end of every connection, every announce and the search. Before that,
+    /// blocks and answers that were on their way can still arrive.
+    Ending {
+        /// What the client ends with
+        result: Result<(), StoreError>,
+        /// The trackers whose answer this waits for
+        unanswered: BTreeSet<TrackerId>,
+    },
+    /// Waits for the disk, which has complete pieces to write
+    Storing { result: Result<(), StoreError> },
+    /// Waits for the trackers, which hear that we stopped
+    Telling {
+        result: Result<(), StoreError>,
+        unanswered: BTreeSet<TrackerId>,
+    },
+    /// [`Command::Finish`] has been returned
     Finished,
 }
 
 impl Shutdown {
-    pub fn new() -> Self {
-        Self {
-            step: Step::Running,
-            result: Ok(()),
-            unanswered: BTreeSet::new(),
-        }
-    }
-
-    /// Whether we have not begun to stop
     pub fn is_running(&self) -> bool {
-        match self.step {
-            Step::Running => true,
-            Step::Ending | Step::Storing | Step::Telling | Step::Finished => false,
+        match self {
+            Self::Running => true,
+            Self::Ending { .. } | Self::Storing { .. } | Self::Telling { .. } | Self::Finished => {
+                false
+            }
         }
     }
 
-    /// Whether [`Command::Finish`] has been returned
     pub fn is_finished(&self) -> bool {
-        match self.step {
-            Step::Finished => true,
-            Step::Running | Step::Ending | Step::Storing | Step::Telling => false,
+        match self {
+            Self::Finished => true,
+            Self::Running | Self::Ending { .. } | Self::Storing { .. } | Self::Telling { .. } => {
+                false
+            }
         }
     }
 
     /// The announce to `tracker` is over, whether or not it succeeded.
     pub fn answered(&mut self, tracker: TrackerId) {
-        self.unanswered.remove(&tracker);
+        match self {
+            Self::Ending { unanswered, .. } | Self::Telling { unanswered, .. } => {
+                unanswered.remove(&tracker);
+            }
+            Self::Running | Self::Storing { .. } | Self::Finished => {}
+        }
     }
 }
 
 impl Swarm {
     /// Begins to stop. Changes nothing if we have done so before.
     pub(super) fn stop(&mut self, commands: &mut Vec<Command>) {
-        if !self.shutdown.is_running() {
-            return;
+        if self.shutdown.is_running() {
+            self.begin_stopping(Ok(()), commands);
         }
-        self.shutdown.step = Step::Ending;
-        let groups = self.tracker_groups.iter();
-        self.shutdown.unanswered = groups.filter_map(TrackerGroup::announcing).collect();
-        self.hang_up_on_all(commands);
-        commands.push(Command::StopDiscovery);
     }
 
     /// Ends the client, if it isn't stopping already.
     pub(super) fn store_failed(&mut self, error: StoreError, commands: &mut Vec<Command>) {
         self.stores.ended();
-        if self.shutdown.is_running() {
-            // The disk may take forever for the other pieces
-            self.stores.give_up();
+        match &mut self.shutdown {
+            Shutdown::Running => {
+                // The disk may take forever for the other pieces
+                self.stores.give_up();
+                self.begin_stopping(Err(error), commands);
+            }
+            Shutdown::Ending { result, .. }
+            | Shutdown::Storing { result }
+            | Shutdown::Telling { result, .. } => {
+                if result.is_ok() {
+                    *result = Err(error);
+                }
+            }
+            Shutdown::Finished => {}
         }
-        if self.shutdown.result.is_ok() {
-            self.shutdown.result = Err(error);
-        }
-        self.stop(commands);
+    }
+
+    /// Takes the first step, from [`Shutdown::Running`].
+    fn begin_stopping(&mut self, result: Result<(), StoreError>, commands: &mut Vec<Command>) {
+        let groups = self.tracker_groups.iter();
+        let unanswered = groups.filter_map(TrackerGroup::announcing).collect();
+        self.shutdown = Shutdown::Ending { result, unanswered };
+        self.hang_up_on_all(commands);
+        commands.push(Command::StopDiscovery);
     }
 
     /// Takes as many steps as it can: some have nothing to wait for.
     pub(super) fn go_on_stopping(&mut self, commands: &mut Vec<Command>) {
         loop {
-            self.shutdown.step = match self.shutdown.step {
-                Step::Ending if self.has_ended() => Step::Storing,
-                Step::Storing if !self.stores.is_busy() => {
-                    self.tell_trackers(commands);
-                    Step::Telling
+            // `Finished` only fills the gap while an arm runs. Each arm says what comes next,
+            // also when the step is not over.
+            self.shutdown = match mem::replace(&mut self.shutdown, Shutdown::Finished) {
+                Shutdown::Ending { result, unanswered }
+                    if unanswered.is_empty() && self.has_ended() =>
+                {
+                    Shutdown::Storing { result }
                 }
-                Step::Telling if self.shutdown.unanswered.is_empty() => {
-                    let result = mem::replace(&mut self.shutdown.result, Ok(()));
+                Shutdown::Storing { result } if !self.stores.is_busy() => {
+                    let unanswered = self.tell_trackers(commands);
+                    Shutdown::Telling { result, unanswered }
+                }
+                Shutdown::Telling { result, unanswered } if unanswered.is_empty() => {
                     commands.push(Command::Publish(self.stats()));
                     commands.push(Command::Finish(result));
-                    Step::Finished
+                    Shutdown::Finished
                 }
-                Step::Running | Step::Ending | Step::Storing | Step::Telling | Step::Finished => {
+                waiting @ (Shutdown::Running
+                | Shutdown::Ending { .. }
+                | Shutdown::Storing { .. }
+                | Shutdown::Telling { .. }
+                | Shutdown::Finished) => {
+                    self.shutdown = waiting;
                     return;
                 }
             };
         }
     }
 
-    /// Whether everything is over that [`Step::Ending`] waits for
+    /// Whether every connection and the search are over, which [`Shutdown::Ending`] waits
+    /// for besides the announces
     fn has_ended(&self) -> bool {
         let searching = self.search_waits.as_ref();
         self.connections.len() == 0
             && self.peers.is_empty()
-            && self.shutdown.unanswered.is_empty()
             && !searching.is_some_and(SearchWaits::is_searching)
     }
 
-    /// Tells all trackers that know us, at once.
-    fn tell_trackers(&mut self, commands: &mut Vec<Command>) {
+    /// Tells all trackers that know us, at once, and returns them.
+    fn tell_trackers(&mut self, commands: &mut Vec<Command>) -> BTreeSet<TrackerId> {
         let groups = self.tracker_groups.iter();
         let registered = groups.flat_map(TrackerGroup::registered);
         let due: Vec<_> = registered
@@ -129,7 +151,8 @@ impl Swarm {
                 token: token.cloned(),
             })
             .collect();
-        self.shutdown.unanswered = due.iter().map(|due| due.tracker).collect();
+        let told = due.iter().map(|due| due.tracker).collect();
         self.announce_to(due, self.config.announcing.stop_timeout, commands);
+        told
     }
 }

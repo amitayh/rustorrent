@@ -13,7 +13,7 @@ impl Client {
     /// Every tick is a round, and only a limit wakes it up in between.
     fn seeding(uploading: UploadConfig) -> Self {
         let config = SwarmConfig {
-            tick_interval: 10 * SECOND,
+            tick_interval: non_zero_duration(10 * SECOND),
             uploading: UploadConfig {
                 slots: non_zero(4),
                 ..uploading
@@ -63,8 +63,8 @@ impl Client {
         loop {
             match commands.pop_front() {
                 Some(Command::Read { to, range }) => {
-                    let range =
-                        WireRange::new(range.piece().into(), range.offset(), range.length());
+                    let length = range.length() as u32;
+                    let range = WireRange::new(range.piece().into(), range.offset(), length);
                     uploads.push(((self.now - started).as_secs(), to, range));
                     commands.extend(self.was_read(to, range));
                 }
@@ -97,7 +97,7 @@ fn bytes_per_second(bytes: u64) -> TransferRate {
 }
 
 /// This many different ranges of 100 bytes
-fn small_ranges(count: usize) -> Vec<WireRange> {
+fn small_ranges(count: u32) -> Vec<WireRange> {
     (0..count)
         .map(|index| WireRange::new(index % 5, index, 100))
         .collect()
@@ -289,15 +289,15 @@ fn a_choke_that_is_over_at_once_still_drops_the_upload_requests() {
     let mut client = Client::new((5, 2), &[0, 1, 2, 3, 4], choking_at_every_tick());
     let a = client.connect(&[]);
     client.interested(a);
-    assert_eq!(client.wake_after(Duration::ZERO), [unchoke(a)]);
+    assert_eq!(client.wake_after(NANOSECOND), [unchoke(a)]);
     client.all_sent(a);
     let ranges = small_ranges(8);
     uploading(&mut client, a, &ranges);
 
     client.not_interested(a);
-    assert_eq!(client.wake_after(Duration::ZERO), [choke(a)]);
+    assert_eq!(client.wake_after(NANOSECOND), [choke(a)]);
     client.interested(a);
-    assert_eq!(client.wake_after(Duration::ZERO), [unchoke(a)]);
+    assert_eq!(client.wake_after(NANOSECOND), [unchoke(a)]);
     for range in &ranges[1..4] {
         assert_eq!(client.was_read(a, *range), []);
     }
@@ -470,8 +470,8 @@ fn peers_share_the_total_limit() {
 #[test]
 fn a_peer_at_its_own_limit_takes_nothing_from_the_others() {
     let mut client = Client::seeding_at(Rates {
-        total: MaxRate::AtMost(bytes_per_second(1000)),
-        per_peer: MaxRate::AtMost(bytes_per_second(100)),
+        total: at_most(bytes_per_second(1000)),
+        per_peer: at_most(bytes_per_second(100)),
     });
     let [slow, fast] = client.serve();
     let ranges = small_ranges(8);

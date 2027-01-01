@@ -16,7 +16,7 @@ use crate::swarm::peer::{Link, Service};
 
 /// What the disk has at `range`
 pub fn contents(range: ByteRange) -> Bytes {
-    let number = usize::from(range.piece()) + range.offset() + range.length();
+    let number = usize::from(range.piece()) + range.offset() as usize + range.length();
     vec![number as u8; range.length()].into()
 }
 

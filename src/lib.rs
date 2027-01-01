@@ -21,7 +21,7 @@ mod transport;
 
 pub use client::Client;
 pub use client::config::{Config, NetworkConfig};
-pub use core::{MaxRate, PeerId, Rates, TransferRate};
+pub use core::{MaxRate, NonZeroDuration, PeerId, RateCap, Rates, TransferRate};
 pub use discovery::config::TrackerConfig;
 pub use metainfo::Metainfo;
 pub use storage::config::StorageConfig;

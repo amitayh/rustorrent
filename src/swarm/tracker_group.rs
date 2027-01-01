@@ -6,6 +6,7 @@ use tokio::time::Instant;
 use super::backoff::Backoff;
 use super::config::AnnounceConfig;
 use super::event::{AnnounceEvent, TrackerId, TrackerToken};
+use crate::core::NonZeroDuration;
 
 /// Trackers of which only one is used at a time, and when to announce to which (BEP 12).
 pub struct TrackerGroup {
@@ -14,7 +15,7 @@ pub struct TrackerGroup {
     state: State,
     /// The waits after all of them have failed
     backoff: Backoff,
-    first_retry: Duration,
+    first_retry: NonZeroDuration,
     max_interval: Duration,
 }
 
@@ -113,7 +114,7 @@ impl TrackerGroup {
         self.backoff.start_over();
         // The tracker may ask for no wait at all, or for one that would silence us
         // for good
-        let wait = interval.min(self.max_interval).max(self.first_retry);
+        let wait = interval.min(self.max_interval).max(self.first_retry.get());
         self.state = State::Waiting {
             until: now.checked_add(wait),
         };
@@ -141,6 +142,7 @@ impl TrackerGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures::non_zero_duration;
     use crate::swarm::event::TrackerIds;
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -150,7 +152,7 @@ mod tests {
 
     fn config() -> AnnounceConfig {
         AnnounceConfig {
-            first_retry: 10 * SECOND,
+            first_retry: non_zero_duration(10 * SECOND),
             max_retry: 60 * SECOND,
             max_interval: 100 * SECOND,
             ..AnnounceConfig::default()

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::net::SocketAddr;
+use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::client::config::Config;
-use crate::core::Stream;
+use crate::core::{NonZeroDuration, Stream};
 use crate::discovery::{AnnounceResponse, Discovery};
 use crate::geometry::{ByteRange, Geometry, PieceIndex, PieceSet};
 use crate::message::Handshake;
@@ -114,8 +115,6 @@ pub async fn run<T: Transport, D: Discovery>(
 
 struct EventLoop<T: Transport, D> {
     swarm: Swarm,
-    /// What the swarm says at the end
-    result: Option<Result<(), StoreError>>,
     stats: watch::Sender<Stats>,
 
     /// All that goes on beside the loop. Dropping this aborts it.
@@ -190,7 +189,6 @@ impl<T: Transport, D: Discovery> EventLoop<T, D> {
                 StdRng::from_os_rng(),
                 Instant::now(),
             ),
-            result: None,
             stats,
             tasks,
             events_tx,
@@ -212,41 +210,42 @@ impl<T: Transport, D: Discovery> EventLoop<T, D> {
 
     /// Handles whatever happens, until the swarm has finished.
     async fn run(mut self, stop: CancellationToken) -> Result<()> {
-        self.handle(Event::Started);
+        let mut flow = self.handle(Event::Started);
         // Ready only once, or the loop would never wait again
         let mut stopped = pin!(stop.cancelled().fuse());
         let result = loop {
-            if let Some(result) = self.result.take() {
+            if let ControlFlow::Break(result) = flow {
                 break result;
             }
             // In random order, so nothing that happens all the time holds up the rest
-            tokio::select! {
+            flow = tokio::select! {
                 () = &mut stopped => self.handle(Event::Stop),
                 () = sleep_until(self.swarm.next_wakeup()) => self.wake_up(),
                 Some((incoming, addr)) = self.accepted.recv() => {
                     self.incoming = Some(incoming);
-                    self.handle(Event::Incoming(addr));
+                    self.handle(Event::Incoming(addr))
                 }
                 Some(event) = self.events.recv() => self.handle(event),
-            }
+            };
         };
         self.tasks.shutdown().await;
         Ok(result?)
     }
 
-    fn wake_up(&mut self) {
+    fn wake_up(&mut self) -> ControlFlow<Result<(), StoreError>> {
         // If this is late, blocks may have arrived in time and still be waiting here. Their
         // peers have not stalled. No more than are here now, because new ones may never
         // stop coming.
         for _ in 0..self.events.len() {
             if let Ok(event) = self.events.try_recv() {
-                self.handle(event);
+                self.handle(event)?;
             }
         }
-        self.handle(Event::WakeUp);
+        self.handle(Event::WakeUp)
     }
 
-    fn handle(&mut self, event: Event) {
+    /// Breaks with the result once the swarm has finished.
+    fn handle(&mut self, event: Event) -> ControlFlow<Result<(), StoreError>> {
         // The set keeps the tasks that have ended until this
         while self.tasks.try_join_next().is_some() {}
         if let Event::Disconnected(id) | Event::ConnectFailed(id) = event {
@@ -280,9 +279,11 @@ impl<T: Transport, D: Discovery> EventLoop<T, D> {
                 Command::Publish(stats) => {
                     self.stats.send_replace(stats);
                 }
-                Command::Finish(result) => self.result = Some(result),
+                // The last command
+                Command::Finish(result) => return ControlFlow::Break(result),
             }
         }
+        ControlFlow::Continue(())
     }
 
     /// Announces us to one tracker. An error is in the log at once.
@@ -474,7 +475,7 @@ impl Connection {
 async fn accept_all<T: Transport>(
     transport: Arc<T>,
     accepted: mpsc::Sender<(T::Incoming, SocketAddr)>,
-    retry: Duration,
+    retry: NonZeroDuration,
 ) {
     loop {
         // The outer error is a panic
@@ -487,7 +488,7 @@ async fn accept_all<T: Transport>(
             }
             Err(err) => {
                 warn!("failed to accept a connection: {err}");
-                sleep(retry).await;
+                sleep(retry.get()).await;
             }
         }
     }

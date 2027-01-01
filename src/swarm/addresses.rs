@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::time::Duration;
 
 use tokio::time::Instant;
+
+use crate::core::NonZeroDuration;
 
 /// Where peers may be, and when to dial them.
 ///
@@ -12,7 +13,7 @@ use tokio::time::Instant;
 /// and later, and forgotten in the end.
 pub struct Addresses {
     known: HashMap<SocketAddr, Address>,
-    first_redial: Duration,
+    first_redial: NonZeroDuration,
     max_failed_dials: NonZeroU32,
     max_addresses: NonZeroUsize,
 }
@@ -36,7 +37,7 @@ enum State {
 
 impl Addresses {
     pub fn new(
-        first_redial: Duration,
+        first_redial: NonZeroDuration,
         max_failed_dials: NonZeroU32,
         max_addresses: NonZeroUsize,
     ) -> Self {
@@ -87,13 +88,13 @@ impl Addresses {
         address.failures = match address.state {
             // The peer dialed us while we dialed it, and has left before our dial failed
             State::Waiting { due: _ } => return,
-            State::Connected { since } if now - since >= self.first_redial => 0,
+            State::Connected { since } if now - since >= self.first_redial.get() => 0,
             State::Dialing | State::Connected { since: _ } => address.failures + 1,
         };
         let doublings = address.failures.saturating_sub(1);
         let factor = 2_u32.saturating_pow(doublings);
         // `None` is too far away for an `Instant`, which is as good as never
-        match now.checked_add(self.first_redial.saturating_mul(factor)) {
+        match now.checked_add(self.first_redial.get().saturating_mul(factor)) {
             Some(due) if address.failures < self.max_failed_dials.get() => {
                 address.state = State::Waiting { due };
             }

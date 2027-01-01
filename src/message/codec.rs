@@ -45,7 +45,7 @@ impl Encoder<Message> for MessageCodec {
             Message::NotInterested => dst.put_u8(ID_NOT_INTERESTED),
             Message::Have(piece) => {
                 dst.put_u8(ID_HAVE);
-                dst.put_u32(piece as u32);
+                dst.put_u32(piece);
             }
             Message::Bitfield(bitset) => {
                 let bytes = bitset.get_ref().to_bytes();
@@ -62,8 +62,8 @@ impl Encoder<Message> for MessageCodec {
                 data,
             } => {
                 dst.put_u8(ID_BLOCK);
-                dst.put_u32(piece as u32);
-                dst.put_u32(offset as u32);
+                dst.put_u32(piece);
+                dst.put_u32(offset);
                 dst.extend_from_slice(&data);
             }
             Message::Cancel(range) => {
@@ -80,9 +80,9 @@ impl Encoder<Message> for MessageCodec {
 }
 
 fn encode_range(range: WireRange, dst: &mut BytesMut) {
-    dst.put_u32(range.piece as u32);
-    dst.put_u32(range.offset as u32);
-    dst.put_u32(range.length as u32);
+    dst.put_u32(range.piece);
+    dst.put_u32(range.offset);
+    dst.put_u32(range.length);
 }
 
 impl Decoder for MessageCodec {
@@ -125,7 +125,7 @@ impl Decoder for MessageCodec {
             (ID_INTERESTED, 1) => Ok(Some(Message::Interested)),
             (ID_NOT_INTERESTED, 1) => Ok(Some(Message::NotInterested)),
             (ID_HAVE, 5) => {
-                let piece = src.get_u32() as usize;
+                let piece = src.get_u32();
                 Ok(Some(Message::Have(piece)))
             }
             (ID_BITFIELD, 1..) => {
@@ -139,8 +139,8 @@ impl Decoder for MessageCodec {
                 Ok(Some(Message::Request(range)))
             }
             (ID_BLOCK, 9..) => {
-                let piece = src.get_u32() as usize;
-                let offset = src.get_u32() as usize;
+                let piece = src.get_u32();
+                let offset = src.get_u32();
                 let data_length = length - 9;
                 // A copy: a part of `src` would keep all of its buffer in memory
                 let data = Bytes::copy_from_slice(&src[0..data_length]);
@@ -174,9 +174,9 @@ impl Decoder for MessageCodec {
 }
 
 fn decode_range(src: &mut BytesMut) -> WireRange {
-    let piece = src.get_u32() as usize;
-    let offset = src.get_u32() as usize;
-    let length = src.get_u32() as usize;
+    let piece = src.get_u32();
+    let offset = src.get_u32();
+    let length = src.get_u32();
     WireRange::new(piece, offset, length)
 }
 

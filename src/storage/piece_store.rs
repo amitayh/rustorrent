@@ -222,8 +222,8 @@ mod tests {
             self.store.store(piece, &data.into())
         }
 
-        fn read(&self, piece: usize, offset: usize, length: usize) -> io::Result<Bytes> {
-            let range = WireRange::new(piece, offset, length);
+        fn read(&self, piece: u32, offset: u32, length: usize) -> io::Result<Bytes> {
+            let range = WireRange::new(piece, offset, length as u32);
             self.store.read(self.geometry.check_range(range).unwrap())
         }
     }

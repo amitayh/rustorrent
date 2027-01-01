@@ -11,6 +11,7 @@ use tokio_util::bytes::{Buf, BufMut, Bytes};
 use super::config::TrackerConfig;
 use super::request::AnnounceRequest;
 use super::response::{AnnounceResponse, compact_addresses, one_line};
+use crate::core::NonZeroDuration;
 use crate::swarm::event::AnnounceEvent;
 
 /// Goes in the place of the connection id until we have one
@@ -128,7 +129,7 @@ fn read_announce(mut answer: Bytes, tracker: SocketAddr) -> Result<AnnounceRespo
 /// use, and most have IPv4.
 async fn connect_to_first(
     mut addrs: Vec<SocketAddr>,
-    first_resend: Duration,
+    first_resend: NonZeroDuration,
 ) -> Result<(UdpSocket, u64)> {
     addrs.sort_by_key(SocketAddr::is_ipv6);
     let mut failure = anyhow!("the host has no address");
@@ -142,7 +143,7 @@ async fn connect_to_first(
 }
 
 /// Returns a socket that receives only what comes from `addr`, and the connection id.
-async fn connect(addr: SocketAddr, first_resend: Duration) -> Result<(UdpSocket, u64)> {
+async fn connect(addr: SocketAddr, first_resend: NonZeroDuration) -> Result<(UdpSocket, u64)> {
     let socket = match addr {
         SocketAddr::V4(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?,
         SocketAddr::V6(_) => UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await?,
@@ -159,10 +160,10 @@ async fn ask(
     socket: &UdpSocket,
     request: &[u8],
     min_len: usize,
-    first_resend: Duration,
+    first_resend: NonZeroDuration,
 ) -> Result<Bytes> {
     let mut packet = vec![0; MAX_PACKET];
-    let mut resend = first_resend;
+    let mut resend = first_resend.get();
     loop {
         socket.send(request).await?;
         let answer = receive(socket, request, min_len, &mut packet);
@@ -199,7 +200,7 @@ mod tests {
 
     use super::*;
     use crate::core::{PeerId, Sha1};
-    use crate::fixtures::{UdpRequest, UdpTracker, soon};
+    use crate::fixtures::{UdpRequest, UdpTracker, non_zero_duration, soon};
 
     const IPV4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -350,7 +351,7 @@ mod tests {
     /// Even a slow machine sends nothing twice.
     fn config() -> TrackerConfig {
         TrackerConfig {
-            first_resend: Duration::MAX,
+            first_resend: NonZeroDuration::MAX,
             ..TrackerConfig::default()
         }
     }
@@ -398,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_is_lost_is_sent_again_after_growing_waits() {
         let tracker = UdpTracker::start(IPV4).await;
-        let first_resend = Duration::from_millis(20);
+        let first_resend = non_zero_duration(Duration::from_millis(20));
         let config = TrackerConfig {
             first_resend,
             ..config()
@@ -409,7 +410,7 @@ mod tests {
             let connect = tracker.receive().await;
             for wait in [1, 1 + 2, 1 + 2 + 4, 1 + 2 + 4 + 8] {
                 assert_eq!(tracker.receive().await.packet, connect.packet);
-                assert!(started.elapsed() >= first_resend * wait);
+                assert!(started.elapsed() >= first_resend.get() * wait);
             }
             tracker.answer(&connect, CONNECTION_ID).await;
 
@@ -486,7 +487,8 @@ mod tests {
             }
         };
         // Linux tells us of a refusal only when we send again
-        let connecting = connect_to_first(addrs.to_vec(), Duration::from_millis(20));
+        let connecting =
+            connect_to_first(addrs.to_vec(), non_zero_duration(Duration::from_millis(20)));
         let connected = tokio::select! {
             connected = soon(connecting) => connected,
             () = answering => unreachable!("it goes on for ever"),

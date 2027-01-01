@@ -22,7 +22,8 @@ use super::event::{
 use super::piece_states::tests::{At, data};
 use super::stats::{Phase, Stats, Traffic};
 use super::{PeerSources, Swarm};
-use crate::core::{MaxRate, Rates, TransferRate};
+use crate::core::{MaxRate, NonZeroDuration, Rates, TransferRate};
+use crate::fixtures::{at_most, non_zero_duration};
 use crate::geometry::tests::{geometry, pieces_at};
 use crate::geometry::{BLOCK_SIZE, BlockId, ByteRange, Geometry, PieceIndex, PieceSet};
 use crate::message::WireRange;
@@ -35,6 +36,9 @@ const OTHER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0
 
 const SECOND: Duration = Duration::from_secs(1);
 const MINUTE: Duration = Duration::from_mins(1);
+
+/// The shortest time there is
+const NANOSECOND: Duration = Duration::from_nanos(1);
 
 /// How long a dial or an accept may take
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,7 +87,7 @@ fn patient() -> SwarmConfig {
 /// [`patient`], and every wake-up is a tick and a choking round
 fn choking_at_every_tick() -> SwarmConfig {
     SwarmConfig {
-        tick_interval: Duration::ZERO,
+        tick_interval: non_zero_duration(NANOSECOND),
         uploading: UploadConfig {
             choking_interval: Duration::ZERO,
             ..patient().uploading
@@ -167,7 +171,7 @@ impl Client {
                 rates,
                 ..patient().downloading
             },
-            tick_interval: Duration::MAX,
+            tick_interval: NonZeroDuration::MAX,
             ..patient()
         };
         Self::new(torrent, &[], config)
@@ -411,7 +415,7 @@ impl Client {
     }
 
     /// `to` gets the first `bytes` of a piece that we have.
-    fn upload(&mut self, to: SessionId, piece: usize, bytes: usize) {
+    fn upload(&mut self, to: SessionId, piece: u32, bytes: u32) {
         let range = WireRange::new(piece, 0, bytes);
         assert_eq!(self.ask(to, range), [self.read(to, range)]);
         assert_eq!(self.was_read(to, range), [self.block_at(to, range)]);
@@ -827,7 +831,7 @@ fn connection_that_lasts_clears_the_failures() {
 fn address_is_forgotten_at_once_if_it_is_never_dialed_again() {
     let config = SwarmConfig {
         connecting: ConnectConfig {
-            first_redial: Duration::MAX,
+            first_redial: NonZeroDuration::MAX,
             ..patient().connecting
         },
         ..patient()
@@ -1776,7 +1780,7 @@ fn recovered_peer_is_asked_again_in_end_game() {
 
 fn total(rate: TransferRate) -> Rates {
     Rates {
-        total: MaxRate::AtMost(rate),
+        total: at_most(rate),
         per_peer: MaxRate::Unlimited,
     }
 }
@@ -1784,7 +1788,7 @@ fn total(rate: TransferRate) -> Rates {
 fn per_peer(rate: TransferRate) -> Rates {
     Rates {
         total: MaxRate::Unlimited,
-        per_peer: MaxRate::AtMost(rate),
+        per_peer: at_most(rate),
     }
 }
 
@@ -1855,8 +1859,8 @@ fn peer_at_its_own_limit_leaves_blocks_to_the_others() {
 #[test]
 fn both_limits_hold_together() {
     let rates = Rates {
-        total: MaxRate::AtMost(blocks_per_second(4)),
-        per_peer: MaxRate::AtMost(blocks_per_second(2)),
+        total: at_most(blocks_per_second(4)),
+        per_peer: at_most(blocks_per_second(2)),
     };
     let mut client = Client::with_rates(rates, (1, 20));
     let [a, b, c] = [(); 3].map(|()| client.connect(&[0]));
@@ -2109,14 +2113,14 @@ fn peer_keeps_its_slot_until_the_round_after_it_lost_interest() {
 #[test]
 fn rounds_go_by_the_time_and_not_by_the_number_of_ticks() {
     let config = SwarmConfig {
-        tick_interval: Duration::ZERO,
+        tick_interval: non_zero_duration(NANOSECOND),
         ..patient()
     };
     let mut client = Client::new((1, 1), &[], config);
     let a = client.connect(&[]);
     client.interested(a);
     for _ in 0..100 {
-        assert_eq!(client.wake_after(Duration::ZERO), []);
+        assert_eq!(client.wake_after(NANOSECOND), []);
     }
     assert_eq!(client.wake_after(Duration::from_secs(13)), [unchoke(a)]);
 
@@ -2373,7 +2377,7 @@ fn rates_are_summed_over_the_peers_we_have() {
     let [a, b] = [client.connect(&[0]), client.connect(&[0])];
     client.interested(a);
     client.interested(b);
-    client.wake_after(Duration::ZERO);
+    client.wake_after(NANOSECOND);
     client.unchoke(a);
     client.unchoke(b);
     client.deliver(a, (0, 0));
@@ -2412,11 +2416,13 @@ fn the_config_says_how_long_a_transfer_counts() {
         let mut client = Client::new((2, 2), &[1], config);
         let a = client.connect(&[0]);
         client.interested(a);
-        client.wake_after(Duration::ZERO);
+        client.wake_after(NANOSECOND);
         client.unchoke(a);
         client.deliver(a, (0, 0));
         client.upload(a, 1, 1200);
-        for (wait, expected) in [(3, after_3_seconds), (1, after_4_seconds)] {
+        // The rest of the first second, so that the times below are whole seconds
+        client.wake_after(SECOND - NANOSECOND);
+        for (wait, expected) in [(2, after_3_seconds), (1, after_4_seconds)] {
             client.wait(wait);
             let stats = client.swarm.stats();
             assert_eq!(stats.download.rate, rounded(block_size * expected));

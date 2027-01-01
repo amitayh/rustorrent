@@ -126,11 +126,11 @@ mod tests {
     const LENGTH: usize = 100;
 
     /// This many different ranges of 100 bytes
-    fn ranges(count: usize) -> Vec<ByteRange> {
+    fn ranges(count: u32) -> Vec<ByteRange> {
         let geometry = geometry(1 << 20, 1, &[1 << 20]);
         (0..count)
             .map(|offset| {
-                let range = WireRange::new(0, offset, LENGTH);
+                let range = WireRange::new(0, offset, LENGTH as u32);
                 geometry.check_range(range).unwrap()
             })
             .collect()

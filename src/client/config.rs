@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::core::PeerId;
+use crate::core::{NonZeroDuration, PeerId};
 use crate::discovery::config::TrackerConfig;
 use crate::storage::config::StorageConfig;
 use crate::swarm::config::SwarmConfig;
@@ -42,9 +42,8 @@ impl Config {
 /// How to use the network.
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
-    /// The wait after an error while accepting a connection. With 0,
-    /// [`Client::start`](crate::Client::start) returns an error.
-    pub accept_retry: Duration,
+    /// The wait after an error while accepting a connection
+    pub accept_retry: NonZeroDuration,
     /// The most bytes that one read takes from a connection, unless a message is longer.
     /// Every session allocates this much when it starts, so `usize::MAX` doesn't work.
     pub read_buffer_size: usize,
@@ -54,7 +53,7 @@ impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
             // Most errors, such as too many open files, would only come back at once
-            accept_retry: Duration::from_secs(1),
+            accept_retry: const { NonZeroDuration::new(Duration::from_secs(1)).unwrap() },
             // Several blocks, so that one read takes many at once, rather than a block
             // in several reads
             read_buffer_size: 256 * 1024,

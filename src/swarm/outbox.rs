@@ -4,6 +4,16 @@ use tokio::time::Instant;
 
 use super::event::ToPeer;
 
+/// Why a session sends nothing, and since when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Silence {
+    /// Nothing waits to be sent
+    Idle { since: Instant },
+    /// Something has waited since then, and nothing was sent. More messages don't
+    /// change that.
+    Stuck { since: Instant },
+}
+
 /// The messages that a session was told to send and has not reported as sent.
 pub struct Outbox {
     /// How many messages there were since the session started
@@ -59,14 +69,13 @@ impl Outbox {
         (self.told - self.sent) as usize
     }
 
-    /// Since when nothing was sent. `None` while something waits.
-    pub fn quiet_since(&self) -> Option<Instant> {
-        (self.waiting() == 0).then_some(self.since)
-    }
-
-    /// Since when something waits and nothing was sent. More messages don't change that.
-    pub fn stuck_since(&self) -> Option<Instant> {
-        (self.waiting() > 0).then_some(self.since)
+    pub fn silence(&self) -> Silence {
+        let since = self.since;
+        if self.waiting() == 0 {
+            Silence::Idle { since }
+        } else {
+            Silence::Stuck { since }
+        }
     }
 }
 
@@ -121,10 +130,11 @@ mod tests {
     fn more_messages_give_no_more_time() {
         let now = Instant::now();
         let mut outbox = Outbox::new(now);
-        assert_eq!(outbox.stuck_since(), None);
+        assert_eq!(outbox.silence(), Silence::Idle { since: now });
         for seconds in 1..5 {
             outbox.told(now + seconds * SECOND, &have());
-            assert_eq!(outbox.stuck_since(), Some(now + SECOND));
+            let since = now + SECOND;
+            assert_eq!(outbox.silence(), Silence::Stuck { since });
         }
     }
 
@@ -138,10 +148,11 @@ mod tests {
         for seconds in 1..5 {
             let sent_at = now + seconds * SECOND;
             outbox.sent(sent_at, 1);
-            assert_eq!(outbox.stuck_since(), Some(sent_at));
+            assert_eq!(outbox.silence(), Silence::Stuck { since: sent_at });
         }
         outbox.sent(now + 5 * SECOND, 1);
-        assert_eq!(outbox.stuck_since(), None);
+        let since = now + 5 * SECOND;
+        assert_eq!(outbox.silence(), Silence::Idle { since });
     }
 
     #[test]
@@ -150,18 +161,20 @@ mod tests {
         let mut outbox = Outbox::new(now);
         outbox.told(now + SECOND, &have());
         outbox.told(now + SECOND, &have());
-        assert_eq!(outbox.quiet_since(), None);
+        let since = now + SECOND;
+        assert_eq!(outbox.silence(), Silence::Stuck { since });
         outbox.sent(now + 2 * SECOND, 1);
-        assert_eq!(outbox.quiet_since(), None);
+        let since = now + 2 * SECOND;
+        assert_eq!(outbox.silence(), Silence::Stuck { since });
         outbox.sent(now + 3 * SECOND, 1);
-        assert_eq!(outbox.quiet_since(), Some(now + 3 * SECOND));
+        let since = now + 3 * SECOND;
+        assert_eq!(outbox.silence(), Silence::Idle { since });
     }
 
     #[test]
     fn a_new_one_is_quiet_since_the_start() {
         let now = Instant::now();
         let outbox = Outbox::new(now);
-        assert_eq!(outbox.quiet_since(), Some(now));
-        assert_eq!(outbox.stuck_since(), None);
+        assert_eq!(outbox.silence(), Silence::Idle { since: now });
     }
 }

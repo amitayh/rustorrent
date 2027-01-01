@@ -26,7 +26,7 @@ impl SearchWaits {
     /// The first search is due at once.
     pub fn new(config: &SearchConfig) -> Self {
         Self {
-            interval: config.interval.max(config.first_retry),
+            interval: config.interval.max(config.first_retry.get()),
             backoff: Backoff::new(config.first_retry, config.interval),
             search: Search::First,
         }
@@ -79,6 +79,8 @@ impl SearchWaits {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::NonZeroDuration;
+    use crate::fixtures::non_zero_duration;
 
     const SECOND: Duration = Duration::from_secs(1);
     const MINUTE: Duration = Duration::from_mins(1);
@@ -138,7 +140,7 @@ mod tests {
     fn searches_are_never_closer_than_the_first_retry() {
         let config = SearchConfig {
             interval: Duration::ZERO,
-            first_retry: 5 * MINUTE,
+            first_retry: non_zero_duration(5 * MINUTE),
         };
 
         for changes in [&[][..], &[(1, 1)], &[(1, 1), (2, 0)]] {
@@ -166,7 +168,7 @@ mod tests {
     fn without_an_end_of_the_wait_it_never_searches_again() {
         let config = SearchConfig {
             interval: Duration::MAX,
-            first_retry: Duration::MAX,
+            first_retry: NonZeroDuration::MAX,
         };
         let mut waits = SearchWaits::new(&config);
         let start = Instant::now();

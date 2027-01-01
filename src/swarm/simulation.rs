@@ -38,7 +38,8 @@ use super::order::PieceOrder;
 use super::peer::Interest;
 use super::stats::{Phase, Stats};
 use super::{PeerSources, Swarm};
-use crate::core::{MaxRate, Rates, TransferRate};
+use crate::core::{MaxRate, NonZeroDuration, Rates, TransferRate};
+use crate::fixtures::{at_most, non_zero_duration};
 use crate::geometry::tests::geometry;
 use crate::geometry::{BLOCK_SIZE, BlockId, ByteRange, Geometry, PieceIndex, PieceSet};
 use crate::message::WireRange;
@@ -60,11 +61,11 @@ const MAX_PEERS: usize = 8;
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Shorter than by default too, because the download may have to wait for it
-const FIRST_REDIAL: Duration = Duration::from_secs(1);
+const FIRST_REDIAL: NonZeroDuration = non_zero_duration(Duration::from_secs(1));
 
 /// Short enough for several rounds of announces in every download
 const ANNOUNCING: AnnounceConfig = AnnounceConfig {
-    first_retry: Duration::from_secs(1),
+    first_retry: non_zero_duration(Duration::from_secs(1)),
     max_retry: Duration::from_secs(4),
     max_interval: Duration::from_secs(5),
     timeout: Duration::from_secs(15),
@@ -74,7 +75,7 @@ const ANNOUNCING: AnnounceConfig = AnnounceConfig {
 /// The same for the searches of the DHT
 const SEARCHING: SearchConfig = SearchConfig {
     interval: Duration::from_secs(5),
-    first_retry: Duration::from_secs(1),
+    first_retry: non_zero_duration(Duration::from_secs(1)),
 };
 
 /// So that whom we serve changes several times in every download
@@ -337,7 +338,7 @@ impl Simulation {
                 choking_interval: CHOKING_INTERVAL,
                 ..uploading.clone()
             },
-            tick_interval: limits.tick_interval,
+            tick_interval: non_zero_duration(limits.tick_interval),
             ..SwarmConfig::default()
         };
         let steps_left = match ends {
@@ -737,7 +738,7 @@ fn random_rate(rng: &mut StdRng) -> MaxRate {
     }
     let blocks_per_second = 2f64.powf(rng.random_range(-3.0..2.0));
     let bytes_per_second = blocks_per_second * f64::from(BLOCK_SIZE);
-    MaxRate::AtMost(TransferRate::from_bytes_per_second(bytes_per_second as u64))
+    at_most(TransferRate::from_bytes_per_second(bytes_per_second as u64))
 }
 
 /// How many peers and how many connections there may be. Either can be the lower one.
@@ -807,12 +808,12 @@ fn random_visibility(rng: &mut StdRng) -> Visibility {
 /// Every block has other data, so that none can be taken for another.
 fn valid_data(geometry: &Geometry, block: BlockId) -> Bytes {
     let number = usize::from(block.piece()) * MAX_BLOCKS_PER_PIECE + block.index();
-    vec![number as u8; geometry.wire_range(block).length].into()
+    vec![number as u8; geometry.block_size(block)].into()
 }
 
 /// What is not the data of any block.
 fn bad_data(geometry: &Geometry, block: BlockId) -> Bytes {
-    vec![u8::MAX; geometry.wire_range(block).length].into()
+    vec![u8::MAX; geometry.block_size(block)].into()
 }
 
 /// One of a few, so that a peer often asks for the same one again. We may not have it.
@@ -1405,7 +1406,7 @@ impl Rules {
             }
             Event::SearchEnded => {
                 self.search = Search::Wait {
-                    earliest: now + SEARCHING.first_retry,
+                    earliest: now + SEARCHING.first_retry.get(),
                     latest: now + SEARCHING.interval,
                 };
             }
@@ -1427,8 +1428,7 @@ impl Rules {
             Event::Disconnected(id) => {
                 let supplier = self.suppliers.remove(id).unwrap();
                 for block in supplier.requested {
-                    self.budget
-                        .give_back(self.geometry.wire_range(block).length);
+                    self.budget.give_back(self.geometry.block_size(block));
                 }
                 self.hung_up.remove(id);
             }
@@ -1536,7 +1536,7 @@ impl Rules {
             FromPeer::Choke => {
                 supplier.pipeline = Pipeline::Closed;
                 for block in mem::take(&mut supplier.requested) {
-                    let bytes = self.geometry.wire_range(block).length;
+                    let bytes = self.geometry.block_size(block);
                     self.budget.give_back(bytes);
                     supplier.budget.give_back(bytes);
                 }
@@ -1558,7 +1558,7 @@ impl Rules {
                     self.forget_copies(*block);
                     self.find_complete(block.piece());
                 } else {
-                    let bytes = self.geometry.wire_range(*block).length;
+                    let bytes = self.geometry.block_size(*block);
                     self.budget.take(bytes);
                     supplier.budget.take(bytes);
                     self.cases.push(Case::LateBlock);
@@ -1586,7 +1586,7 @@ impl Rules {
 
     /// Nobody tells the peers that were hung up on that we no longer wait for `block`.
     fn forget_copies(&mut self, block: BlockId) {
-        let bytes = self.geometry.wire_range(block).length;
+        let bytes = self.geometry.block_size(block);
         for id in &self.hung_up {
             let supplier = self.suppliers.get_mut(id).unwrap();
             if supplier.requested.remove(&block) {
@@ -1720,7 +1720,7 @@ impl Rules {
                 budget.bytes > -ROUNDING,
                 "{request}: above the limit {whose}"
             );
-            budget.take(self.geometry.wire_range(block).length);
+            budget.take(self.geometry.block_size(block));
         }
     }
 
@@ -1728,7 +1728,7 @@ impl Rules {
         let supplier = self.suppliers.get_mut(&to).unwrap();
         let cancel = format!("cancelled {} at {to:?}", name(block));
         assert!(supplier.requested.remove(&block), "{cancel}: not asked");
-        let bytes = self.geometry.wire_range(block).length;
+        let bytes = self.geometry.block_size(block);
         self.budget.give_back(bytes);
         supplier.budget.give_back(bytes);
         if self.received.contains_key(&block) {
@@ -1942,7 +1942,7 @@ impl TrackerGroup {
         let token = token.clone().or(old.flatten());
         self.answered.insert(tracker, token);
         self.failed.clear();
-        let end = now + interval.clamp(ANNOUNCING.first_retry, ANNOUNCING.max_interval);
+        let end = now + interval.clamp(ANNOUNCING.first_retry.get(), ANNOUNCING.max_interval);
         self.turn = Turn::Wait {
             earliest: end,
             latest: end,
@@ -1961,7 +1961,7 @@ impl TrackerGroup {
         } else {
             self.failed.clear();
             Turn::Wait {
-                earliest: now + ANNOUNCING.first_retry,
+                earliest: now + ANNOUNCING.first_retry.get(),
                 latest: now + ANNOUNCING.max_retry,
             }
         };
@@ -2031,7 +2031,7 @@ impl Budget {
         let rate = match rate {
             // More than any download takes
             MaxRate::Unlimited => 1e12,
-            MaxRate::AtMost(rate) => rate.bytes_per_second(),
+            MaxRate::AtMost(cap) => cap.rate().bytes_per_second(),
         };
         Self { rate, bytes: rate }
     }

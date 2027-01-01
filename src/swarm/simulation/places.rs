@@ -158,13 +158,13 @@ impl Places {
         };
         let lasted = match address.next_dial {
             NextDial::AfterDial => false,
-            NextDial::AfterSession { since } => self.now - since >= FIRST_REDIAL,
+            NextDial::AfterSession { since } => self.now - since >= FIRST_REDIAL.get(),
             // It is waiting already: the peer dialed us while we dialed it, and left
             // before our dial failed
             NextDial::Due | NextDial::From(_) => return,
         };
         address.failures = if lasted { 0 } else { address.failures + 1 };
-        let wait = FIRST_REDIAL * 2_u32.pow(address.failures.saturating_sub(1));
+        let wait = FIRST_REDIAL.get() * 2_u32.pow(address.failures.saturating_sub(1));
         address.next_dial = NextDial::From(self.now + wait);
     }
 
