@@ -32,21 +32,11 @@ pub enum Shutdown {
 
 impl Shutdown {
     pub fn is_running(&self) -> bool {
-        match self {
-            Self::Running => true,
-            Self::Ending { .. } | Self::Storing { .. } | Self::Telling { .. } | Self::Finished => {
-                false
-            }
-        }
+        matches!(self, Self::Running)
     }
 
     pub fn is_finished(&self) -> bool {
-        match self {
-            Self::Finished => true,
-            Self::Running | Self::Ending { .. } | Self::Storing { .. } | Self::Telling { .. } => {
-                false
-            }
-        }
+        matches!(self, Self::Finished)
     }
 
     /// The announce to `tracker` is over, whether or not it succeeded.

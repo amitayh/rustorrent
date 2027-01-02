@@ -20,9 +20,9 @@ pub struct Customer {
     service: Service,
     pub uploads: Uploads,
     /// Of the block data we sent it
-    pub rate: RateMeter,
+    pub upload_rate: RateMeter,
     /// The limit on what we read for it
-    pub limit: RateLimit,
+    pub upload_limit: RateLimit,
     /// Which of all the reads was the last one for it. 0 if there was none.
     pub last_read: u64,
     /// For the log. The peer could fill it by asking for a block again and again.
@@ -44,8 +44,8 @@ impl Customer {
             interest: Interest::NotInterested,
             service: Service::WeChoke,
             uploads: Uploads::new(),
-            rate: RateMeter::new(config.rate_window),
-            limit: RateLimit::new(config.uploading.rates.per_peer),
+            upload_rate: RateMeter::new(config.rate_window),
+            upload_limit: RateLimit::new(config.uploading.rates.per_peer),
             last_read: 0,
             failed_read_level: Level::Warn,
         }
@@ -76,7 +76,7 @@ impl Customer {
     /// The session has sent this many blocks more. Returns how many bytes those have.
     pub fn sent(&mut self, blocks: usize) -> usize {
         let bytes = self.uploads.sent(blocks);
-        self.rate.transferred(bytes);
+        self.upload_rate.transferred(bytes);
         bytes
     }
 

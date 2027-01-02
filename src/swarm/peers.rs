@@ -73,9 +73,8 @@ impl Peers {
     /// Ends the session of a peer that `reason` is about. It stays here until then.
     pub fn hang_up(&mut self, id: SessionId, reason: &str, commands: &mut Vec<Command>) {
         let peer = self.expect(id);
-        match peer.link {
-            Link::Open => {}
-            Link::HungUp => return,
+        if peer.link == Link::HungUp {
+            return;
         }
         info!("{id:?} {reason}, hanging up");
         peer.hang_up();
@@ -85,12 +84,9 @@ impl Peers {
     /// Ends every session. They all stay until they have ended.
     pub fn hang_up_on_all(&mut self, commands: &mut Vec<Command>) {
         for (id, peer) in &mut self.sessions {
-            match peer.link {
-                Link::Open => {
-                    peer.hang_up();
-                    commands.push(Command::HangUp(*id));
-                }
-                Link::HungUp => {}
+            if peer.link == Link::Open {
+                peer.hang_up();
+                commands.push(Command::HangUp(*id));
             }
         }
     }

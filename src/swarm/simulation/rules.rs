@@ -453,10 +453,7 @@ impl Rules {
     }
 
     pub fn is_searching(&self) -> bool {
-        match self.search {
-            Search::InProgress => true,
-            Search::Never | Search::Due | Search::Wait { .. } => false,
-        }
+        matches!(self.search, Search::InProgress)
     }
 
     pub fn check_search(&mut self) {

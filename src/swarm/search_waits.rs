@@ -65,10 +65,7 @@ impl SearchWaits {
     }
 
     pub fn is_searching(&self) -> bool {
-        match self.search {
-            Search::InProgress => true,
-            Search::First | Search::Ended(_) => false,
-        }
+        matches!(self.search, Search::InProgress)
     }
 
     pub fn ended(&mut self, now: Instant) {

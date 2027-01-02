@@ -70,9 +70,9 @@ impl Uploading {
             .filter(|(_, peer)| peer.customer.interest == Interest::Interested)
             .map(|(id, peer)| {
                 let meter = match phase {
-                    Phase::Leeching => &peer.download,
+                    Phase::Leeching => &peer.download_rate,
                     // Nobody gives us anything now, so serve those that take the most
-                    Phase::Seeding => &peer.customer.rate,
+                    Phase::Seeding => &peer.customer.upload_rate,
                 };
                 (id, meter.rate())
             })
@@ -110,13 +110,14 @@ impl Uploading {
             if !customer.uploads.can_read(reads_ahead) {
                 continue;
             }
-            if !self.limit.has_room(&customer.limit, now) {
+            if !self.limit.has_room(&customer.upload_limit, now) {
                 continue;
             }
             let Some(range) = customer.uploads.start_read() else {
                 continue;
             };
-            self.limit.take(&mut customer.limit, now, range.length());
+            self.limit
+                .take(&mut customer.upload_limit, now, range.length());
             self.reads += 1;
             customer.last_read = self.reads;
             commands.push(Command::Read { to: id, range });

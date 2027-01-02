@@ -237,7 +237,7 @@ impl PieceStates {
     }
 
     /// How long this peer has kept us waiting for a block. `None` if nothing is in flight.
-    pub fn waiting(&self, now: Instant, from: SessionId) -> Option<Duration> {
+    pub fn waiting_time(&self, now: Instant, from: SessionId) -> Option<Duration> {
         let in_flight = self.in_flight.get(&from);
         in_flight.map(|in_flight| now - in_flight.since)
     }
@@ -287,10 +287,7 @@ impl PieceStates {
         let storing = self
             .active
             .values()
-            .filter(|active| match active {
-                ActivePiece::Storing => true,
-                ActivePiece::Downloading(_) => false,
-            })
+            .filter(|active| matches!(active, ActivePiece::Storing))
             .count();
         if storing >= self.max_storing.get() {
             return None;
@@ -752,7 +749,7 @@ pub mod tests {
         let mut download = FourPieces::in_order();
         let [a, b] = sessions();
         let waiting = |download: &FourPieces| {
-            let waiting = download.states.waiting(download.now, a);
+            let waiting = download.states.waiting_time(download.now, a);
             waiting.map(|time| time.as_secs())
         };
         assert_eq!(waiting(&download), None);

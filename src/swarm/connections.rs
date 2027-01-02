@@ -174,10 +174,9 @@ impl Connections {
     }
 
     fn is_connected(&self, addr: SocketAddr) -> bool {
-        self.open.values().any(|connection| match connection.stage {
-            Stage::Ready => connection.addr == addr,
-            Stage::Dialing | Stage::Accepting => false,
-        })
+        self.open
+            .values()
+            .any(|connection| matches!(connection.stage, Stage::Ready) && connection.addr == addr)
     }
 
     /// How many more connections may start now.

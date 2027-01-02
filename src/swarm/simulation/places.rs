@@ -307,9 +307,6 @@ impl Places {
 
 impl Address {
     fn is_due(&self) -> bool {
-        match self.next_dial {
-            NextDial::Due => true,
-            NextDial::From(_) | NextDial::AfterDial | NextDial::AfterSession { .. } => false,
-        }
+        matches!(self.next_dial, NextDial::Due)
     }
 }

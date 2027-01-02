@@ -10,7 +10,7 @@ mod connections;
 mod customer;
 mod downloading;
 pub mod event;
-mod finding;
+mod finder;
 pub mod order;
 mod outbox;
 mod peer;
@@ -45,7 +45,7 @@ use config::SwarmConfig;
 use connections::Connections;
 use downloading::Downloading;
 use event::{Announce, Command, Event, FromPeer, Progress, SessionId, ToPeer, TrackerId};
-use finding::Finder;
+use finder::Finder;
 use peer::{Interest, Peer};
 use peers::Peers;
 use shutdown::Shutdown;
@@ -244,11 +244,15 @@ impl Swarm {
             connected_peers: self.peers.len(),
             download: Traffic {
                 bytes: self.downloading.downloaded(),
-                rate: RateMeter::total(self.peers.iter().map(|(_, peer)| &peer.download)),
+                rate: RateMeter::total(self.peers.iter().map(|(_, peer)| &peer.download_rate)),
             },
             upload: Traffic {
                 bytes: self.uploading.uploaded(),
-                rate: RateMeter::total(self.peers.iter().map(|(_, peer)| &peer.customer.rate)),
+                rate: RateMeter::total(
+                    self.peers
+                        .iter()
+                        .map(|(_, peer)| &peer.customer.upload_rate),
+                ),
             },
             ..Stats::new(&self.geometry, self.downloading.have())
         }
@@ -404,13 +408,10 @@ impl Swarm {
         self.downloading.stored(piece, &mut self.peers, commands);
         let ids: Vec<_> = self.peers.ids().collect();
         self.hang_up_on_seeders(&ids, commands);
-        match self.downloading.phase() {
-            Phase::Leeching => {}
-            // This was the last piece, because there is nothing to store afterwards
-            Phase::Seeding => {
-                info!("the download is complete");
-                commands.push(Command::Publish(self.stats()));
-            }
+        // This was the last piece, because there is nothing to store afterwards
+        if self.downloading.phase() == Phase::Seeding {
+            info!("the download is complete");
+            commands.push(Command::Publish(self.stats()));
         }
         Refill::Everyone
     }
@@ -418,9 +419,8 @@ impl Swarm {
     /// Once we have every piece, ends the sessions of those in `ids` that have them
     /// too: neither side needs the other, and someone who needs us can have the place.
     fn hang_up_on_seeders(&mut self, ids: &[SessionId], commands: &mut Vec<Command>) {
-        match self.downloading.phase() {
-            Phase::Leeching => return,
-            Phase::Seeding => {}
+        if self.downloading.phase() == Phase::Leeching {
+            return;
         }
         for id in ids {
             if self.downloading.has_every_piece(*id) {
@@ -441,8 +441,8 @@ impl Swarm {
         let last_tick = mem::replace(&mut self.last_tick, now);
         let elapsed = now - last_tick;
         for (_, peer) in self.peers.iter_mut() {
-            peer.download.sample(elapsed);
-            peer.customer.rate.sample(elapsed);
+            peer.download_rate.sample(elapsed);
+            peer.customer.upload_rate.sample(elapsed);
         }
         commands.push(Command::Publish(self.stats()));
         self.peers.check_timeouts(now, last_tick, commands);

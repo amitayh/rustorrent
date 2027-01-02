@@ -167,7 +167,7 @@ impl Downloading {
         };
         self.downloaded += bytes as u64;
         let peer = peers.expect(from);
-        peer.download.transferred(bytes);
+        peer.download_rate.transferred(bytes);
         match &mut peer.supply {
             Supply::ChokesUs => panic!("a peer that chokes us was asked for a block"),
             Supply::Serves { pace } => *pace = Pace::Full,
@@ -237,7 +237,7 @@ impl Downloading {
                 Supply::ChokesUs => continue,
                 Supply::Serves { pace } => pace,
             };
-            let waiting = self.states.waiting(now, id);
+            let waiting = self.states.waiting_time(now, id);
             if waiting.is_none_or(|time| time < self.config.stall_timeout) {
                 continue;
             }
@@ -366,7 +366,7 @@ impl Downloading {
             match peer.supply {
                 Supply::ChokesUs => {}
                 Supply::Serves { pace } => {
-                    let speed = peer.download.rate();
+                    let speed = peer.download_rate.rate();
                     ranked.push((pace, self.states.in_flight(id), Reverse(speed), id));
                 }
             }

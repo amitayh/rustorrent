@@ -17,7 +17,7 @@ pub struct Peer {
     our_interest: Interest,
     pub supply: Supply,
     /// Of the blocks it sent us, if we had asked for them
-    pub download: RateMeter,
+    pub download_rate: RateMeter,
     /// The limit on what we ask it for
     pub download_limit: RateLimit,
     pub customer: Customer,
@@ -69,7 +69,7 @@ impl Peer {
             outbox: Outbox::new(now),
             our_interest: Interest::NotInterested,
             supply: Supply::ChokesUs,
-            download: RateMeter::new(config.rate_window),
+            download_rate: RateMeter::new(config.rate_window),
             download_limit: RateLimit::new(config.downloading.rates.per_peer),
             customer: Customer::new(config),
         }
